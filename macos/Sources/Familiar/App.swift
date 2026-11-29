@@ -98,6 +98,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         // Unsaved triggers and aliases get a chance to be saved.
         if !RulesWindow.canQuit() { return .terminateCancel }
+        // So do programs open in editors: each asks about its own changes when it's closed.
+        if SessionWindowController.all.filter({ $0.session.showUnsentEditors() }).count > 0 { return .terminateCancel }
         let connected = SessionWindowController.all.filter { $0.session.state == .connected }
         guard !connected.isEmpty else { return .terminateNow }
         let alert = NSAlert()

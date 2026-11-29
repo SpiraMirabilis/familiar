@@ -644,11 +644,20 @@ impl App {
 
     // ----- Input -----
 
+    /// If a world's name changed from `before` to the config as it is now, has the tabs open on
+    /// it follow it. Before they're reloaded: they'd no longer find their world otherwise.
+    pub(crate) fn world_renamed(&mut self, before: &Config) {
+        if let Some((from, to)) = before.renamed_world(&self.config) {
+            familiar_engine::Engine::world_renamed(self.sessions.iter_mut().map(|s| &mut s.engine), &from, &to);
+        }
+    }
+
     /// Rereads the config file (after editing it) and gives sessions the new rules.
     pub fn reload_config(&mut self) {
         match Config::load(&self.config_path) {
             Ok(config) => {
-                self.config = config;
+                let before = std::mem::replace(&mut self.config, config);
+                self.world_renamed(&before);
                 self.config_error = None;
                 crate::theme::set_terminal_colors(self.config.settings.terminal_colors);
                 self.keymap = Keymap::new(&self.config.settings, Platform::Terminal);
@@ -658,7 +667,11 @@ impl App {
                 }
                 self.toast("Config reloaded");
             }
-            Err(e) => self.toast(&format!("The config has an error, so it wasn't reloaded: {e}")),
+            Err(e) => {
+                // The file holds edits the app doesn't have, so it mustn't be written over.
+                self.config_error = Some(e.to_string());
+                self.toast(&format!("The config has an error, so it wasn't reloaded and changes won't be saved until it's fixed: {e}"));
+            }
         }
     }
 

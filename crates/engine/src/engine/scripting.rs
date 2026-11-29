@@ -18,6 +18,8 @@ impl Engine {
         host.set_context(&self.script_context());
         host.set_variables(&self.merged_variables());
         self.script = Some(host);
+        self.script_sends.clear();
+        self.script_sends_off = false;
         let mut out = Vec::new();
         self.drain_script(&mut out);
         out
@@ -174,7 +176,7 @@ impl Engine {
             match action {
                 ScriptAction::Send(text) => {
                     for line in text.lines() {
-                        if self.send_raw(line) {
+                        if self.note_script_send(out) && self.send_raw(line) {
                             out.push(Output::Sent(line.to_string()));
                             if self.settings.local_echo {
                                 out.push(Output::Echo(line.to_string()));
@@ -182,7 +184,11 @@ impl Engine {
                         }
                     }
                 }
-                ScriptAction::Input(text) => out.extend(self.submit(&text, false)),
+                ScriptAction::Input(text) => {
+                    if self.note_script_send(out) {
+                        out.extend(self.submit(&text, false));
+                    }
+                }
                 ScriptAction::Notice(text) => out.push(Output::Notice(text)),
                 ScriptAction::Display(text) => {
                     let mut line = AnsiParser::new().parse_line(&text);

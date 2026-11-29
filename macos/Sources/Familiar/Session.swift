@@ -64,6 +64,9 @@ final class Session: ObservableObject {
     private(set) var agent: AgentPane?
     private var puppets: [String: PuppetWindowController] = [:]
     private var editors: [String: CodeEditorController] = [:]
+    /// Every open editor, which this keeps alive. `editors` only has the latest for each
+    /// reference, and every scratch editor (/edit) has the same one.
+    private var allEditors: [CodeEditorController] = []
     /// The last program sent back from an editor, and the first compile error the server
     /// reported for it, so it can be reopened there.
     private var lastEdit: (request: JSON, error: (line: Int, message: String)?)?
@@ -150,11 +153,13 @@ final class Session: ObservableObject {
         _ = call("session.resize", ["cols": .of(cols), "rows": .of(rows)])
     }
 
-    func saveEdit(_ request: JSON, content: String) {
+    /// False if it couldn't be sent (not connected, or this session has closed): the editor
+    /// then still holds the only copy.
+    func saveEdit(_ request: JSON, content: String) -> Bool {
         var sent = request
         sent["content"] = .of(content)
         lastEdit = (sent, nil)
-        _ = call("session.save_edit", ["request": request, "content": .of(content)])
+        return call("session.save_edit", ["request": request, "content": .of(content)])["sent"].bool
     }
 
     func puppetSubmit(_ name: String, _ text: String) {
@@ -210,7 +215,9 @@ final class Session: ObservableObject {
         webPanes = [:]
         if let agent { MainActor.assumeIsolated { agent.stop() } }
         agent = nil
-        editors.values.forEach { $0.close() }
+        // A copy: closing one takes it off the list.
+        Array(allEditors).forEach { $0.close() }
+        allEditors = []
         editors = [:]
         do {
             _ = try Core.call("session.close", ["id": .int(id)])
@@ -417,10 +424,21 @@ final class Session: ObservableObject {
         let reference = request["reference"].string
         let editor = CodeEditorController(session: self, request: request)
         editors[reference] = editor
+        allEditors.append(editor)
         editor.onClose = { [weak self, weak editor] in
-            if let self, self.editors[reference] === editor { self.editors[reference] = nil }
+            guard let self else { return }
+            self.allEditors.removeAll { $0 === editor }
+            if self.editors[reference] === editor { self.editors[reference] = nil }
         }
         return editor
+    }
+
+    /// Brings forward the editors whose text hasn't been sent, which closing this session
+    /// would lose. True if there were any.
+    func showUnsentEditors() -> Bool {
+        let unsent = allEditors.filter { $0.isModified }
+        unsent.forEach { $0.reveal(line: nil) }
+        return !unsent.isEmpty
     }
 
     /// Opens the last program sent from an editor again, at its first compile error: its

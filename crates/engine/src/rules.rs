@@ -12,7 +12,9 @@ pub fn compile_pattern(p: &Pattern) -> Result<fancy_regex::Regex, String> {
     }
     let mut source = if p.regex { p.pattern.clone() } else { fancy_regex::escape(&p.pattern).into_owned() };
     if p.whole_word && !p.regex {
-        source = format!(r"\b{source}\b");
+        // Not `\b`: that needs a word character on one side, so a pattern that starts or ends
+        // with punctuation ("(OOC)") would only match when glued to a word.
+        source = format!(r"(?<!\w){source}(?!\w)");
     }
     if !p.case_sensitive {
         source = format!("(?i){source}");
@@ -36,7 +38,8 @@ impl CompiledTrigger {
 
 pub struct CompiledAlias {
     pub alias: Alias,
-    /// For regex and substituting aliases. Other plain aliases compare the first word.
+    /// For regex and substituting aliases. Other plain aliases compare the first word (or
+    /// words, for a pattern with spaces in it).
     pub regex: Option<fancy_regex::Regex>,
 }
 
@@ -73,14 +76,16 @@ impl CompiledAlias {
         match &self.regex {
             Some(re) => re.captures(input).ok().flatten().map(|c| Captures::from_regex(re, &c)),
             None => {
-                let first = input.split_whitespace().next()?;
-                let pattern = self.alias.matcher.pattern.trim();
-                let hit = if self.alias.matcher.case_sensitive {
-                    first == pattern
-                } else {
-                    first.to_lowercase() == pattern.to_lowercase()
-                };
-                hit.then(|| Captures::from_words(input))
+                let same = |a: &str, b: &str| if self.alias.matcher.case_sensitive { a == b } else { a.to_lowercase() == b.to_lowercase() };
+                let mut words = input.split_whitespace();
+                let mut count = 0;
+                for wanted in self.alias.matcher.pattern.split_whitespace() {
+                    if !same(words.next()?, wanted) {
+                        return None;
+                    }
+                    count += 1;
+                }
+                (count > 0).then(|| Captures::from_words(input, count))
             }
         }
     }
@@ -174,6 +179,22 @@ mod tests {
 
     fn pattern(p: &str) -> Pattern {
         Pattern { pattern: p.into(), ..Pattern::default() }
+    }
+
+    #[test]
+    fn whole_words_and_aliases_of_several_words() {
+        let whole = |p: &str| compile_pattern(&Pattern { whole_word: true, ..pattern(p) }).unwrap();
+        assert!(whole("(OOC)").is_match("(OOC) hi").unwrap());
+        assert!(whole("(OOC)").is_match("say (OOC) hi").unwrap());
+        assert!(!whole("(OOC)").is_match("x(OOC)y").unwrap());
+        assert!(whole("orc").is_match("an orc!").unwrap());
+        assert!(!whole("orc").is_match("an orchid").unwrap());
+
+        let alias = CompiledAlias::new(&Alias { matcher: pattern("go  home"), ..Alias::default() }).unwrap();
+        assert!(alias.matches("go").is_none());
+        assert!(alias.matches("go away home").is_none());
+        let caps = alias.matches("Go home now  please").unwrap();
+        assert_eq!(crate::expand::expand("$1|$2|$*", &caps, |_| None), "now|please|now  please");
     }
 
     /// The examples the rules editors offer are meant to teach, so they had better work.

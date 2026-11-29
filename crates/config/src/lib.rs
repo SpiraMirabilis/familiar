@@ -147,12 +147,31 @@ pub struct Agent {
     /// The program and its arguments. `{url}` in them is replaced by the address of the MCP
     /// server for the world, and `{world}` by the world's name. The program also gets the
     /// address in the environment, as FAMILIAR_MCP_URL.
+    ///
+    /// The address holds a secret token, and other users of the machine can read a program's
+    /// arguments. So an argument is better off naming a file from `files` that holds the
+    /// address, or using `{endpoint}`: the address without the token, for an agent that can
+    /// send the token itself as a bearer token, taking it from FAMILIAR_MCP_TOKEN in its
+    /// environment.
     pub command: Vec<String>,
     /// Files written into the agent's folder before it starts, by path within the folder, with
     /// `{url}` and `{world}` filled in as in `command`. This is for agents that read their MCP
     /// servers from a file in the project rather than from their command line.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub files: std::collections::BTreeMap<String, String>,
+}
+
+/// The file in the agent's folder that the built-in `claude` agent reads its MCP server from.
+const MCP_CONFIG_FILE: &str = ".familiar-mcp.json";
+
+/// An agent's MCP address without its token: `http://host:port/<token>/mcp` as
+/// `http://host:port/mcp`.
+fn endpoint_of(url: &str) -> String {
+    let after_scheme = url.find("://").map_or(0, |i| i + 3);
+    match (url[after_scheme..].find('/'), url.rfind('/')) {
+        (Some(first), Some(last)) if after_scheme + first < last => format!("{}{}", &url[..after_scheme + first], &url[last..]),
+        _ => url.to_string(),
+    }
 }
 
 impl Agent {
@@ -164,8 +183,13 @@ impl Agent {
             files: files.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect(),
         };
         vec![
-            agent("claude", &["claude", "--mcp-config", r#"{"mcpServers":{"familiar":{"type":"http","url":"{url}"}}}"#], &[]),
-            agent("codex", &["codex", "-c", r#"mcp_servers.familiar.url="{url}""#], &[]),
+            // Neither puts the address's token on its command line: see `command`.
+            agent("claude", &["claude", "--mcp-config", MCP_CONFIG_FILE], &[(MCP_CONFIG_FILE, r#"{"mcpServers":{"familiar":{"type":"http","url":"{url}"}}}"#)]),
+            agent(
+                "codex",
+                &["codex", "-c", r#"mcp_servers.familiar.url="{endpoint}""#, "-c", r#"mcp_servers.familiar.bearer_token_env_var="FAMILIAR_MCP_TOKEN""#],
+                &[],
+            ),
             // Antigravity's CLI reads a workspace's servers from .agents/mcp_config.json.
             agent("agy", &["agy"], &[(".agents/mcp_config.json", r#"{"mcpServers":{"familiar":{"serverUrl":"{url}"}}}"#)]),
             // Grok Build reads Claude Code's project file, .mcp.json.
@@ -190,18 +214,13 @@ impl Agent {
                 }
             }
         };
+        let endpoint = endpoint_of(url);
+        let values = [("{url}", url), ("{endpoint}", endpoint.as_str()), ("{world}", world)];
         while !rest.is_empty() {
-            let next_url = rest.find("{url}");
-            let next_world = rest.find("{world}");
-            let (pos, token, val) = match (next_url, next_world) {
-                (Some(u), Some(w)) if u <= w => (u, "{url}", url),
-                (Some(_), Some(w)) => (w, "{world}", world),
-                (Some(u), None) => (u, "{url}", url),
-                (None, Some(w)) => (w, "{world}", world),
-                (None, None) => {
-                    out.push_str(rest);
-                    break;
-                }
+            let next = values.iter().filter_map(|&(token, val)| Some((rest.find(token)?, token, val))).min_by_key(|&(pos, _, _)| pos);
+            let Some((pos, token, val)) = next else {
+                out.push_str(rest);
+                break;
             };
             out.push_str(&rest[..pos]);
             let after = &rest[pos + token.len()..];
@@ -436,6 +455,16 @@ pub fn map_path(world: &str) -> PathBuf {
     data_dir().join("maps").join(format!("{}.json", paths::file_name(world, "map")))
 }
 
+/// Moves what's kept under a world's name (its map, its agent's folder) when the world is
+/// renamed, unless the new name already has its own. Open sessions should save their map first.
+pub fn rename_world_files(from: &str, to: &str) {
+    for (old, new) in [(map_path(from), map_path(to)), (agent_dir(from), agent_dir(to))] {
+        if old != new && old.exists() && !new.exists() {
+            let _ = std::fs::rename(old, new);
+        }
+    }
+}
+
 /// Where an agent working on a world runs, so it can keep notes about the world there.
 pub fn agent_dir(world: &str) -> PathBuf {
     data_dir().join("agents").join(paths::file_name(world, "world"))
@@ -458,6 +487,19 @@ pub fn restore_log_path(world: &str, character: &str) -> PathBuf {
 }
 
 impl Config {
+    /// If the only change to the worlds' names from this config to `new` is that one world has
+    /// a different name, in the same place in the list: its (old name, new name). That is what
+    /// editing a world's name does, and what sessions open on the world have to be told (see
+    /// `Engine::world_renamed` in the engine), since they find their world by its name.
+    pub fn renamed_world(&self, new: &Config) -> Option<(String, String)> {
+        let gone: Vec<usize> = (0..self.worlds.len()).filter(|&i| new.world(&self.worlds[i].name).is_none()).collect();
+        let added: Vec<usize> = (0..new.worlds.len()).filter(|&i| self.world(&new.worlds[i].name).is_none()).collect();
+        match (gone.as_slice(), added.as_slice()) {
+            ([from], [to]) if from == to => Some((self.worlds[*from].name.clone(), new.worlds[*to].name.clone())),
+            _ => None,
+        }
+    }
+
     pub fn world(&self, name: &str) -> Option<&World> {
         self.worlds.iter().find(|w| w.name == name)
     }
@@ -526,6 +568,32 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_renamed_world_is_recognised() {
+        let world = |name: &str| World { name: name.into(), ..World::default() };
+        let config = |names: &[&str]| Config { worlds: names.iter().map(|n| world(n)).collect(), ..Config::default() };
+        let old = config(&["A", "B", "C"]);
+        assert_eq!(old.renamed_world(&config(&["A", "Bee", "C"])), Some(("B".into(), "Bee".into())));
+        assert_eq!(old.renamed_world(&old), None);
+        // Removing one world and adding another isn't a rename, nor is anything less clear-cut.
+        assert_eq!(old.renamed_world(&config(&["A", "C", "D"])), None);
+        assert_eq!(old.renamed_world(&config(&["A", "C"])), None);
+        assert_eq!(old.renamed_world(&config(&["X", "Y", "C"])), None);
+    }
+
+    #[test]
+    fn built_in_agents_keep_the_token_off_the_command_line() {
+        let url = "http://127.0.0.1:4000/5ecr3t/mcp";
+        for agent in Agent::builtin() {
+            let command = agent.command_for(url, "World");
+            assert!(command.iter().all(|arg| !arg.contains("5ecr3t")), "{command:?}");
+        }
+        let codex = Agent::builtin().into_iter().find(|a| a.name == "codex").unwrap();
+        assert!(codex.command_for(url, "World").contains(&r#"mcp_servers.familiar.url="http://127.0.0.1:4000/mcp""#.to_string()));
+        let claude = Agent::builtin().into_iter().find(|a| a.name == "claude").unwrap();
+        assert!(claude.files_for(url, "World")[0].1.contains(url));
+    }
 
     #[test]
     fn round_trip() {

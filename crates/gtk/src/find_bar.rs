@@ -54,7 +54,8 @@ impl FindBar {
         buffer.tag_table().add(&match_tag);
         buffer.tag_table().add(&current_tag);
         let start = buffer.create_mark(None, &buffer.start_iter(), true);
-        let end = buffer.create_mark(None, &buffer.start_iter(), false);
+        // Left gravity: output appended at a match that ends the buffer must not join the match.
+        let end = buffer.create_mark(None, &buffer.start_iter(), true);
 
         let this = Rc::new(Self {
             bar,

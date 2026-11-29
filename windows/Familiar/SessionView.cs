@@ -23,6 +23,9 @@ internal sealed class SessionView : UserControl
     private readonly Dictionary<string, TabViewItem> panels = [];
     private readonly Dictionary<string, WebPane> webPanes = [];
     private readonly Dictionary<string, CodeEditorWindow> editors = [];
+    /// <summary>Every open editor. `editors` only has the latest for each reference, and every
+    /// scratch editor (/edit) has the same one.</summary>
+    private readonly List<CodeEditorWindow> allEditors = [];
     private readonly List<OutputView> spawnViews = [];
     /// <summary>The LLM agent working on this world, in the dock.</summary>
     private AgentPane? agent;
@@ -149,7 +152,8 @@ internal sealed class SessionView : UserControl
     {
         foreach (var pane in webPanes.Values.ToList()) pane.Shut();
         webPanes.Clear();
-        foreach (var editor in editors.Values.ToList()) editor.Close();
+        foreach (var editor in allEditors.ToList()) editor.Discard();
+        allEditors.Clear();
         editors.Clear();
         agent?.Shut();
         agent = null;
@@ -347,11 +351,23 @@ internal sealed class SessionView : UserControl
     {
         var reference = editor.Reference;
         editors[reference] = editor;
+        allEditors.Add(editor);
         editor.Closed += (_, _) =>
         {
+            allEditors.Remove(editor);
             if (editors.TryGetValue(reference, out var current) && ReferenceEquals(current, editor)) editors.Remove(reference);
         };
         editor.Activate();
+    }
+
+    /// <summary>Brings forward the editors whose text hasn't been sent, which closing this
+    /// session would lose. True if there were any.</summary>
+    public bool ShowUnsentEditors()
+    {
+        var unsent = allEditors.Where(e => e.Modified).ToList();
+        foreach (var editor in unsent) editor.Activate();
+        if (unsent.Count > 0) Session.Output.Notice("Send or close the programs you’re editing first.");
+        return unsent.Count > 0;
     }
 
     /// <summary>Opens the last program sent from an editor again, at the first error the server

@@ -90,7 +90,7 @@ internal sealed class CodeEditorWindow : Window
         AppWindow.Resize(new Windows.Graphics.SizeInt32((int)(860 * scale), (int)(680 * scale)));
 
         var bar = new CommandBar { DefaultLabelPosition = CommandBarDefaultLabelPosition.Right, HorizontalAlignment = HorizontalAlignment.Left, Background = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent) };
-        bar.PrimaryCommands.Add(Command("Send", Symbol.Send, "editor-send", Send));
+        bar.PrimaryCommands.Add(Command("Send", Symbol.Send, "editor-send", () => Send()));
         bar.PrimaryCommands.Add(Command("Re-indent", Symbol.AlignLeft, "editor-reindent", Reindent));
         bar.PrimaryCommands.Add(Command("Find", Symbol.Find, "editor-find", ShowFind));
         languages = Form.Choice(null, CodeLanguages.All, language, id =>
@@ -168,7 +168,7 @@ internal sealed class CodeEditorWindow : Window
         {
             Action? act = Shortcuts.Match("editor", e) switch
             {
-                "editor-send" => Send,
+                "editor-send" => () => Send(),
                 "editor-reindent" => Reindent,
                 "editor-find" => ShowFind,
                 "editor-find-next" => () => editor.FindNext(),
@@ -228,9 +228,23 @@ internal sealed class CodeEditorWindow : Window
     /// <summary>The server sent the program again.</summary>
     public void Reload(JsonNode again)
     {
-        request = again.DeepClone();
-        Load();
+        // Not over changes that haven't been sent.
+        if (!Modified)
+        {
+            request = again.DeepClone();
+            Load();
+        }
         Activate();
+    }
+
+    /// <summary>It holds text that hasn't been sent.</summary>
+    public bool Modified => Text != saved;
+
+    /// <summary>Closes without asking about unsent text.</summary>
+    public void Discard()
+    {
+        closing = true;
+        Close();
     }
 
     private void ApplyLanguage()
@@ -240,11 +254,18 @@ internal sealed class CodeEditorWindow : Window
         editor.EnableSyntaxHighlighting = rules is not null;
     }
 
-    private void Send()
+    /// <summary>False if it couldn't be sent, which leaves the text counted as unsent.</summary>
+    private bool Send()
     {
         ClearErrors();
-        saved = Text;
-        session.SaveEdit(request, saved);
+        var text = Text;
+        if (!session.SaveEdit(request, text))
+        {
+            AddError(0, session.IsClosed ? "Not sent: this world’s tab has closed." : "Not sent: the world isn’t connected.");
+            return false;
+        }
+        saved = text;
+        return true;
     }
 
     private void Reindent()
@@ -356,7 +377,7 @@ internal sealed class CodeEditorWindow : Window
         dialog.SecondaryButtonText = "Discard";
         var answer = await Form.Show(dialog);
         if (answer == ContentDialogResult.None) return;
-        if (answer == ContentDialogResult.Primary) Send();
+        if (answer == ContentDialogResult.Primary && !Send()) return;
         closing = true;
         Close();
     }

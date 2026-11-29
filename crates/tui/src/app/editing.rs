@@ -298,9 +298,14 @@ impl App {
                 // Remember what was sent, so Alt+E can reopen it if the server reports errors.
                 let sent = EditRequest { content: text.clone(), ..request.clone() };
                 self.sessions[idx].last_edit = Some((sent, None));
-                let out = self.sessions[idx].engine.save_edit(&request, &text);
+                let (was_sent, out) = self.sessions[idx].engine.save_edit(&request, &text);
                 self.apply(idx, out);
-                self.toast(&format!("Sent {}", request.name));
+                if was_sent {
+                    self.toast(&format!("Sent {}", request.name));
+                } else {
+                    // The editor has gone, so the text would be lost; Alt+E reopens it.
+                    self.toast(&format!("{} wasn't sent. Once you're connected, Reopen the Last Program brings it back", request.name));
+                }
             }
             External::EditInput { session, puppet } => {
                 if let Some(input) = self.input_of(session, puppet.as_deref()) {

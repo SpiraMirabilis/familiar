@@ -36,6 +36,11 @@ return this.sessions;
 OOB_COMMAND = r'''
 "Catches the client's MCP lines when the server hands #$# lines to the command parser.";
 "(Servers built with OUT_OF_BAND_PREFIX send them to #0:do_out_of_band_command instead.)";
+"Only as a command the player's own client typed: another verb calling this one could set";
+"argstr and speak MCP as whoever `player' is, with their permissions.";
+if (callers() && caller != this && !caller_perms().wizard)
+  return E_PERM;
+endif
 this:handle_line(argstr ? verb + " " + argstr | verb);
 '''
 
@@ -431,7 +436,8 @@ if (name == "me")
 elseif (name == "here")
   o = player.location;
 elseif (index(name, "#") == 1)
-  o = toobj(name);
+  "toobj() of anything it can't read (\"#abc\") is #0, the system object.";
+  o = match(name, "^#-?[0-9]+$") ? toobj(name) | #-1;
 elseif (index(name, "$") == 1)
   o = `#0.(name[2..$]) ! ANY => #-1';
 elseif (respond_to(player, "my_match_object"))
@@ -451,6 +457,11 @@ endif
 set_task_perms(player);
 colon = index(reference, ":");
 dot = index(reference, ".");
+if ((colon || dot) && !match(reference[1..(colon ? colon | dot) - 1], "^#-?[0-9]+$"))
+  "toobj() of anything else is #0, the system object.";
+  player:tell(reference, " was not saved: it doesn't name an object by its number.");
+  return;
+endif
 if (colon)
   o = toobj(reference[1..colon - 1]);
   name = reference[colon + 1..$];

@@ -27,6 +27,18 @@ use crate::{KeyChord, Logger};
 /// matches its own output can't flood the server.
 const MAX_SENDS: usize = 20;
 const SEND_WINDOW: Duration = Duration::from_secs(2);
+/// The same, for a loop that goes round through a slow server: each lap takes a round trip, so
+/// it never sends fast enough for the limit above.
+const MAX_SENDS_SLOW: usize = 150;
+const SEND_WINDOW_SLOW: Duration = Duration::from_secs(60);
+/// Scripts may send in bursts (a speedwalk), so only their sustained rate is limited.
+const MAX_SCRIPT_SENDS: usize = 300;
+
+/// Whether one more send at `now` stays within `max` per `window`, going by the earlier sends in
+/// `recent` (oldest first).
+fn within_rate(recent: &std::collections::VecDeque<Instant>, now: Instant, max: usize, window: Duration) -> bool {
+    recent.iter().rev().take_while(|&&at| now.duration_since(at) <= window).count() < max
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -236,6 +248,9 @@ pub struct Engine {
     heard: agent::Heard,
     /// How deeply script actions are nested (a script typing input that runs a script...).
     script_depth: u32,
+    /// When scripts sent lately, and whether they've been stopped from sending for flooding.
+    script_sends: std::collections::VecDeque<Instant>,
+    script_sends_off: bool,
     /// Commands waiting to run (/delay).
     delays: Vec<Delay>,
     next_delay_id: u32,
@@ -288,6 +303,8 @@ impl Engine {
             next_agent_call: 1,
             heard: Default::default(),
             script_depth: 0,
+            script_sends: Default::default(),
+            script_sends_off: false,
             delays: Vec::new(),
             next_delay_id: 1,
         };
@@ -295,10 +312,14 @@ impl Engine {
         engine.replay_restore(&mut out);
         let path = familiar_config::map_path(&engine.world.name);
         match Atlas::load(&path) {
-            Ok(map) => engine.map = map,
-            Err(e) => out.push(Output::Notice(format!("Couldn't load the map: {e}"))),
+            Ok(map) => {
+                engine.map = map;
+                engine.map_path = Some(path);
+            }
+            // The file is left alone: saving the empty map over it would lose whatever a repair
+            // could still recover.
+            Err(e) => out.push(Output::Notice(format!("Couldn't load the map, so this session's map won't be saved: {e}"))),
         }
-        engine.map_path = Some(path);
         (engine, out)
     }
 
@@ -378,6 +399,30 @@ impl Engine {
         &self.world
     }
 
+    /// A world was renamed in the config, from `from` to `to`: has the sessions open on it (those
+    /// of `engines` that are) follow it, and moves its files. Call this before reloading them.
+    pub fn world_renamed<'a>(engines: impl IntoIterator<Item = &'a mut Engine>, from: &str, to: &str) {
+        let mut open: Vec<&mut Engine> = engines.into_iter().filter(|e| e.world.name == from).collect();
+        // Maps are written under the old name before the file moves to the new one.
+        for engine in &mut open {
+            let _ = engine.save_map();
+        }
+        familiar_config::rename_world_files(from, to);
+        for engine in open {
+            engine.rename_world(to);
+        }
+    }
+
+    /// The world was renamed in the config. Without this, the next [`Engine::reload`] wouldn't
+    /// find it there, and the session would lose its world's and character's rules. The map is
+    /// saved under the new name from now on (see `familiar_config::rename_world_files`).
+    pub fn rename_world(&mut self, name: &str) {
+        self.world.name = name.to_string();
+        if self.map_path.is_some() {
+            self.map_path = Some(familiar_config::map_path(name));
+        }
+    }
+
     pub fn scopes(&self) -> &[Scope] {
         &self.scopes
     }
@@ -414,6 +459,8 @@ impl Engine {
             t.suspended = false;
             t.recent_sends.clear();
         }
+        self.script_sends.clear();
+        self.script_sends_off = false;
     }
 
     /// Which app's shortcuts notices should mention ([`keymap::Platform::Terminal`] for the
@@ -547,45 +594,82 @@ impl Engine {
 
     /// Sends the user's edited text: back to the server for an MCP simpleedit request, or line
     /// by line for a scratch editor. Afterwards, compile errors in the replies are reported.
-    pub fn save_edit(&mut self, request: &EditRequest, content: &str) -> Vec<Output> {
-        let out = if request.is_local() {
-            let lines: Vec<&str> = content.lines().collect();
-            for line in &lines {
-                self.send_raw(line);
-            }
-            vec![Output::Notice(format!("Sent {} lines", lines.len()))]
+    /// Returns whether it was sent; if not, the notice says why and the editor should keep the
+    /// text as unsent.
+    pub fn save_edit(&mut self, request: &EditRequest, content: &str) -> (bool, Vec<Output>) {
+        let unsent = |why: &str| (false, vec![Output::Notice(format!("\"{}\" wasn't sent: {why}", request.name))]);
+        if !self.is_connected() {
+            return unsent("not connected");
+        }
+        let mut out = Vec::new();
+        let lines: Vec<String> = if request.is_local() {
+            content.lines().map(str::to_string).collect()
         } else {
-            let mut out = Vec::new();
-            for line in self.mcp.simpleedit_set(&request.reference, &request.kind, content) {
-                if self.mcp_debug {
-                    out.push(Output::Notice(format!("MCP → {line}")));
-                }
-                self.send_raw(&line);
+            let lines = self.mcp.simpleedit_set(&request.reference, &request.kind, content);
+            if lines.is_empty() {
+                // After a reconnection, until the server starts MCP again.
+                return unsent("the server hasn't started MCP on this connection");
             }
-            out.push(Output::Notice(format!("Sent your changes to \"{}\"", request.name)));
-            out
+            lines
         };
+        for line in &lines {
+            if !request.is_local() && self.mcp_debug {
+                out.push(Output::Notice(format!("MCP → {line}")));
+            }
+            if !self.send_raw(line) {
+                out.push(Output::Notice(format!("\"{}\" wasn't sent: the connection closed", request.name)));
+                return (false, out);
+            }
+        }
+        out.push(Output::Notice(if request.is_local() {
+            format!("Sent {} lines", lines.len())
+        } else {
+            format!("Sent your changes to \"{}\"", request.name)
+        }));
         self.compile_watch = Some((request.reference.clone(), Instant::now() + COMPILE_WATCH));
-        out
+        (true, out)
     }
 
     /// Records a trigger send. Returns false (and suspends the trigger) if it's firing too often.
     fn note_trigger_send(&mut self, index: usize, out: &mut Vec<Output>) -> bool {
         let t = &mut self.rules.triggers[index];
         let now = Instant::now();
-        while t.recent_sends.front().is_some_and(|&at| now.duration_since(at) > SEND_WINDOW) {
+        while t.recent_sends.front().is_some_and(|&at| now.duration_since(at) > SEND_WINDOW_SLOW) {
             t.recent_sends.pop_front();
         }
-        if t.recent_sends.len() >= MAX_SENDS {
+        let over = [(MAX_SENDS, SEND_WINDOW), (MAX_SENDS_SLOW, SEND_WINDOW_SLOW)].into_iter().find(|&(max, window)| !within_rate(&t.recent_sends, now, max, window));
+        if let Some((max, window)) = over {
             t.suspended = true;
             out.push(Output::Notice(format!(
-                "Trigger \"{}\" fired more than {MAX_SENDS} times in {} seconds, so it is off until you reconnect or edit your triggers.",
+                "Trigger \"{}\" fired more than {max} times in {} seconds, so it is off until you reconnect or edit your triggers.",
                 t.label(),
-                SEND_WINDOW.as_secs()
+                window.as_secs()
             )));
             return false;
         }
         t.recent_sends.push_back(now);
+        true
+    }
+
+    /// Records a send by a script. Returns false, and stops scripts sending, if they send too
+    /// often for too long (a script answering its own output through the server).
+    fn note_script_send(&mut self, out: &mut Vec<Output>) -> bool {
+        if self.script_sends_off {
+            return false;
+        }
+        let now = Instant::now();
+        while self.script_sends.front().is_some_and(|&at| now.duration_since(at) > SEND_WINDOW_SLOW) {
+            self.script_sends.pop_front();
+        }
+        if !within_rate(&self.script_sends, now, MAX_SCRIPT_SENDS, SEND_WINDOW_SLOW) {
+            self.script_sends_off = true;
+            out.push(Output::Notice(format!(
+                "Scripts sent more than {MAX_SCRIPT_SENDS} commands in {} seconds, so what they send is dropped until you reconnect or use /script reload.",
+                SEND_WINDOW_SLOW.as_secs()
+            )));
+            return false;
+        }
+        self.script_sends.push_back(now);
         true
     }
 

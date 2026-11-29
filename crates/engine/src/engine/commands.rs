@@ -336,7 +336,9 @@ impl Engine {
             let decoded = familiar_config::paths::percent_decode(command).replace(['\r', '\n'], "");
             self.send_command(&decoded, &mut out);
         } else if let Some(text) = uri.strip_prefix("prompt:") {
-            out.push(Output::SetInput(familiar_config::paths::percent_decode(text)));
+            // One line only: a second one could hide a client command behind what's shown.
+            let decoded = familiar_config::paths::percent_decode(text);
+            out.push(Output::SetInput(decoded.lines().next().unwrap_or("").to_string()));
         } else if crate::media::is_safe_open_uri(uri) {
             out.push(Output::OpenUri(uri.to_string()));
         } else {

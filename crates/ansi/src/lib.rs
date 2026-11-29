@@ -1,7 +1,7 @@
 //! ANSI/ECMA-48 parsing into styled lines.
 //!
-//! [`AnsiParser`] turns one decoded line at a time into a [`StyledLine`]. SGR state (and an open
-//! OSC 8 hyperlink) carries over between lines, as it does in a terminal. Every CSI, OSC and
+//! [`AnsiParser`] turns one decoded line at a time into a [`StyledLine`]. SGR state carries over
+//! between lines, as it does in a terminal (an open OSC 8 hyperlink doesn't). Every CSI, OSC and
 //! other escape sequence is fully consumed, so unsupported sequences never leak into the text.
 
 mod linkify;
@@ -245,6 +245,9 @@ impl AnsiParser {
         }
         // An escape sequence can't continue past a line break. Drop anything left over.
         self.state = State::Ground;
+        // Nor can a link: colours carry on to the next line, but a link the server never closed
+        // would turn everything after it into something that sends a command when clicked.
+        self.style.link = None;
         line
     }
 
@@ -630,6 +633,16 @@ mod tests {
     fn osc8_with_bel_and_params() {
         let l = parse("\x1b]8;id=1;send:look\x07look\x1b]8;;\x07");
         assert_eq!(l.spans[0].style.link.as_deref(), Some("send:look"));
+    }
+
+    #[test]
+    fn an_unclosed_link_ends_with_its_line() {
+        let mut p = AnsiParser::new();
+        let first = p.parse_line("\x1b[31m\x1b]8;;send:quit\x07click");
+        assert_eq!(first.spans[0].style.link.as_deref(), Some("send:quit"));
+        let next = p.parse_line("someone else's text");
+        assert_eq!(next.spans[0].style.link, None);
+        assert_ne!(next.spans[0].style.fg, Style::default().fg, "the colour still carries over");
     }
 
     #[test]

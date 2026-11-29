@@ -14,8 +14,21 @@ internal static class Json
 
     public static string Str(this JsonNode? node, string key) => node.OptStr(key) ?? "";
 
-    public static double? OptNum(this JsonNode? node, string key) =>
-        At(node, key) is JsonValue v && v.TryGetValue<double>(out var d) ? d : null;
+    /// <summary>A number, whatever it's held as. A value read from JSON converts to any numeric
+    /// type, but one the app put there itself (a long from a settings field, say) only reads
+    /// back as the type it was given.</summary>
+    public static double? OptNum(this JsonNode? node, string key)
+    {
+        if (At(node, key) is not JsonValue v) return null;
+        if (v.TryGetValue<double>(out var d)) return d;
+        if (v.TryGetValue<long>(out var l)) return l;
+        if (v.TryGetValue<int>(out var i)) return i;
+        if (v.TryGetValue<ulong>(out var ul)) return ul;
+        if (v.TryGetValue<uint>(out var ui)) return ui;
+        if (v.TryGetValue<float>(out var f)) return f;
+        if (v.TryGetValue<decimal>(out var m)) return (double)m;
+        return null;
+    }
 
     public static double Num(this JsonNode? node, string key) => node.OptNum(key) ?? 0;
 

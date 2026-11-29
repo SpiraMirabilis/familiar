@@ -160,3 +160,32 @@ fn ire_non_numeric_area_and_exit_retarget_and_next_id() {
     assert_eq!(loaded.add_room("Next", "Z", None), 43);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn bad_numbers_from_the_server_or_a_file_are_made_safe() {
+    // A coordinate that overflows when scaled to map units is ignored.
+    let info = RoomInfo::parse(r#"{"num":1,"name":"A","area":"Z","coord":{"x":1e308,"y":0}}"#).unwrap();
+    assert_eq!(info.position, None);
+
+    // Whatever reaches the atlas is finite, so the saved file can always be read back.
+    let mut atlas = Atlas::default();
+    let a = atlas.add_room("A", "Z", Some((f64::INFINITY, f64::NAN)));
+    atlas.move_room(a, f64::NEG_INFINITY, 1e300);
+    let b = atlas.insert_room("B", "Z", (0.0, 0.0, f64::INFINITY, f64::NAN), None);
+    let json = serde_json::to_string(&atlas).unwrap();
+    assert!(!json.contains("null"), "{json}");
+    let back: Atlas = serde_json::from_str(&json).unwrap();
+    assert!(back.room(b).unwrap().w.is_finite());
+
+    // A file saved with an infinity (written as null) loads, a key wins over a mismatched id,
+    // and a huge next_id doesn't overflow or reuse an id.
+    let dir = std::env::temp_dir().join(format!("mu-map-bad-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bad.json");
+    std::fs::write(&path, r#"{"next_id": 18446744073709551615, "rooms": {"1": {"id": 7, "name": "Hi", "area": "Z", "x": null, "y": 0}}}"#).unwrap();
+    let mut loaded = Atlas::load(&path).unwrap();
+    assert_eq!(loaded.room(1).unwrap().id, 1);
+    assert_eq!(loaded.room(1).unwrap().x, 0.0);
+    assert_eq!(loaded.add_room("Next", "Z", None), 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}

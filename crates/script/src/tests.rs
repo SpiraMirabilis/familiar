@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use familiar_engine::script::{ScriptAction, ScriptContext, ScriptHost};
 
-use super::JsHost;
+use super::{JsHost, TIME_LIMIT};
 
 fn host() -> JsHost {
     JsHost::new().expect("QuickJS starts")
@@ -170,6 +170,21 @@ fn runaway_scripts_are_stopped() {
     assert!(started.elapsed() < Duration::from_secs(5));
     // The runtime still works afterwards.
     assert_eq!(js.eval("2 * 21").unwrap().as_deref(), Some("42"));
+}
+
+#[test]
+fn hooks_that_keep_overrunning_are_turned_off() {
+    let mut js = host();
+    js.eval("mu.on('line', () => { for (;;) {} })").unwrap();
+    assert!(js.on_line("one"));
+    assert!(js.on_line("two"));
+    let actions = js.take_actions();
+    assert!(errors(&actions).iter().any(|e| e.contains("/script reload")), "{actions:?}");
+    // No longer called, so this returns at once.
+    let began = Instant::now();
+    assert!(js.on_line("three"));
+    assert!(began.elapsed() < TIME_LIMIT);
+    assert!(js.take_actions().is_empty());
 }
 
 #[test]

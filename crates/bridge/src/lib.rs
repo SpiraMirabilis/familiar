@@ -570,6 +570,11 @@ impl State {
 
     fn set_config(&mut self, args: &Value) -> Reply {
         let config: Config = serde_json::from_value(args.get("config").cloned().unwrap_or_default()).map_err(|e| format!("bad config: {e}"))?;
+        // Sessions open on a world whose name was edited follow it to the new name, rather than
+        // losing track of their world.
+        if let Some((from, to)) = self.config.renamed_world(&config) {
+            Engine::world_renamed(self.sessions.values_mut().map(|s| &mut s.engine), &from, &to);
+        }
         self.config = config;
         let saved = self.save();
         self.reload_sessions();
@@ -740,8 +745,8 @@ impl State {
             "session.save_edit" => {
                 let (id, session) = self.session(args)?;
                 let request = args.get("request").and_then(json::parse_edit_request).ok_or("bad \"request\"")?;
-                let out = session.engine.save_edit(&request, text(args, "content")?);
-                self.outputs(id, out)
+                let (sent, out) = session.engine.save_edit(&request, text(args, "content")?);
+                Ok(json!({ "sent": sent, "outputs": self.finish(id, out) }))
             }
             "session.puppet_submit" => {
                 let (id, session) = self.session(args)?;

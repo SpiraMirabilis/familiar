@@ -96,7 +96,8 @@ fn rect(text: &str) -> Option<(f64, f64, f64, f64)> {
         .map(|p| p.trim().parse::<f64>().ok().filter(|n| n.is_finite()))
         .collect::<Option<_>>()?;
     match v.as_slice() {
-        [l, t, r, b] => Some((l.min(*r), t.min(*b), (r - l).abs(), (b - t).abs())),
+        // The differences of two finite numbers can still overflow.
+        [l, t, r, b] => Some((l.min(*r), t.min(*b), (r - l).abs(), (b - t).abs())).filter(|(_, _, w, h)| w.is_finite() && h.is_finite()),
         _ => None,
     }
 }

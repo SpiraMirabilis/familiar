@@ -242,6 +242,9 @@ final class SessionWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowShouldClose(_ sender: NSWindow) -> Bool {
+        // Its editors couldn't send their text once it has closed. Each asks about its own
+        // changes when it's closed.
+        if session.showUnsentEditors() { return false }
         guard session.state == .connected else { return true }
         let alert = NSAlert()
         alert.messageText = "Disconnect from \(session.title)?"

@@ -290,7 +290,7 @@ internal sealed class SettingsPage : UserControl
     private static void OpenFolder(string folder)
     {
         Directory.CreateDirectory(folder);
-        Session.OpenUri(folder);
+        Session.OpenFolder(folder);
     }
 
     /// <summary>Asks for BeipMU's Config.txt and brings in what's in it.</summary>

@@ -37,6 +37,11 @@ fn pair(v: &Value) -> Option<(f64, f64)> {
     Some((num("x", "w")?, num("y", "h")?))
 }
 
+/// Scaling a huge but finite coordinate can overflow to infinity.
+fn finite((x, y): &(f64, f64)) -> bool {
+    x.is_finite() && y.is_finite()
+}
+
 impl RoomInfo {
     pub fn parse(json: &str) -> Option<Self> {
         let v: Value = serde_json::from_str(json).ok()?;
@@ -52,10 +57,10 @@ impl RoomInfo {
                 let parts: Vec<&str> = c.split(',').collect();
                 let x = parts.get(1).and_then(|p| p.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
                 let y = parts.get(2).and_then(|p| p.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
-                x.zip(y).map(|(x, y)| (x * GRID_X, y * GRID_Y))
+                x.zip(y).map(|(x, y)| (x * GRID_X, y * GRID_Y)).filter(finite)
             }
             // Aardwolf: grid cells.
-            (_, Some(c)) => pair(c).map(|(x, y)| (x * GRID_X, y * GRID_Y)),
+            (_, Some(c)) => pair(c).map(|(x, y)| (x * GRID_X, y * GRID_Y)).filter(finite),
             _ => None,
         };
         let exits = match obj.get("exits") {

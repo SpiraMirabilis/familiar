@@ -77,6 +77,8 @@ pub struct SessionView {
     avatars: RefCell<HashMap<String, Vec<(glib::WeakRef<gtk::Picture>, AvatarLink)>>>,
     /// Open code editors by reference ("" for the latest scratch editor), for compile errors.
     editors: RefCell<HashMap<String, Weak<crate::code_editor::CodeEditor>>>,
+    /// Every open code editor (`editors` only knows the latest for each reference).
+    all_editors: RefCell<Vec<Weak<crate::code_editor::CodeEditor>>>,
     /// The last program sent from an editor, and its first compile error (line, message), to
     /// reopen it at (Alt+E).
     last_edit: RefCell<Option<(EditRequest, Option<(u32, String)>)>>,
@@ -157,6 +159,7 @@ impl SessionView {
             media: Rc::default(),
             timer: RefCell::default(),
             editors: RefCell::default(),
+            all_editors: RefCell::default(),
             last_edit: RefCell::default(),
             map: RefCell::default(),
             puppets: RefCell::default(),
@@ -313,6 +316,21 @@ impl SessionView {
     }
 
     /// Re-reads rules and settings after the config changed.
+    /// Brings forward the code editors whose text hasn't been sent, which would be lost if the
+    /// tab closed now. Returns whether there were any.
+    pub fn present_unsent_editors(&self) -> bool {
+        let unsent: Vec<_> = self.all_editors.borrow().iter().filter_map(Weak::upgrade).filter(|e| e.is_modified()).collect();
+        for editor in &unsent {
+            editor.present();
+        }
+        !unsent.is_empty()
+    }
+
+    /// This tab's world has a new name in the config.
+    pub fn rename_world(&self, name: &str) {
+        self.engine.borrow_mut().rename_world(name);
+    }
+
     pub fn reload(self: &Rc<Self>) {
         let out = self.engine.borrow_mut().reload(&self.state.config.borrow());
         self.apply(out);
@@ -465,7 +483,10 @@ impl SessionView {
             clip.stop();
         }
         #[cfg(feature = "webview")]
-        for pane in self.webviews.borrow_mut().drain(..) {
+        // Collected first: closing a window runs its close handler, which borrows the list again.
+        let panes: Vec<_> = self.webviews.borrow_mut().drain(..).collect();
+        #[cfg(feature = "webview")]
+        for pane in panes {
             if let Some(win) = pane.window {
                 win.close();
             }
@@ -535,7 +556,7 @@ impl SessionView {
                     if let Some(rules) = self.state.config.borrow_mut().rules_mut(&scope) {
                         rules.variables = variables;
                     }
-                    if let Err(e) = self.state.save() {
+                    if let Err(e) = self.state.save_soon() {
                         self.output.notice(&e);
                     }
                 }
@@ -715,15 +736,22 @@ impl SessionView {
         let weak = Rc::downgrade(self);
         let sent = request.clone();
         let editor = crate::code_editor::CodeEditor::open(parent.as_ref(), self.state.clone(), request, move |text| {
-            if let Some(this) = weak.upgrade() {
-                // Remembered so it can be reopened at its first compile error.
-                *this.last_edit.borrow_mut() = Some((EditRequest { content: text.clone(), ..sent.clone() }, None));
-                let out = this.engine.borrow_mut().save_edit(&sent, &text);
-                this.apply(out);
+            let Some(this) = weak.upgrade() else { return Err("its tab has closed".into()) };
+            // Remembered so it can be reopened at its first compile error.
+            *this.last_edit.borrow_mut() = Some((EditRequest { content: text.clone(), ..sent.clone() }, None));
+            let (was_sent, out) = this.engine.borrow_mut().save_edit(&sent, &text);
+            let connected = this.engine.borrow().is_connected();
+            this.apply(out);
+            match (was_sent, connected) {
+                (true, _) => Ok(()),
+                (false, false) => Err("not connected".into()),
+                (false, true) => Err("see the world's window".into()),
             }
         });
         self.editors.borrow_mut().retain(|_, e| e.strong_count() > 0);
         self.editors.borrow_mut().insert(request.reference.clone(), Rc::downgrade(&editor));
+        self.all_editors.borrow_mut().retain(|e| e.strong_count() > 0);
+        self.all_editors.borrow_mut().push(Rc::downgrade(&editor));
         // Keep the editor alive until its window closes.
         let keep = RefCell::new(Some(editor.clone()));
         editor.window.connect_destroy(move |_| {

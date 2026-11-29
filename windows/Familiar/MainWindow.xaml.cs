@@ -210,6 +210,8 @@ public sealed partial class MainWindow : Window
     {
         if (tab.Content is SessionView view)
         {
+            // Its editors couldn't send their text once it has closed.
+            if (view.ShowUnsentEditors()) return;
             // Its puppets' tabs go with it.
             foreach (var puppet in Tabs.TabItems.OfType<TabViewItem>().Where(t => ReferenceEquals(t.Tag, view)).ToList()) Tabs.TabItems.Remove(puppet);
             view.Shut();
@@ -243,6 +245,11 @@ public sealed partial class MainWindow : Window
 
     private async void OnClosing(Microsoft.UI.Windowing.AppWindow sender, Microsoft.UI.Windowing.AppWindowClosingEventArgs args)
     {
+        if (!closing && Views.Count(v => v.ShowUnsentEditors()) > 0)
+        {
+            args.Cancel = true;
+            return;
+        }
         var connected = Views.Where(v => v.Session.State == ConnectionState.Connected).ToList();
         if (connected.Count > 0 && !closing)
         {
@@ -265,10 +272,17 @@ public sealed partial class MainWindow : Window
                 return;
             }
             closing = true;
+            // Before Close(), in case closing from code doesn't come back through here.
+            ShutSessions();
             Close();
             return;
         }
-        // Saves each world's map.
+        ShutSessions();
+    }
+
+    /// <summary>Closes every session and its windows, which saves each world's map. Safe to do twice.</summary>
+    private void ShutSessions()
+    {
         foreach (var view in Views.ToList())
         {
             view.Shut();
@@ -356,7 +370,7 @@ public sealed partial class MainWindow : Window
     private static void OpenFolder(string folder)
     {
         Directory.CreateDirectory(folder);
-        Session.OpenUri(folder);
+        Session.OpenFolder(folder);
     }
 
     /// <summary>The app's own client commands, besides the engine's.</summary>

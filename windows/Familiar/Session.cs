@@ -123,13 +123,15 @@ internal sealed partial class Session
     public void AgentStop() => Call("agent.stop");
 
     public void PuppetSubmit(string name, string text) => Call("session.puppet_submit", Json.Args(("name", name), ("text", text)));
-    public void SaveEdit(JsonNode request, string content)
+    /// <summary>False if it couldn't be sent (not connected, or this session has closed): the
+    /// editor then still holds the only copy.</summary>
+    public bool SaveEdit(JsonNode request, string content)
     {
         // Remembered, so it can be reopened if the server finds errors in it.
         var sent = request.DeepClone();
         sent["content"] = content;
         LastEdit = (sent, null);
-        Call("session.save_edit", Json.Args(("request", request), ("content", content)));
+        return Call("session.save_edit", Json.Args(("request", request), ("content", content))).Bool("sent");
     }
 
     /// <summary>The last program sent back from an editor, and the first compile error the
@@ -322,6 +324,20 @@ internal sealed partial class Session
         Unread = true;
         if (important) Important = true;
         Changed?.Invoke();
+    }
+
+    /// <summary>Shows one of the app's own folders in Explorer. Not through OpenUri: a path
+    /// isn't one of the schemes that allows, which are for links from a world.</summary>
+    public static async void OpenFolder(string folder)
+    {
+        try
+        {
+            await Windows.System.Launcher.LaunchFolderPathAsync(folder);
+        }
+        catch (Exception e)
+        {
+            System.Diagnostics.Debug.WriteLine($"Familiar: opening {folder}: {e.Message}");
+        }
     }
 
     public static async void OpenUri(string uri)

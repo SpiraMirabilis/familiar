@@ -98,12 +98,18 @@ pub struct CodeEditor {
     send_button: gtk::Button,
     more: gtk::MenuButton,
     state: Rc<AppState>,
-    on_send: Box<dyn Fn(String)>,
+    on_send: Box<dyn Fn(String) -> Result<(), String>>,
 }
 
 impl CodeEditor {
-    /// Opens an editor for `request`. `on_send` gets the text each time the user sends it.
-    pub fn open(parent: Option<&gtk::Window>, state: Rc<AppState>, request: &EditRequest, on_send: impl Fn(String) + 'static) -> Rc<Self> {
+    /// Opens an editor for `request`. `on_send` gets the text each time the user sends it, and
+    /// says why if it couldn't be sent.
+    pub fn open(
+        parent: Option<&gtk::Window>,
+        state: Rc<AppState>,
+        request: &EditRequest,
+        on_send: impl Fn(String) -> Result<(), String> + 'static,
+    ) -> Rc<Self> {
         install_languages();
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_highlight_matching_brackets(true);
@@ -276,8 +282,14 @@ impl CodeEditor {
     fn send(&self) {
         self.clear_errors();
         let text = self.buffer.text(&self.buffer.start_iter(), &self.buffer.end_iter(), false).to_string();
-        (self.on_send)(text);
-        self.buffer.set_modified(false);
+        // Only sent text counts as saved: otherwise closing the window would drop it unasked.
+        match (self.on_send)(text) {
+            Ok(()) => {
+                self.title.set_subtitle("");
+                self.buffer.set_modified(false);
+            }
+            Err(why) => self.title.set_subtitle(&format!("Not sent: {why}")),
+        }
     }
 
     /// Marks a compile error. `line` counts from 1.
