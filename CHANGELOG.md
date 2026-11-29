@@ -1,5 +1,61 @@
 # Changelog
 
+## 0.7.2 (2026-11-29)
+
+- Fixed crashes:
+  - The terminal client no longer panics when Tab completion is used again after the cursor has
+    moved.
+  - The GTK client no longer aborts when a tab or the window is closed while a web view is open
+    in its own window.
+- Fixed ways to lose work:
+  - A `Room.Info` coordinate too large to store no longer makes the saved map unreadable, maps
+    already saved that way load again, and a map that can't be loaded is left alone rather than
+    overwritten.
+  - Program editors only count text as sent when it was. Sending while disconnected says so and
+    keeps the text as unsent, and the GTK, Windows and macOS apps won't close a tab or quit
+    while an editor has unsent text. On Windows and macOS a second `/edit` no longer replaces
+    the first, and the Windows editor keeps unsent edits when the server sends the program
+    again.
+  - In the terminal client, a config with a mistake in it after `/config` is no longer
+    overwritten by the next change; nothing is saved until it's fixed.
+  - Saving keeps a config file that's a symlink as a symlink, is synced to disk before it
+    replaces the old file, and cleans up after a failed write.
+- Security:
+  - MOO: the MCP feature's `#$#*` verb now checks its caller. Without that, on servers that
+    hand `#$#` lines to the command parser, a programmer's verb run by another player could
+    speak MCP as that player. Malformed object numbers no longer mean `#0`, and the agent
+    tools' `set_property` only accepts a literal. Reinstall `mcp-feature.moo` and
+    `agent_tools.moo` to get these.
+  - The MCP start line is only answered a few times in a row without the server using the
+    key, and text that looks like MCP is shown rather than hidden until it has.
+  - The built-in `claude` and `codex` agents no longer get the MCP server's secret address on
+    their command line, where other users of the computer could read it. For your own agents,
+    see `{endpoint}` and `$FAMILIAR_MCP_TOKEN` in the README.
+  - A link the server never closed ends with its line, and a `prompt:` link fills in one line
+    only.
+  - The terminal client's temporary files for `$EDITOR` are in a private folder with a name
+    that can't be guessed, and two edits with the same name no longer share a file.
+- Other fixes:
+  - On servers that don't mark their prompts, a prompt the same as the last one is shown again.
+  - Scrolled-back output in the terminal client stays where it is once the scrollback is full.
+  - "Whole word" works for patterns that start or end with punctuation, such as `(OOC)`, and a
+    plain alias can be several words.
+  - With the Windows-1252 fallback, a byte that encoding doesn't define no longer swallows the
+    rest of the line.
+  - A trigger or script that answers its own output through a slow server is stopped, and
+    script handlers that keep running past the time limit are turned off until
+    `/script reload`.
+  - Renaming a world no longer strips its rules from the tabs open on it; its map and its
+    agent's folder move to the new name.
+  - GTK: the search's current match no longer spreads over new output, and a variable set on
+    every line no longer rewrites the config and restyles the window each time.
+  - Agents: the first `/agent` can't hang on a shell whose startup files leave something
+    running, and a tool call is given as long as the tool asked for.
+  - `familiar-cli` exits with an error when the connection fails, and waits for the reply to
+    input from a pipe.
+  - Windows: changing a number in Settings no longer cuts the scrollback and history short
+    until the next start, and the Open Folder buttons work again.
+
 ## 0.7.1 (2026-11-27)
 
 - Security and protocol hardening across the engine, network layer, scripting sandbox, agent
