@@ -40,6 +40,9 @@ struct Args {
     bnc_plaintext: bool,
 }
 
+/// How long the server must be quiet, after piped input has ended, before disconnecting.
+const LINGER: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
@@ -76,6 +79,11 @@ async fn main() -> Result<()> {
     let mut stdin_open = true;
     let mut ansi = AnsiParser::new();
     let mut out = Output::default();
+    // Input from a pipe has ended: the connection stays open for the reply, until the server
+    // has been quiet for a while. (At a terminal, the end of input is Ctrl+D: leave at once.)
+    let piped = !std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let mut lingering = false;
+    let mut failed = false;
 
     loop {
         tokio::select! {
@@ -104,7 +112,10 @@ async fn main() -> Result<()> {
                     SessionEvent::Notice(text) => out.notice(&text),
                     SessionEvent::Disconnected { error } => {
                         match error {
-                            Some(e) => out.notice(&format!("Disconnected: {e}")),
+                            Some(e) => {
+                                failed = true;
+                                out.notice(&format!("Disconnected: {e}"));
+                            }
                             None => out.notice("Disconnected"),
                         }
                         break;
@@ -127,10 +138,23 @@ async fn main() -> Result<()> {
                 }
                 None => {
                     stdin_open = false;
-                    session.disconnect();
+                    if piped {
+                        lingering = true;
+                    } else {
+                        session.disconnect();
+                    }
                 }
             },
+            // Starts again whenever something arrives, as the select is entered afresh.
+            _ = tokio::time::sleep(LINGER), if lingering => {
+                lingering = false;
+                session.disconnect();
+            }
         }
+    }
+    if failed {
+        // The reason has been printed; scripts go by the exit status.
+        std::process::exit(1);
     }
     Ok(())
 }

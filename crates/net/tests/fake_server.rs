@@ -90,3 +90,30 @@ async fn connection_refused() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+/// Without GA/EOR, the prompt after a command is the same bytes as the one before it. It still
+/// has to be shown again.
+#[tokio::test]
+async fn the_same_prompt_is_shown_again() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"Welcome\r\n> ").await.unwrap();
+        read_until(&mut sock, b"look\r\n").await;
+        sock.write_all(b"You look around.\r\n> ").await.unwrap();
+        read_until(&mut sock, b"quit\r\n").await;
+    });
+
+    let mut opts = SessionOptions::new(ConnectOptions::new("127.0.0.1", port));
+    opts.prompt_timeout = Some(Duration::from_millis(50));
+    let (handle, mut rx) = spawn_session(opts);
+    assert!(matches!(next_event(&mut rx).await, SessionEvent::Connected { .. }));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Line("Welcome".into()));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::PartialLine("> ".into()));
+    handle.send_line("look");
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Line("> You look around.".into()));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::PartialLine("> ".into()));
+    handle.send_line("quit");
+    server.await.unwrap();
+}

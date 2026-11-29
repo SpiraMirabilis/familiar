@@ -11,6 +11,8 @@ pub struct Line {
 #[derive(Debug, Default)]
 pub struct LineSplitter {
     partial: Vec<u8>,
+    /// Counts the changes to `partial`.
+    changes: u64,
 }
 
 /// Maximum bytes accumulated for a single unterminated line before flushing a forced split.
@@ -24,6 +26,9 @@ impl LineSplitter {
     /// Splits `data` on LF and returns the complete lines. CR and NUL are dropped.
     pub fn push(&mut self, data: &[u8]) -> Vec<Line> {
         let mut lines = Vec::new();
+        if data.iter().any(|&b| b != b'\r' && b != 0) {
+            self.changes += 1;
+        }
         for &b in data {
             match b {
                 b'\n' => lines.push(Line { bytes: std::mem::take(&mut self.partial), prompt: false }),
@@ -44,6 +49,7 @@ impl LineSplitter {
         if self.partial.is_empty() {
             None
         } else {
+            self.changes += 1;
             Some(Line { bytes: std::mem::take(&mut self.partial), prompt: true })
         }
     }
@@ -52,6 +58,12 @@ impl LineSplitter {
     /// consuming it.
     pub fn partial(&self) -> &[u8] {
         &self.partial
+    }
+
+    /// A number that changes whenever the partial line was added to or ended, even if it ends up
+    /// with the same bytes as before (the same prompt again after a command's output).
+    pub fn changes(&self) -> u64 {
+        self.changes
     }
 }
 

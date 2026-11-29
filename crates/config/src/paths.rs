@@ -141,6 +141,10 @@ fn write_atomic_impl(path: &Path, contents: &[u8], private: bool) -> std::io::Re
     use std::io::Write;
     use std::sync::atomic::{AtomicU32, Ordering};
     static COUNTER: AtomicU32 = AtomicU32::new(0);
+    // A config that's a symlink (dotfile managers do this) is written through to the real file,
+    // rather than replaced by a regular file beside the one it pointed at.
+    let resolved = std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_symlink()).and_then(|_| std::fs::canonicalize(path).ok());
+    let path = resolved.as_deref().unwrap_or(path);
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
@@ -156,9 +160,14 @@ fn write_atomic_impl(path: &Path, contents: &[u8], private: bool) -> std::io::Re
     }
     #[cfg(not(unix))]
     let _ = private;
-    {
-        let mut file = opts.open(&tmp)?;
+    // Synced before the rename, so a power cut can't leave the new name on an empty file.
+    let written = opts.open(&tmp).and_then(|mut file| {
         file.write_all(contents)?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
     }
     let mut tries = 0;
     loop {
@@ -181,6 +190,21 @@ fn write_atomic_impl(path: &Path, contents: &[u8], private: bool) -> std::io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_a_symlink() {
+        let dir = std::env::temp_dir().join(format!("familiar-atomic-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let (real, link) = (dir.join("real/config.toml"), dir.join("config.toml"));
+        std::fs::write(&real, "old").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(dir.join("real")).unwrap().count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn file_urls() {

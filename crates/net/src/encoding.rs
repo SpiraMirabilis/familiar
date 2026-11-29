@@ -43,7 +43,15 @@ impl Encoding {
                 Err(_) => Self::Windows1252.decode(bytes),
             },
             Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
-            Self::Windows1252 => encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes).0.into_owned(),
+            // The five bytes Windows-1252 leaves undefined come out as C1 control characters,
+            // two of which (0x90, 0x9D) start terminal strings that would swallow the rest of
+            // the line. They aren't text in this encoding, so show them as unknown instead.
+            Self::Windows1252 => encoding_rs::WINDOWS_1252
+                .decode_without_bom_handling(bytes)
+                .0
+                .chars()
+                .map(|c| if matches!(c, '\u{81}' | '\u{8d}' | '\u{8f}' | '\u{90}' | '\u{9d}') { '\u{fffd}' } else { c })
+                .collect(),
             Self::Cp437 => bytes
                 .iter()
                 .map(|&b| if b < 0x80 { b as char } else { CP437_HIGH[(b - 0x80) as usize] })
@@ -149,6 +157,11 @@ mod tests {
         assert_eq!(auto.decode(b"caf\xe9 \x93quoted\x94"), "café \u{201c}quoted\u{201d}");
         assert_eq!(auto.encode("☕"), "☕".as_bytes());
         assert_eq!(Encoding::from_name("AUTO"), Some(Encoding::Auto));
+    }
+
+    #[test]
+    fn undefined_cp1252_bytes_are_not_control_characters() {
+        assert_eq!(Encoding::Auto.decode(b"caf\xe9 \x90 the rest \x9d of the line"), "café \u{fffd} the rest \u{fffd} of the line");
     }
 
     #[test]

@@ -331,14 +331,14 @@ impl Buffer {
             self.unseen += 1;
         }
         self.entries.push_back(entry);
-        let mut evicted_rows = 0usize;
+        let mut evicted = false;
         while self.entries.len() > self.max {
-            if let Some(old) = self.entries.pop_front() {
-                evicted_rows += old.row_count(self.width);
-            }
+            evicted |= self.entries.pop_front().is_some();
         }
-        if evicted_rows > 0 && self.scroll > 0 {
-            self.scroll = self.scroll.saturating_sub(evicted_rows);
+        // `scroll` counts from the bottom, so dropping lines from the top doesn't move the view;
+        // it only has to stay within what's left.
+        if evicted && self.scroll > 0 {
+            self.scroll = self.scroll.min(self.total_rows(self.width));
         }
     }
 
@@ -594,5 +594,23 @@ mod tests {
         assert!(b.scroll <= b.total_rows(80));
         let shown = b.visible(80, 10, b.scroll);
         assert_eq!(shown.len(), 10);
+    }
+
+    #[test]
+    fn scrolled_view_stays_put_when_evicting() {
+        let mut b = Buffer::new(100);
+        for i in 0..100 {
+            b.push(StyledLine::plain(format!("line {i}")), Kind::Server);
+        }
+        b.scroll_by(30, 80, 10);
+        let top = |b: &mut Buffer| {
+            let scroll = b.scroll;
+            b.visible(80, 10, scroll)[0].0.line.text.clone()
+        };
+        let before = top(&mut b);
+        for i in 100..105 {
+            b.push(StyledLine::plain(format!("line {i}")), Kind::Server);
+        }
+        assert_eq!(top(&mut b), before);
     }
 }

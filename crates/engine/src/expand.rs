@@ -23,11 +23,14 @@ impl Captures {
         Self { numbered, named, rest: None }
     }
 
-    /// For plain aliases: `$0` is the whole input, `$1`.. are the words after the first, and
-    /// `$*` is everything after the first word.
-    pub fn from_words(input: &str) -> Self {
-        let trimmed = input.trim_start();
-        let rest = trimmed.split_once(char::is_whitespace).map(|(_, r)| r.trim_start().to_string());
+    /// For plain aliases: `$0` is the whole input, `$1`.. are the words after the alias's own
+    /// `skip` words (one, unless its pattern has spaces), and `$*` is everything after them.
+    pub fn from_words(input: &str, skip: usize) -> Self {
+        let mut rest = Some(input.trim_start());
+        for _ in 0..skip {
+            rest = rest.and_then(|r| r.split_once(char::is_whitespace)).map(|(_, r)| r.trim_start());
+        }
+        let rest = rest.map(str::to_string);
         let mut numbered = vec![Some(input.to_string())];
         numbered.extend(rest.as_deref().unwrap_or("").split_whitespace().map(|w| Some(w.to_string())));
         Self { numbered, named: HashMap::new(), rest: Some(rest.unwrap_or_default()) }
@@ -138,15 +141,15 @@ mod tests {
 
     #[test]
     fn alias_words() {
-        let caps = Captures::from_words("k  orc  big");
+        let caps = Captures::from_words("k  orc  big", 1);
         assert_eq!(expand("kill $1 then $2 [$*] {$0}", &caps, vars), "kill orc then big [orc  big] {k  orc  big}");
-        let caps = Captures::from_words("look");
+        let caps = Captures::from_words("look", 1);
         assert_eq!(expand("l $1|$*", &caps, vars), "l |");
     }
 
     #[test]
     fn unicode_is_preserved() {
-        let caps = Captures::from_words("say héllo wörld");
+        let caps = Captures::from_words("say héllo wörld", 1);
         assert_eq!(expand("« $* » ✓", &caps, vars), "« héllo wörld » ✓");
     }
 }

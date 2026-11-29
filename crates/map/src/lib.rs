@@ -40,11 +40,13 @@ pub struct Room {
     pub name: String,
     #[serde(default)]
     pub area: String,
+    #[serde(deserialize_with = "lenient_coord")]
     pub x: f64,
+    #[serde(deserialize_with = "lenient_coord")]
     pub y: f64,
-    #[serde(default = "default_w")]
+    #[serde(default = "default_w", deserialize_with = "lenient_coord")]
     pub w: f64,
-    #[serde(default = "default_h")]
+    #[serde(default = "default_h", deserialize_with = "lenient_coord")]
     pub h: f64,
     /// The server's id for the room (GMCP Room.Info "num"), when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -62,6 +64,21 @@ fn default_w() -> f64 {
 
 fn default_h() -> f64 {
     ROOM_H
+}
+
+/// The furthest from the origin a room can be. Far beyond any real map, but small enough that
+/// arithmetic on positions stays finite.
+const COORD_LIMIT: f64 = 1e9;
+
+/// A position or size that's safe to keep: finite (JSON can't hold anything else, so one
+/// infinity would make the saved map unreadable) and within [`COORD_LIMIT`].
+fn coord(v: f64) -> f64 {
+    if v.is_finite() { v.clamp(-COORD_LIMIT, COORD_LIMIT) } else { 0.0 }
+}
+
+/// Reads a number, taking `null` (what an infinity was saved as before they were refused) as 0.
+fn lenient_coord<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    Ok(coord(Option::<f64>::deserialize(d)?.unwrap_or(0.0)))
 }
 
 impl Room {
@@ -96,7 +113,11 @@ pub struct Atlas {
 impl Atlas {
     fn rebuild_index(&mut self) {
         self.server_ids.clear();
-        for (&id, room) in &self.rooms {
+        for (&id, room) in &mut self.rooms {
+            // The key is what everything looks rooms up by, so a file that disagrees loses.
+            room.id = id;
+            room.w = room.w.max(8.0);
+            room.h = room.h.max(8.0);
             if let Some(sid) = &room.server_id {
                 self.server_ids.insert(sid.clone(), id);
             }
@@ -204,7 +225,12 @@ impl Atlas {
     /// Adds a room. Unless `at` is given, it goes in the nearest free spot to the origin.
     pub fn add_room(&mut self, name: &str, area: &str, at: Option<(f64, f64)>) -> RoomId {
         let (x, y) = at.unwrap_or_else(|| self.free_spot(area, 0.0, 0.0));
-        self.next_id += 1;
+        let (x, y) = (coord(x), coord(y));
+        // Wraps rather than overflows (a file can hold any `next_id`), and never reuses an id.
+        self.next_id = self.next_id.wrapping_add(1);
+        while self.next_id == 0 || self.rooms.contains_key(&self.next_id) {
+            self.next_id = self.next_id.wrapping_add(1);
+        }
         let id = self.next_id;
         self.rooms.insert(
             id,
@@ -218,8 +244,8 @@ impl Atlas {
     pub fn insert_room(&mut self, name: &str, area: &str, (x, y, w, h): (f64, f64, f64, f64), color: Option<String>) -> RoomId {
         let id = self.add_room(name, area, Some((x, y)));
         if let Some(room) = self.rooms.get_mut(&id) {
-            room.w = w.max(8.0);
-            room.h = h.max(8.0);
+            room.w = coord(w).max(8.0);
+            room.h = coord(h).max(8.0);
             room.color = color;
         }
         id
@@ -275,8 +301,8 @@ impl Atlas {
 
     pub fn move_room(&mut self, id: RoomId, x: f64, y: f64) {
         if let Some(room) = self.rooms.get_mut(&id) {
-            room.x = x;
-            room.y = y;
+            room.x = coord(x);
+            room.y = coord(y);
             self.dirty = true;
         }
     }
@@ -391,9 +417,7 @@ impl Atlas {
             room.area = area.clone();
             changed = true;
         }
-        if let Some((x, y)) = info.position
-            && x.is_finite()
-            && y.is_finite()
+        if let Some((x, y)) = info.position.map(|(x, y)| (coord(x), coord(y)))
             && (room.x != x || room.y != y)
         {
             room.x = x;
@@ -404,7 +428,7 @@ impl Atlas {
             && w.is_finite()
             && h.is_finite()
         {
-            let (w, h) = (w.max(8.0), h.max(8.0));
+            let (w, h) = (coord(w).max(8.0), coord(h).max(8.0));
             if room.w != w || room.h != h {
                 room.w = w;
                 room.h = h;

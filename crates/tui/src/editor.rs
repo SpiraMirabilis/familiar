@@ -4,6 +4,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// The folder this process keeps its temporary files in, while it has any.
+static TEMP_DIR: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
 /// A file open in an editor.
 pub struct Document {
     pub path: PathBuf,
@@ -21,20 +24,40 @@ impl Document {
         if clean.is_empty() { "txt".into() } else { clean }
     }
 
+    /// The folder for this process's temporary files, made if there isn't one.
+    ///
+    /// The system's temporary folder is shared, so the name can't be guessed (another user could
+    /// otherwise make the folder first and read, or redirect, what's edited in it) and the
+    /// folder is always one this process created, private to the user.
     fn temp_dir() -> Result<PathBuf, String> {
-        let dir = std::env::temp_dir().join(format!("familiar-tui-{}", std::process::id()));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
+        use std::hash::{BuildHasher, Hasher};
+        let mut current = TEMP_DIR.lock().map_err(|e| e.to_string())?;
+        if let Some(dir) = current.as_ref() {
+            return Ok(dir.clone());
+        }
+        // The user's own runtime folder, where there is one, isn't shared to begin with.
+        let base = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from).filter(|d| d.is_dir()).unwrap_or_else(std::env::temp_dir);
+        for _ in 0..16 {
+            let random = std::collections::hash_map::RandomState::new().build_hasher().finish();
+            let dir = base.join(format!("familiar-tui-{}-{random:016x}", std::process::id()));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut builder = std::fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(&dir).map_err(|e| e.to_string())?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            // Not recursive: it must not already exist.
+            match builder.create(&dir) {
+                Ok(()) => {
+                    *current = Some(dir.clone());
+                    return Ok(dir);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("{}: {e}", dir.display())),
+            }
         }
-        #[cfg(not(unix))]
-        {
-            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        }
-        Ok(dir)
+        Err("couldn't make a folder for temporary files".into())
     }
 
     /// `content` in a temporary file named after `name`.
@@ -42,20 +65,30 @@ impl Document {
         use std::io::Write;
         let dir = Self::temp_dir()?;
         let short: String = name.chars().take(40).collect();
+        let stem = familiar_config::paths::file_name(&short, "edit");
         let ext = Self::safe_extension(extension);
-        let path = dir.join(format!("{}.{ext}", familiar_config::paths::file_name(&short, "edit")));
         let added_newline = !content.is_empty() && !content.ends_with('\n');
         let body = if added_newline { format!("{content}\n") } else { content.to_string() };
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+        // Two edits open at once can have the same name (the same property on two objects, or
+        // names that only differ past what a file name keeps), and mustn't share a file.
+        for n in 1..1000 {
+            let path = dir.join(if n == 1 { format!("{stem}.{ext}") } else { format!("{stem}-{n}.{ext}") });
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = match opts.open(&path) {
+                Ok(file) => file,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.to_string()),
+            };
+            file.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+            return Ok(Self { path, temporary: true, added_newline });
         }
-        let mut file = opts.open(&path).map_err(|e| e.to_string())?;
-        file.write_all(body.as_bytes()).map_err(|e| e.to_string())?;
-        Ok(Self { path, temporary: true, added_newline })
+        Err("too many temporary files with the same name".into())
     }
 
     /// A file that's edited where it is.
@@ -79,9 +112,14 @@ impl Document {
         if self.temporary {
             self.temporary = false;
             let _ = std::fs::remove_file(&self.path);
-            // And the folder made for these files, once it's empty.
-            if let Some(dir) = self.path.parent() {
-                let _ = std::fs::remove_dir(dir);
+            // And the folder made for these files, once it's empty. It's forgotten then: its
+            // name is no longer a secret, so the next file gets a new folder.
+            if let Ok(mut current) = TEMP_DIR.lock()
+                && let Some(dir) = self.path.parent()
+                && std::fs::remove_dir(dir).is_ok()
+                && current.as_deref() == Some(dir)
+            {
+                *current = None;
             }
         }
     }
@@ -114,9 +152,15 @@ mod tests {
     fn temporary_sanitizes_extension_and_cleans_up_on_drop() {
         let doc = Document::temporary("desc", "../../etc/passwd", "hello").unwrap();
         let path = doc.path.clone();
-        assert!(path.starts_with(std::env::temp_dir().join(format!("familiar-tui-{}", std::process::id()))));
+        assert!(path.parent().unwrap().file_name().unwrap().to_str().unwrap().starts_with(&format!("familiar-tui-{}-", std::process::id())));
         assert_eq!(path.extension().and_then(|s| s.to_str()), Some("etcpasswd"));
         assert!(path.exists());
+        // A second edit of the same name gets a file of its own.
+        let other = Document::temporary("desc", "txt", "other").unwrap();
+        let again = Document::temporary("desc", "txt", "again").unwrap();
+        assert_ne!(other.path, again.path);
+        assert_eq!(other.finish().unwrap(), "other");
+        assert_eq!(again.finish().unwrap(), "again");
         drop(doc);
         assert!(!path.exists());
     }

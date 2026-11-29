@@ -85,13 +85,38 @@ impl MainWindow {
         this.show_keys();
         let weak = Rc::downgrade(&this);
         this.state.connect_keys_changed(move || weak.upgrade().inspect(|this| this.show_keys()).is_some());
+        let weak = Rc::downgrade(&this);
+        this.state.connect_worlds_edited(move |renamed| {
+            let Some(this) = weak.upgrade() else { return };
+            if let Some((from, to)) = renamed {
+                let sessions = this.sessions.borrow();
+                let renamed: Vec<_> = sessions.iter().map(|(_, s)| s).filter(|s| s.world().name == from).collect();
+                // Maps are written under the old name before the file moves to the new one.
+                for session in &renamed {
+                    session.save_map();
+                }
+                familiar_config::rename_world_files(from, to);
+                for session in &renamed {
+                    session.rename_world(to);
+                }
+            }
+            this.reload_sessions();
+        });
         // Closing the window quits, so save maps and clean up sessions first.
         let weak = Rc::downgrade(&this);
         this.window.connect_close_request(move |_| {
             if let Some(this) = weak.upgrade() {
+                // Editors aren't the app's windows, so quitting wouldn't ask them about their
+                // unsent changes; they would just go.
+                let unsent = this.sessions.borrow().iter().filter(|(_, s)| s.present_unsent_editors()).count();
+                if unsent > 0 {
+                    this.toast("Send or close the programs you're editing first");
+                    return glib::Propagation::Stop;
+                }
                 for (_, session) in this.sessions.borrow().iter() {
                     session.close();
                 }
+                this.state.flush();
             }
             glib::Propagation::Proceed
         });
@@ -116,6 +141,13 @@ impl MainWindow {
         let weak = Rc::downgrade(self);
         self.tab_view.connect_close_page(move |view, page| {
             if let Some(this) = weak.upgrade() {
+                // An editor outlives its tab, but could no longer send what's in it.
+                let unsent = this.sessions.borrow().iter().any(|(p, s)| p == page && s.present_unsent_editors());
+                if unsent {
+                    this.toast("Send or close the programs you're editing first");
+                    view.close_page_finish(page, false);
+                    return glib::Propagation::Stop;
+                }
                 let removed = {
                     let mut sessions = this.sessions.borrow_mut();
                     sessions.iter().position(|(p, _)| p == page).map(|pos| sessions.remove(pos).1)
@@ -452,10 +484,9 @@ impl MainWindow {
     }
 
     /// Saves the config after a world changed, and lets open tabs pick it up.
-    fn save_worlds(&self) {
-        match self.state.save() {
-            Ok(()) => self.reload_sessions(),
-            Err(e) => self.toast(&e),
+    fn save_worlds(&self, renamed: Option<(&str, &str)>) {
+        if let Err(e) = self.state.worlds_edited(renamed) {
+            self.toast(&e);
         }
     }
 
@@ -467,7 +498,7 @@ impl MainWindow {
             let Some(this) = weak.upgrade() else { return };
             let name = world.name.clone();
             this.state.config.borrow_mut().worlds.push(world);
-            this.save_worlds();
+            this.save_worlds(None);
             this.toast(&format!("Saved {name}"));
         };
         world_dialog::show(&self.window, None, &default_font, on_save, None);
@@ -484,6 +515,7 @@ impl MainWindow {
             let original = original.clone();
             move |edited: World| {
                 let Some(this) = weak.upgrade() else { return };
+                let name = edited.name.clone();
                 {
                     let mut config = this.state.config.borrow_mut();
                     match config.worlds.iter_mut().find(|w| w.name == original) {
@@ -491,7 +523,7 @@ impl MainWindow {
                         None => config.worlds.push(edited),
                     }
                 }
-                this.save_worlds();
+                this.save_worlds(Some((&original, &name)));
             }
         };
         let on_delete = saved.is_some().then(|| {
@@ -499,7 +531,7 @@ impl MainWindow {
             Box::new(move || {
                 let Some(this) = weak.upgrade() else { return };
                 this.state.config.borrow_mut().worlds.retain(|w| w.name != original);
-                this.save_worlds();
+                this.save_worlds(None);
             }) as Box<dyn Fn()>
         });
         world_dialog::show(&self.window, Some(saved.as_ref().unwrap_or(&world)), &default_font, on_save, on_delete);

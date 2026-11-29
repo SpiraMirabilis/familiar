@@ -180,7 +180,11 @@ impl Agents {
             return Err(format!("Couldn't write {}'s files in {}: {e}", agent.name, dir.display()));
         }
         let args = agent.command_for(&url, world).split_off(1);
-        let mut env = vec![("FAMILIAR_MCP_URL".to_string(), url.clone()), ("FAMILIAR_WORLD".to_string(), world.to_string())];
+        let mut env = vec![
+            ("FAMILIAR_MCP_URL".to_string(), url.clone()),
+            ("FAMILIAR_MCP_TOKEN".to_string(), token.clone()),
+            ("FAMILIAR_WORLD".to_string(), world.to_string()),
+        ];
         if let Some(path) = &self.search_path {
             env.push(("PATH".to_string(), path.clone()));
         }
@@ -361,35 +365,37 @@ pub fn login_shell_path() -> Option<String> {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        // Drain stdout on a helper thread so verbose shell rc files can't deadlock on the pipe buffer.
-        let stdout = child.stdout.take()?;
-        let reader = std::thread::spawn(move || {
-            let mut out = String::new();
-            let _ = stdout.take(MAX_OUT).read_to_string(&mut out);
-            out
+        // Read on a helper thread, which answers as soon as both markers have arrived. Waiting
+        // for the end of the output instead would hang for as long as anything the shell's
+        // startup files left running (an ssh-agent, say) keeps the pipe open.
+        let mut stdout = child.stdout.take()?;
+        let (found, path) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 4096];
+            while (out.len() as u64) < MAX_OUT {
+                match stdout.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                }
+                let text = String::from_utf8_lossy(&out);
+                let mut parts = text.split(MARK);
+                if let (Some(_), Some(path), Some(_)) = (parts.next(), parts.next(), parts.next()) {
+                    let _ = found.send(path.to_string());
+                    return;
+                }
+            }
         });
         // Interactive shells can be slow to start (plugins, prompts).
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let exited = loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break true,
-                Ok(None) => {
-                    if std::time::Instant::now() > deadline {
-                        break false;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                }
-                Err(_) => break false,
+        let path = path.recv_timeout(std::time::Duration::from_secs(10)).ok();
+        // Done with the shell either way; it has usually exited already.
+        std::thread::spawn(move || {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.kill();
             }
-        };
-        if !exited {
-            let _ = child.kill();
             let _ = child.wait();
-            return None;
-        }
-        let out = reader.join().ok()?;
-        let path = out.split(MARK).nth(1)?;
-        (!path.is_empty()).then(|| path.to_string())
+        });
+        path.filter(|p| !p.is_empty())
     }
     #[cfg(not(unix))]
     None

@@ -63,9 +63,11 @@ impl ConnectDialog {
         (self.on_connect)(world, character);
     }
 
-    fn save(&self) {
-        if let Err(e) = self.state.save() {
-            self.toasts.add_toast(adw::Toast::new(&e));
+    /// Saves the worlds, and has the open tabs take up the changes. `renamed` is (old name, new
+    /// name) for a world whose name changed.
+    fn save(&self, renamed: Option<(&str, &str)>) {
+        if let Err(e) = self.state.worlds_edited(renamed) {
+            self.toasts.add_toast(adw::Toast::builder().title(&e).use_markup(false).build());
         }
     }
 
@@ -121,7 +123,7 @@ impl ConnectDialog {
                 move |world| {
                     let Some(this) = weak.upgrade() else { return };
                     this.state.config.borrow_mut().worlds.push(world);
-                    this.save();
+                    this.save(None);
                     this.rebuild_worlds();
                 },
                 None,
@@ -159,12 +161,14 @@ impl ConnectDialog {
             let Some(this) = weak.upgrade() else { return };
             let on_save = {
                 let weak = Rc::downgrade(&this);
-                move |world| {
+                move |world: World| {
                     let Some(this) = weak.upgrade() else { return };
+                    let mut renamed = None;
                     if let Some(slot) = this.state.config.borrow_mut().worlds.get_mut(index) {
+                        renamed = Some((slot.name.clone(), world.name.clone()));
                         *slot = world;
                     }
-                    this.save();
+                    this.save(renamed.as_ref().map(|(from, to)| (from.as_str(), to.as_str())));
                     this.rebuild_worlds();
                 }
             };
@@ -178,7 +182,7 @@ impl ConnectDialog {
                             config.worlds.remove(index);
                         }
                     }
-                    this.save();
+                    this.save(None);
                     this.rebuild_worlds();
                 })
             };
@@ -266,7 +270,7 @@ impl ConnectDialog {
             add.connect_clicked(move |_| {
                 let Some(this) = weak.upgrade() else { return };
                 this.state.config.borrow_mut().worlds.push(world.clone());
-                this.save();
+                this.save(None);
                 this.rebuild_worlds();
                 this.toasts.add_toast(adw::Toast::new(&format!("Added {}", world.name)));
             });

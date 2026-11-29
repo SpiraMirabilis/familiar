@@ -273,7 +273,12 @@ impl Input {
     pub fn complete(&mut self, candidates: impl FnOnce(&str) -> Vec<String>) -> bool {
         self.anchor = None;
         self.recalled = false;
-        if let Some((start, list, i)) = self.completion.take() {
+        // The cursor moves freely (keys, the mouse), so a completion only continues if the cursor
+        // is still where it left it.
+        if let Some((start, list, i)) = self.completion.take()
+            && self.cursor == start + list[i].len()
+            && self.text.get(start..self.cursor) == Some(list[i].as_str())
+        {
             let next = (i + 1) % list.len();
             self.text.replace_range(start..self.cursor, &list[next]);
             self.cursor = start + list[next].len();
@@ -402,6 +407,11 @@ mod tests {
         assert_eq!(i.text, "kill Gandalf");
         assert!(i.complete(|_| unreachable!()));
         assert_eq!(i.text, "kill Gimli", "repeated Tab cycles");
+
+        // Moving the cursor ends the cycle, so the next Tab starts afresh where the cursor is.
+        i.home();
+        assert!(!i.complete(names), "nothing before the cursor to complete");
+        assert_eq!(i.text, "kill Gimli");
 
         // Multi-byte whitespace before the cursor must not slice mid-char.
         let mut nbsp = typed("say\u{00A0}Gand");

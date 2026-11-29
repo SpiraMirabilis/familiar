@@ -408,8 +408,10 @@ impl App {
             KeyCode::Enter | KeyCode::Char('s') if key.code == KeyCode::Enter || ctrl => {
                 let connect = key.code == KeyCode::Enter;
                 let Some(Overlay::World(mut form)) = self.overlay.take() else { return };
+                let before = self.config.clone();
                 match form.save(&mut self.config) {
                     Ok((world, character)) => {
+                        self.world_renamed(&before);
                         self.save_config();
                         self.toast(&format!("Saved {}", world.name));
                         // Open tabs on this world pick up the new character and login.

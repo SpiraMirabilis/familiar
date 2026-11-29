@@ -720,6 +720,8 @@ final class CodeEditorController: NSWindowController, NSWindowDelegate, NSTextVi
     /// The text as it was last loaded or sent; anything else is an unsent change.
     private var cleanText = ""
     private var modified = false
+    /// It holds text that hasn't been sent.
+    var isModified: Bool { modified }
     private var errors: [ErrorMark] = []
     private var lineStarts: [Int] = [0]
 
@@ -965,7 +967,16 @@ final class CodeEditorController: NSWindowController, NSWindowDelegate, NSTextVi
         }
         clearErrors()
         let text = textView.string
-        session.saveEdit(request, content: text)
+        // Only sent text counts as saved: otherwise closing the window would drop it unasked.
+        guard session.saveEdit(request, content: text) else {
+            if let window {
+                let alert = NSAlert()
+                alert.messageText = "Your changes weren’t sent"
+                alert.informativeText = "The world isn’t connected. They’re still here: send them again once it is."
+                alert.beginSheetModal(for: window)
+            }
+            return
+        }
         cleanText = text
         updateModified()
     }

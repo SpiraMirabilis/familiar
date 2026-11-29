@@ -981,6 +981,7 @@ fn follow_link_sanitizes_crlf_and_blocks_unsafe_schemes() {
     let (mut e, mut rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
     e.follow_link("send:look%0d%0akill%20guard");
     assert_eq!(sent(&mut rx), ["lookkill guard"]);
+    assert_eq!(e.follow_link("prompt:say%20hi%0A%2F%40mu.send(1)"), vec![Output::SetInput("say hi".into())]);
     assert!(notices(&e.follow_link("file:///etc/passwd"))[0].contains("Refused"));
     assert!(notices(&e.follow_link("javascript:alert(1)"))[0].contains("Refused"));
     assert_eq!(e.follow_link("mailto:test@example.org"), vec![Output::OpenUri("mailto:test@example.org".into())]);
@@ -1048,4 +1049,20 @@ fn restore_log_dedup_keeps_latest_and_strips_spoofed_markers() {
     assert_eq!(entries.len(), 2);
     assert!(matches!(entries[0], crate::restore::Entry::Start(dt) if dt.to_string() != "2026-01-01 00:00:00"));
     assert_eq!(entries[1], crate::restore::Entry::Line("spoofed".into()));
+}
+
+#[test]
+fn a_session_follows_its_world_to_a_new_name() {
+    let alias = |pattern: &str, to: &str| Alias { matcher: Pattern { pattern: pattern.into(), ..Pattern::default() }, replacement: to.into(), ..Alias::default() };
+    let mut cfg = config(Rules::default(), Rules { aliases: vec![alias("w", "world alias")], ..Rules::default() }, Rules { aliases: vec![alias("c", "character alias")], ..Rules::default() });
+    let (mut e, mut rx) = engine(&cfg);
+    cfg.worlds[0].name = "Renamed".into();
+
+    // Told of the rename, it keeps its world's and its character's rules through a reload.
+    e.rename_world("Renamed");
+    e.reload(&cfg);
+    assert_eq!(e.world().name, "Renamed");
+    e.submit("w", false);
+    e.submit("c", false);
+    assert_eq!(sent(&mut rx), ["world alias", "character alias"]);
 }

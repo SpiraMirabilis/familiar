@@ -290,7 +290,7 @@ async fn run(
                     break;
                 }
                 Ok(n) => {
-                    let prev_partial = session.lines.partial().to_vec();
+                    let before = session.lines.changes();
                     match bouncer.as_mut() {
                         Some(link) => {
                             if !link.on_read(&buf[..n], &mut session)? {
@@ -299,7 +299,9 @@ async fn run(
                         }
                         None => session.on_data(&buf[..n]),
                     }
-                    if session.lines.partial() != prev_partial.as_slice() {
+                    // Not a comparison of the bytes: after a command the same prompt arrives
+                    // again, and it has to be shown again.
+                    if session.lines.changes() != before {
                         partial_shown = false;
                     }
                 }

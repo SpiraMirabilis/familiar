@@ -147,6 +147,51 @@ endfor
 return 1;
 .
 
+@verb $agent_tools:literal this none this rxd
+@program $agent_tools:literal
+":literal(text) => the value of a MOO literal, such as \"hello\", 3, #1 or {1, [\"a\" -> E_PERM]}.";
+"The text is checked before it is evaluated, since evaluating is running code: outside its";
+"strings it may hold only what literals are made of, which leaves no way to write a call or";
+"an assignment.";
+{text} = args;
+set_task_perms(caller_perms());
+if (typeof(text) != STR)
+  raise(E_INVARG, "The value isn't a MOO literal");
+endif
+i = 1;
+n = length(text);
+in_string = 0;
+while (i <= n)
+  c = text[i];
+  if (in_string)
+    if (c == "\\")
+      i = i + 1;
+    elseif (c == "\"")
+      in_string = 0;
+    endif
+  elseif (c == "\"")
+    in_string = 1;
+  elseif (c == "E" && i < n && text[i + 1] == "_")
+    "An error value: E_PERM and the like.";
+    i = i + 1;
+    while (i < n && index("ABCDEFGHIJKLMNOPQRSTUVWXYZ", text[i + 1]))
+      i = i + 1;
+    endwhile
+  elseif (!index("0123456789+-.eE#{}[],> ", c))
+    raise(E_INVARG, "The value isn't a MOO literal: " + toliteral(c) + " can't be in one (outside a string)");
+  endif
+  i = i + 1;
+endwhile
+if (in_string)
+  raise(E_INVARG, "The value isn't a MOO literal: a string in it is never closed");
+endif
+parsed = eval("return " + text + ";");
+if (!parsed[1])
+  raise(E_INVARG, "The value isn't a MOO literal", parsed[2]);
+endif
+return parsed[2];
+.
+
 @verb $agent_tools:arg this none this rxd
 @program $agent_tools:arg
 ":arg(args map, key [, default]) => the argument, or default (raising E_ARGS when there's none).";
@@ -169,6 +214,10 @@ if (typeof(s) == OBJ)
 elseif (typeof(s) != STR || !s)
   raise(E_INVARG, "Not an object: " + toliteral(s));
 elseif (s[1] == "#")
+  "toobj() of anything it can't read (\"#abc\") is #0, the system object.";
+  if (!match(s, "^#-?[0-9]+$"))
+    raise(E_INVARG, "Not an object number: " + toliteral(s));
+  endif
   o = toobj(s);
 elseif (s[1] == "$")
   o = #0;
@@ -446,11 +495,7 @@ set_task_perms(caller_perms());
 {a} = args;
 o = this:obj(this:arg(a, "obj"));
 name = this:arg(a, "name");
-parsed = eval("return " + this:arg(a, "value") + ";");
-if (!parsed[1])
-  raise(E_INVARG, "The value isn't a MOO literal", parsed[2]);
-endif
-value = parsed[2];
+value = this:literal(this:arg(a, "value"));
 if (this:arg(a, "add", 0))
   add_property(o, name, value, {player, this:arg(a, "perms", "rc")});
 else

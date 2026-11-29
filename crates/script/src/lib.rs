@@ -18,6 +18,11 @@ const BEIPMU: &str = include_str!("beipmu.js");
 /// A single hook or eval may run this long before it's stopped.
 const TIME_LIMIT: Duration = Duration::from_secs(2);
 const MEMORY_LIMIT: usize = 256 * 1024 * 1024;
+/// A handler that hits the time limit is still installed, and would freeze the client for that
+/// long on every line. So when hooks hit it this many times within [`OVERRUN_WINDOW`], they stop
+/// being called until scripts are reloaded.
+const MAX_OVERRUNS: u32 = 2;
+const OVERRUN_WINDOW: Duration = Duration::from_secs(60);
 
 pub struct JsHost {
     runtime: Runtime,
@@ -26,6 +31,10 @@ pub struct JsHost {
     start: Instant,
     /// While JavaScript runs, when to interrupt it.
     deadline: Rc<Cell<Option<Instant>>>,
+    /// Hooks that hit the time limit lately: how many, and when the last one did.
+    overruns: Cell<(u32, Option<Instant>)>,
+    /// Hooks aren't called any more (see [`MAX_OVERRUNS`]).
+    stopped: Cell<bool>,
 }
 
 fn options(filename: &str) -> EvalOptions {
@@ -104,7 +113,7 @@ impl JsHost {
         let context = Context::full(&runtime).map_err(|e| e.to_string())?;
         let actions: Rc<RefCell<Vec<ScriptAction>>> = Rc::default();
         let start = Instant::now();
-        let host = Self { runtime, context, actions, start, deadline };
+        let host = Self { runtime, context, actions, start, deadline, overruns: Cell::new((0, None)), stopped: Cell::new(false) };
         host.run(|ctx| {
             let globals = ctx.globals();
             let actions = host.actions.clone();
@@ -174,6 +183,10 @@ impl JsHost {
         A: for<'js> rquickjs::function::IntoArgs<'js>,
         R: for<'js> rquickjs::FromJs<'js>,
     {
+        if self.stopped.get() {
+            return None;
+        }
+        let began = Instant::now();
         let result = self.run(|ctx| {
             let hooks: Object = ctx.globals().get("__mu")?;
             let f: Function = hooks.get(name)?;
@@ -183,6 +196,18 @@ impl JsHost {
             Ok(r) => Some(r),
             Err(e) => {
                 self.actions.borrow_mut().push(ScriptAction::Error(e));
+                if began.elapsed() >= TIME_LIMIT {
+                    let now = Instant::now();
+                    let (count, last) = self.overruns.get();
+                    let count = if last.is_some_and(|at| now.duration_since(at) <= OVERRUN_WINDOW) { count + 1 } else { 1 };
+                    self.overruns.set((count, Some(now)));
+                    if count >= MAX_OVERRUNS {
+                        self.stopped.set(true);
+                        self.actions.borrow_mut().push(ScriptAction::Error(
+                            "scripts keep running past the time limit, so they are off until you fix them and use /script reload".into(),
+                        ));
+                    }
+                }
                 None
             }
         }

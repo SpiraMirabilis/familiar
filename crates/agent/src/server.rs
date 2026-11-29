@@ -1,7 +1,10 @@
 //! A Model Context Protocol server for LLM agents (Claude Code, Codex, ...) run beside a world.
 //!
 //! It serves the Streamable HTTP transport on 127.0.0.1, one endpoint per agent pane at
-//! `/<token>/mcp`, where the random token says which world the agent works on. The tools are
+//! `/<token>/mcp`, where the random token says which world the agent works on. The same
+//! endpoint is at `/mcp` for an agent that sends the token as `Authorization: Bearer <token>`,
+//! which keeps it off the agent's command line, where other users of the machine could read
+//! it. The tools are
 //! the ones the world offers through the dns-com-familiar-agent MCP (MUD Client Protocol)
 //! package, plus two of the client's own: `world_output`, which reads the world's window, and
 //! `send_command`, which types commands into the world and returns what it says back. Those two
@@ -179,11 +182,36 @@ fn random_token() -> String {
 fn router(shared: Arc<Shared>) -> Router {
     Router::new()
         .route("/{token}/mcp", post(on_post).get(on_get).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
+        .route("/mcp", post(on_post_bearer).get(on_get_bearer).delete(|| async { StatusCode::METHOD_NOT_ALLOWED }))
         .with_state(shared)
 }
 
+/// The token from `Authorization: Bearer <token>`.
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
+    let (scheme, token) = value.split_once(' ')?;
+    (scheme.eq_ignore_ascii_case("bearer") && !token.trim().is_empty()).then(|| token.trim().to_string())
+}
+
+async fn on_post_bearer(state: State<Arc<Shared>>, headers: HeaderMap, body: Bytes) -> Response {
+    match bearer(&headers) {
+        Some(token) => on_post(state, Path(token), headers, body).await,
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
+async fn on_get_bearer(state: State<Arc<Shared>>, headers: HeaderMap) -> Response {
+    match bearer(&headers) {
+        Some(token) => on_get(state, Path(token), headers).await,
+        None => StatusCode::UNAUTHORIZED.into_response(),
+    }
+}
+
 const MAX_BATCH: usize = 32;
-const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// A backstop only. The engine answers every call itself, when the tool's own timeout (up to an
+/// hour) runs out or the world disconnects, and a shorter wait here would report a timeout for
+/// a tool that was still within the time it asked for.
+const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3600 + 60);
 
 fn is_local_authority(authority: &str) -> bool {
     if authority.is_empty() || authority.contains(['/', '@', '?', '#']) || authority.chars().any(char::is_whitespace) {
@@ -748,6 +776,20 @@ mod tests {
         let mut local = HeaderMap::new();
         local.insert(header::ORIGIN, "http://localhost:3000".parse().unwrap());
         assert!(!foreign_origin(&local));
+
+        // The same endpoint, with the token as a bearer token instead of in the path.
+        let bearer = |auth: Option<&str>| {
+            let mut request = Request::post("/mcp");
+            if let Some(auth) = auth {
+                request = request.header(header::AUTHORIZATION, auth);
+            }
+            let request = request.body(Body::from(json!({"jsonrpc":"2.0","id":1,"method":"ping"}).to_string())).unwrap();
+            let router = router(shared.clone());
+            async move { router.oneshot(request).await.unwrap().status() }
+        };
+        assert_eq!(bearer(Some("Bearer secret")).await, StatusCode::OK);
+        assert_eq!(bearer(Some("Bearer guess")).await, StatusCode::NOT_FOUND);
+        assert_eq!(bearer(None).await, StatusCode::UNAUTHORIZED);
 
         // Spoofed origins and IPv6 loopback.
         let mut spoofed = HeaderMap::new();

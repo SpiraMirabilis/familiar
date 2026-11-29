@@ -7,7 +7,8 @@ use windows::core::PCWSTR;
 pub const HINT: &str = "";
 
 pub struct Backend {
-    voice: ISpVoice,
+    /// Released by hand in `Drop`, before COM is shut down.
+    voice: std::mem::ManuallyDrop<ISpVoice>,
     com_initialized: bool,
 }
 
@@ -28,7 +29,7 @@ impl Backend {
                     return Err(e.message());
                 }
             };
-            Ok(Self { voice, com_initialized })
+            Ok(Self { voice: std::mem::ManuallyDrop::new(voice), com_initialized })
         }
     }
 
@@ -54,6 +55,10 @@ impl Backend {
 
 impl Drop for Backend {
     fn drop(&mut self) {
+        // Fields are dropped after this body, which would release the voice after
+        // CoUninitialize may have unloaded the library it lives in. Release it first.
+        // SAFETY: the voice is dropped exactly once, here, and not used afterwards.
+        unsafe { std::mem::ManuallyDrop::drop(&mut self.voice) };
         if self.com_initialized {
             // SAFETY: paired with successful CoInitializeEx on the same speech thread.
             unsafe { CoUninitialize() };

@@ -128,6 +128,8 @@ pub struct Mcp {
     key: Option<String>,
     /// True once the server has sent at least one authenticated message with our key.
     confirmed: bool,
+    /// Start lines answered since the server last used a key of ours.
+    unconfirmed_starts: u32,
     /// Multiline messages waiting for their end, by data tag.
     pending: HashMap<String, Message>,
     /// Packages the server says it supports, with their max version.
@@ -136,6 +138,9 @@ pub struct Mcp {
     /// Whether to offer dns-com-familiar-agent: only frontends that can run agents do.
     agents: bool,
 }
+
+/// How many `#$#mcp version` lines in a row are answered without the server using our key.
+const MAX_UNCONFIRMED_STARTS: u32 = 3;
 
 impl Mcp {
     /// A new MCP state; `agents` offers dns-com-familiar-agent.
@@ -148,7 +153,7 @@ fn random_key() -> String {
     use std::hash::{BuildHasher, Hasher};
     let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
     hasher.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_nanos());
-    format!("{:08x}", hasher.finish() as u32)
+    format!("{:016x}", hasher.finish())
 }
 
 /// Parses "2.1" into (2, 1).
@@ -252,9 +257,21 @@ impl Mcp {
         // The server starts MCP with "#$#mcp version: 2.1 to: 2.1". Sent again, it's a new
         // session (the MOO restarted MCP, e.g. after a reconnection was redirected), so answer
         // again with a fresh key.
+        //
+        // This line carries no key, so anything that can put text at the start of a line can
+        // forge it. A real server uses the key it's given before long, so only a few starts in a
+        // row are answered without that; after them the line is just text, which keeps a forger
+        // from making the client answer over and over.
         if let Some(rest) = body.strip_prefix("mcp ")
             && !rest.contains("authentication-key")
         {
+            if self.server_confirmed() {
+                self.unconfirmed_starts = 0;
+            }
+            if self.unconfirmed_starts >= MAX_UNCONFIRMED_STARTS {
+                return (Disposition::Display, Vec::new());
+            }
+            self.unconfirmed_starts += 1;
             let Some(kv) = parse_keyvals(rest) else { return (Disposition::Display, Vec::new()) };
             let get = |k: &str| kv.iter().find(|(key, _, _)| key == k).map(|(_, v, _)| v.as_str());
             let ours = (2, 1);
@@ -306,8 +323,11 @@ impl Mcp {
         } else if let Some((name, rest)) = body.split_once(' ') {
             let (key, rest) = rest.split_once(' ').unwrap_or((rest, ""));
             if Some(key) != self.key.as_deref() {
-                // Wrong key: someone (maybe another player) is trying to spoof the server.
-                return (Disposition::Hide, Vec::new());
+                // Wrong key: someone (maybe another player) is trying to spoof the server. If the
+                // server has never used our key, though, MCP may itself have been started by a
+                // forged line, and hiding text would be the harm; show it.
+                let disposition = if self.server_confirmed() { Disposition::Hide } else { Disposition::Display };
+                return (disposition, Vec::new());
             }
             self.confirmed = true;
             let Some(kv) = parse_keyvals(rest) else {
@@ -461,6 +481,30 @@ impl Mcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn forged_start_lines_stop_being_answered() {
+        let mut mcp = Mcp::default();
+        let mut events = Vec::new();
+        let start = "#$#mcp version: 2.1 to: 2.1";
+        for _ in 0..MAX_UNCONFIRMED_STARTS {
+            let (d, out) = mcp.on_line(start, &mut events);
+            assert_eq!(d, Disposition::Hide);
+            assert!(!out.is_empty());
+        }
+        let (d, out) = mcp.on_line(start, &mut events);
+        assert_eq!(d, Disposition::Display);
+        assert!(out.is_empty());
+        // Until the server uses the key, text that looks like MCP is shown, not swallowed.
+        assert_eq!(mcp.on_line("#$#some-message wrongkey a: b", &mut events).0, Disposition::Display);
+        // A server that does speak MCP can still restart it.
+        let key = mcp.key.clone().unwrap();
+        mcp.on_line(&format!("#$#mcp-negotiate-end {key}"), &mut events);
+        assert_eq!(mcp.on_line("#$#some-message wrongkey a: b", &mut events).0, Disposition::Hide);
+        let (d, out) = mcp.on_line(start, &mut events);
+        assert_eq!(d, Disposition::Hide);
+        assert!(!out.is_empty());
+    }
 
     fn started() -> (Mcp, String, Vec<String>) {
         let mut mcp = Mcp::default();
