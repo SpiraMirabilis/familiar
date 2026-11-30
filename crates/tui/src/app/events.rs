@@ -7,6 +7,7 @@ impl App {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
                 self.selection = None;
+                self.term_selection = None;
                 self.on_key(crate::keys::normalize(key, cfg!(windows)))
             }
             Event::Mouse(mouse) => self.on_mouse(mouse),
@@ -603,10 +604,37 @@ impl App {
             }
             return;
         }
-        // Over an editor's screen, the mouse is the editor's. Clicking chooses between an
+        // Finish or extend an active selection drag (even if the mouse left the pane).
+        if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)) {
+            if self.term_press.is_some() {
+                if matches!(mouse.kind, MouseEventKind::Drag(_)) {
+                    self.drag_to(at);
+                } else {
+                    self.drag = None;
+                    self.term_press = None;
+                    if let Some((id, selection)) = self.term_selection {
+                        let text = self.editors.iter_mut().find(|e| e.id == id).map(|e| e.term.selected_text(&selection)).unwrap_or_default();
+                        if text.is_empty() {
+                            self.term_selection = None;
+                        } else {
+                            self.clipboard = Some(text);
+                            self.toast("Copied");
+                        }
+                    }
+                }
+                return;
+            }
+            if self.press.is_some() && matches!(mouse.kind, MouseEventKind::Drag(_)) {
+                self.drag_to(at);
+                return;
+            }
+        }
+        // Over an editor's screen, the mouse is the editor's — or starts a text selection when
+        // the program isn't taking mouse events (or Shift is held). Clicking chooses between an
         // editor beside a world and the world.
         let area = self.hits.editor;
         if self.overlay.is_none()
+            && self.press.is_none()
             && let Some(editor) = self.visible_editor()
         {
             let inside = area.contains(at);
@@ -614,7 +642,21 @@ impl App {
                 editor.focused = inside;
             }
             if inside {
-                return editor.term.mouse(mouse, at.x - area.x, at.y - area.y);
+                let (id, col, row) = (editor.id, at.x - area.x, at.y - area.y);
+                if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+                    let select = !editor.term.takes_mouse(mouse.modifiers);
+                    let anchor = select.then(|| editor.term.pos_at(col, row));
+                    if !select {
+                        editor.term.mouse(mouse, col, row);
+                    }
+                    self.selection = None;
+                    self.term_selection = None;
+                    self.press = None;
+                    self.drag = None;
+                    self.term_press = anchor.map(|pos| (id, pos));
+                    return;
+                }
+                return editor.term.mouse(mouse, col, row);
             }
         }
         match mouse.kind {
@@ -659,6 +701,7 @@ impl App {
                 }
                 // On text: the start of a selection if the mouse moves, a click (on a link) if not.
                 self.selection = None;
+                self.term_selection = None;
                 self.drag = None;
                 self.press = self
                     .hits
@@ -723,6 +766,41 @@ impl App {
     /// or bottom of the part of the output that scrolls, so the selection can go on from there.
     /// Called for every movement, and on a timer while the button is held.
     pub(super) fn drag_to(&mut self, at: Position) {
+        if let Some((id, anchor)) = self.term_press {
+            let area = self.hits.editor;
+            if area.width == 0 || area.height == 0 {
+                return;
+            }
+            let Some(editor) = self.editors.iter_mut().find(|e| e.id == id) else {
+                self.term_press = None;
+                self.term_selection = None;
+                self.drag = None;
+                return;
+            };
+            let last = self.drag.map(|(_, scrolled)| scrolled);
+            let mut scrolled = last.unwrap_or_else(|| Instant::now() - AUTOSCROLL);
+            if scrolled.elapsed() >= AUTOSCROLL {
+                let bottom = area.y + area.height.saturating_sub(1);
+                // Faster the further past the edge the mouse is, up to three rows at a time.
+                let rows = if at.y <= area.y {
+                    (1 + (area.y - at.y) as isize).min(3)
+                } else if at.y >= bottom {
+                    -(1 + (at.y - bottom) as isize).min(3)
+                } else {
+                    0
+                };
+                if rows != 0 {
+                    editor.term.scroll_by(rows);
+                    scrolled = Instant::now();
+                }
+            }
+            let col = at.x.saturating_sub(area.x).min(area.width.saturating_sub(1));
+            let row = at.y.saturating_sub(area.y).min(area.height.saturating_sub(1));
+            let head = editor.term.pos_at(col, row);
+            self.term_selection = (head != anchor).then_some((id, TermSelection { anchor, head }));
+            self.drag = Some((at, scrolled));
+            return;
+        }
         let Some(press) = self.press else { return };
         // The nearest row of the same pane, so dragging past its edges still selects. The live
         // tail under a scrolled-back view shows the same buffer but is a pane of its own: a

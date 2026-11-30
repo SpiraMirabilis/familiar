@@ -45,6 +45,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         let [tabs, body, status] = Layout::vertical([Constraint::Length(1), Constraint::Min(1), Constraint::Length(1)]).areas(area);
         draw_tabs(f, app, tabs);
         draw_editor(f, app, id, body, true);
+        draw_toasts(f, app, body);
         draw_editor_status(f, app, id, status);
         draw_overlay(f, app, area);
         return;
@@ -77,7 +78,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         draw_sidebar(f, app, side);
     }
     draw_toasts(f, app, main);
-    draw_input(f, app, input);
+    draw_input(f, app, input, !docked.is_some_and(|(_, focused)| focused));
     draw_suggestions(f, app, input, main);
     // After the input, so that the cursor is the editor's while it has the keyboard.
     if let (Some(side), Some((id, focused))) = (side, docked) {
@@ -216,42 +217,75 @@ fn draw_docked_editor(f: &mut Frame, app: &mut App, id: u64, focused: bool, area
     let border = if focused { theme::accent() } else { theme::faint() };
     let lines: Vec<Line> = (0..rule.height).map(|_| Line::styled("│", border)).collect();
     f.render_widget(Paragraph::new(lines), rule);
-    let (title, label) = pane_label(app, id);
+    draw_editor(f, app, id, screen, focused);
+    let (title, detail, is_agent) = pane_label(app, id);
     let name = if focused { Style::new().fg(ACCENT_2).add_modifier(Modifier::BOLD) } else { theme::muted() };
-    let other = if focused { " world  " } else if label.1 { " agent  " } else { " editor  " };
+    let other = if focused { " world  " } else if is_agent { " agent  " } else { " editor  " };
     let hint = Line::from(vec![key_hint("F6"), Span::styled(other, theme::faint()), key_hint("F7"), Span::styled(" to a tab ", theme::faint())]);
     let hint_width = hint.width() as u16;
     let [l, r] = Layout::horizontal([Constraint::Min(1), Constraint::Length(hint_width)]).areas(heading);
-    f.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!(" {title}"), name), Span::styled(label.0, theme::faint())])), l);
+    f.render_widget(Paragraph::new(Line::from(vec![Span::styled(format!(" {title}"), name), detail])), l);
     f.render_widget(Paragraph::new(hint.right_aligned()), r);
-    draw_editor(f, app, id, screen, focused);
 }
 
-/// An editor's or agent's title with its mark, the hint after it, and whether it's an agent.
-fn pane_label(app: &App, id: u64) -> (String, (&'static str, bool)) {
+/// An editor's or agent's title with its mark, its status span (scrollback position or hint), and
+/// whether it's an agent.
+fn pane_label(app: &App, id: u64) -> (String, Span<'static>, bool) {
     match app.editors.iter().find(|e| e.id == id) {
-        Some(e) if e.is_agent() => (format!("✦ {}", e.title), ("  /agent stop ends it", true)),
-        Some(e) => (format!("✎ {}", e.title), ("  save and quit to finish", false)),
-        None => (String::new(), ("", false)),
+        Some(e) => {
+            let agent = e.is_agent();
+            let title = if agent { format!("✦ {}", e.title) } else { format!("✎ {}", e.title) };
+            let scroll = e.term.screen().scrollback();
+            let detail = if scroll > 0 {
+                Span::styled(format!("  ▲ scrolled back {scroll}"), Style::new().fg(ACCENT_2))
+            } else if agent {
+                Span::styled("  /agent stop ends it", theme::faint())
+            } else {
+                Span::styled("  save and quit to finish", theme::faint())
+            };
+            (title, detail, agent)
+        }
+        None => (String::new(), Span::raw(""), false),
     }
 }
 
 /// Draws an editor's screen. `cursor` is whether the keyboard is the editor's.
 fn draw_editor(f: &mut Frame, app: &mut App, id: u64, area: Rect, cursor: bool) {
     app.hits.editor = area;
-    let Some(editor) = app.editors.iter_mut().find(|e| e.id == id) else { return };
-    editor.term.resize(area.width, area.height);
+    let resized = match app.editors.iter_mut().find(|e| e.id == id) {
+        Some(editor) => editor.term.resize(area.width, area.height),
+        None => return,
+    };
+    if resized {
+        if app.term_selection.is_some_and(|(e, _)| e == id) {
+            app.term_selection = None;
+        }
+        if app.term_press.is_some_and(|(e, _)| e == id) {
+            app.term_press = None;
+        }
+    }
+    let selection = app.term_selection.and_then(|(e, sel)| (e == id).then_some(sel));
+    let Some(editor) = app.editors.iter().find(|e| e.id == id) else { return };
+    let top = editor.term.top_row();
     let screen = editor.term.screen();
     let buffer = f.buffer_mut();
     for row in 0..area.height {
+        let abs_row = top + row as usize;
         for col in 0..area.width {
             let Some(cell) = screen.cell(row, col) else { continue };
             // The second half of a wide character belongs to the cell before.
             if cell.is_wide_continuation() {
                 continue;
             }
+            let selected = selection.is_some_and(|s| s.contains(abs_row, col) || (cell.is_wide() && s.contains(abs_row, col + 1)));
             let mut style = Style::new().fg(term_color(cell.fgcolor())).bg(term_color(cell.bgcolor()));
-            for (on, modifier) in [(cell.bold(), Modifier::BOLD), (cell.dim(), Modifier::DIM), (cell.italic(), Modifier::ITALIC), (cell.underline(), Modifier::UNDERLINED), (cell.inverse(), Modifier::REVERSED)] {
+            for (on, modifier) in [
+                (cell.bold(), Modifier::BOLD),
+                (cell.dim(), Modifier::DIM),
+                (cell.italic(), Modifier::ITALIC),
+                (cell.underline(), Modifier::UNDERLINED),
+                (cell.inverse() ^ selected, Modifier::REVERSED),
+            ] {
                 if on {
                     style = style.add_modifier(modifier);
                 }
@@ -263,13 +297,16 @@ fn draw_editor(f: &mut Frame, app: &mut App, id: u64, area: Rect, cursor: bool) 
     }
     if cursor && !screen.hide_cursor() {
         let (row, col) = screen.cursor_position();
-        f.set_cursor_position((area.x + col.min(area.width.saturating_sub(1)), area.y + row.min(area.height.saturating_sub(1))));
+        let visual_row = usize::from(row) + screen.scrollback();
+        if visual_row < usize::from(area.height) {
+            f.set_cursor_position((area.x + col.min(area.width.saturating_sub(1)), area.y + visual_row as u16));
+        }
     }
 }
 
 fn draw_editor_status(f: &mut Frame, app: &App, id: u64, area: Rect) {
-    let (title, label) = pane_label(app, id);
-    let left = Line::from(vec![Span::styled(format!(" {title}"), Style::new().fg(ACCENT_2)), Span::styled(label.0, theme::faint())]);
+    let (title, detail, _) = pane_label(app, id);
+    let left = Line::from(vec![Span::styled(format!(" {title}"), Style::new().fg(ACCENT_2)), detail]);
     let tabs = [app.key_for("prev-tab"), app.key_for("next-tab")].into_iter().flatten().collect::<Vec<_>>().join(" ");
     let hints = [(app.key_for("move-editor"), " to the sidebar  "), ((!tabs.is_empty()).then_some(tabs), " other tabs ")];
     let right = Line::from(hints.into_iter().filter_map(|(key, what)| Some([key_hint_owned(key?), Span::styled(what, theme::faint())])).flatten().collect::<Vec<_>>());
@@ -562,7 +599,7 @@ fn input_height(app: &mut App, width: u16) -> u16 {
     rows.clamp(1, 8) + 2
 }
 
-fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
+fn draw_input(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
     let Some((i, puppet)) = app.current() else { return };
     let s = &mut app.sessions[i];
     let password = s.password && puppet.is_none();
@@ -610,7 +647,9 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
             }
         };
         f.render_widget(Paragraph::new(Span::styled(placeholder, theme::faint().add_modifier(Modifier::ITALIC))), text_area);
-        f.set_cursor_position((text_area.x, text_area.y));
+        if focused {
+            f.set_cursor_position((text_area.x, text_area.y));
+        }
         return;
     }
     let (rows, (cx, cy)) = input.layout_rows(text_area.width);
@@ -639,7 +678,7 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
     f.render_widget(Paragraph::new(lines), text_area);
-    if text_area.height > 0 && text_area.width > 0 {
+    if focused && text_area.height > 0 && text_area.width > 0 {
         f.set_cursor_position((text_area.x + cx.min(text_area.width.saturating_sub(1)), text_area.y + cy.saturating_sub(first as u16)));
     }
 }

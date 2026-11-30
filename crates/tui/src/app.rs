@@ -18,7 +18,7 @@ use crate::buffer::{Buffer, Cell, Selection};
 use crate::editor::Document;
 use crate::syntax::{Editor, Installed};
 use crate::rules::RulesView;
-use crate::term::{PtyEvent, PtySender, Term};
+use crate::term::{PtyEvent, PtySender, Term, TermPos, TermSelection};
 use crate::form::{FieldKind, WorldForm};
 use familiar_engine::fuzzy;
 use crate::keyboard::KeysView;
@@ -270,6 +270,9 @@ pub struct App {
     /// Text being selected (or last selected) with the mouse.
     pub selection: Option<Selection>,
     press: Option<Press>,
+    /// Text selected with the mouse in an editor or agent terminal pane (`(editor_id, selection)`).
+    pub term_selection: Option<(u64, TermSelection)>,
+    pub(crate) term_press: Option<(u64, TermPos)>,
     /// Where the mouse is while it's dragging a selection, and when the view last scrolled to
     /// keep up with it.
     drag: Option<(Position, Instant)>,
@@ -325,6 +328,8 @@ impl App {
                     screen: (80, 24),
             selection: None,
             press: None,
+            term_selection: None,
+            term_press: None,
             drag: None,
             clipboard: None,
             suggestion: 0,
@@ -607,7 +612,7 @@ impl App {
             wake = wake.min(now + Duration::from_millis(120));
         }
         // A selection held at the edge of the output keeps scrolling without the mouse moving.
-        if self.press.is_some() && self.drag.is_some() {
+        if (self.press.is_some() || self.term_press.is_some()) && self.drag.is_some() {
             wake = wake.min(now + AUTOSCROLL);
         }
         wake

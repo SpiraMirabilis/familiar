@@ -234,6 +234,13 @@ impl App {
     /// Takes an editor and its tab away, keeping the same tab active where it can.
     pub(super) fn remove_editor(&mut self, id: u64) -> Option<EditorTab> {
         let editor = self.editors.remove(self.editors.iter().position(|e| e.id == id)?);
+        if self.term_selection.is_some_and(|(e, _)| e == id) {
+            self.term_selection = None;
+        }
+        if self.term_press.is_some_and(|(e, _)| e == id) {
+            self.term_press = None;
+            self.drag = None;
+        }
         if let Some(token) = &editor.agent {
             self.agents.close(token);
         }

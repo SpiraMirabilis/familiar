@@ -1,5 +1,5 @@
 //! A program running on a pseudo-terminal with its screen kept by a terminal emulator, so an
-//! editor can live in a tab instead of taking over the whole terminal.
+//! editor or agent can live in a pane instead of taking over the whole terminal.
 
 use std::io::{Read, Write};
 
@@ -7,6 +7,10 @@ use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_s
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use tokio::sync::mpsc::UnboundedSender;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
+
+/// Lines of scrollback kept for programs running on the normal screen (LLM agents, shells).
+/// Editors use the alternate screen, which has no scrollback.
+const SCROLLBACK: usize = 10_000;
 
 pub enum PtyEvent {
     Output(Vec<u8>),
@@ -17,10 +21,43 @@ pub enum PtyEvent {
 /// Events from the programs, each with the id it was started with.
 pub type PtySender = UnboundedSender<(u64, PtyEvent)>;
 
-/// Answers to what programs ask the terminal, waiting to be sent back to them. Editors ask at
-/// startup (which colours, what kind of terminal) and some wait a while for the answers.
+/// A cell in a terminal's scrollback + live screen, addressed by a stable row index (0 is the
+/// first line printed on the normal screen; on the alternate screen, it's the screen row) and a
+/// 0-based column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct TermPos {
+    pub row: usize,
+    pub col: u16,
+}
+
+/// Text selected with the mouse in a [`Term`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TermSelection {
+    pub anchor: TermPos,
+    pub head: TermPos,
+}
+
+impl TermSelection {
+    /// The first and last cells, in reading order (inclusive).
+    pub fn ends(&self) -> (TermPos, TermPos) {
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+
+    /// Whether cell `(row, col)` is inside the selection.
+    pub fn contains(&self, row: usize, col: u16) -> bool {
+        let (lo, hi) = self.ends();
+        let pos = TermPos { row, col };
+        pos >= lo && pos <= hi
+    }
+}
+
+/// Answers to what programs ask the terminal, waiting to be sent back to them, plus a count of
+/// normal-screen rows evicted from the top of scrollback so selections stay anchored to text.
 #[derive(Default)]
-struct Replies(Vec<u8>);
+struct Replies {
+    bytes: Vec<u8>,
+    evicted: usize,
+}
 
 impl vt100::Callbacks for Replies {
     fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
@@ -37,7 +74,7 @@ impl vt100::Callbacks for Replies {
             (Some(b'>'), 'c', 0) => "\x1b[>1;10;0c".to_string(),
             _ => return,
         };
-        self.0.extend_from_slice(reply.as_bytes());
+        self.bytes.extend_from_slice(reply.as_bytes());
     }
 
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
@@ -47,7 +84,13 @@ impl vt100::Callbacks for Replies {
             [b"11", b"?"] => "0000/0000/0000",
             _ => return,
         };
-        self.0.extend_from_slice(format!("\x1b]{};rgb:{color}\x1b\\", String::from_utf8_lossy(params[0])).as_bytes());
+        self.bytes.extend_from_slice(format!("\x1b]{};rgb:{color}\x1b\\", String::from_utf8_lossy(params[0])).as_bytes());
+    }
+
+    fn on_scroll(&mut self, _: vt100::capture::RowContents<'_>, alternate_screen: bool) {
+        if !alternate_screen {
+            self.evicted += 1;
+        }
     }
 }
 
@@ -133,12 +176,12 @@ impl Term {
             let ok = child.wait().is_ok_and(|status| status.success());
             let _ = tx.send((id, PtyEvent::Exited(ok)));
         });
-        Ok(Self { parser: vt100::Parser::new_with_callbacks(nonzero(size.1), nonzero(size.0), 0, Replies::default()), writer, master: pair.master, killer, size })
+        Ok(Self { parser: vt100::Parser::new_with_callbacks(nonzero(size.1), nonzero(size.0), SCROLLBACK, Replies::default()), writer, master: pair.master, killer, size })
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
         self.parser.process(bytes);
-        let replies = std::mem::take(&mut self.parser.callbacks_mut().0);
+        let replies = std::mem::take(&mut self.parser.callbacks_mut().bytes);
         if !replies.is_empty() {
             self.send(&replies);
         }
@@ -148,12 +191,118 @@ impl Term {
         self.parser.screen()
     }
 
-    pub fn resize(&mut self, cols: u16, rows: u16) {
+    /// Whether a mouse click/drag with `modifiers` should go to the running program rather than
+    /// start a terminal text selection.
+    pub fn takes_mouse(&self, modifiers: KeyModifiers) -> bool {
+        self.screen().mouse_protocol_mode() != MouseProtocolMode::None && !modifiers.contains(KeyModifiers::SHIFT)
+    }
+
+    /// The stable row index of visual row 0 on screen.
+    pub fn top_row(&self) -> usize {
+        let screen = self.screen();
+        if screen.alternate_screen() {
+            0
+        } else {
+            (self.parser.callbacks().evicted + screen.scrollback_len()).saturating_sub(screen.scrollback())
+        }
+    }
+
+    /// The stable cell address for visual screen position `(col, row)`.
+    pub fn pos_at(&self, col: u16, row: u16) -> TermPos {
+        let max_col = self.size.0.saturating_sub(1);
+        let max_row = self.size.1.saturating_sub(1);
+        TermPos { row: self.top_row() + row.min(max_row) as usize, col: col.min(max_col) }
+    }
+
+    /// Extracts the text covered by `selection`, including rows currently outside the viewport in
+    /// scrollback. Wrapped lines are joined without inserting a newline.
+    pub fn selected_text(&mut self, selection: &TermSelection) -> String {
+        let (lo, hi) = selection.ends();
+        let (rows, cols) = (self.size.1 as usize, self.size.0);
+        let alt = self.screen().alternate_screen();
+        let (min_row, max_row, total) = if alt {
+            (0, rows.saturating_sub(1), 0)
+        } else {
+            let evicted = self.parser.callbacks().evicted;
+            let total = evicted + self.screen().scrollback_len();
+            (evicted, total + rows - 1, total)
+        };
+        if hi.row < min_row || lo.row > max_row {
+            return String::new();
+        }
+        let start_row = lo.row.max(min_row);
+        let end_row = hi.row.min(max_row);
+        let saved_scrollback = self.screen().scrollback();
+
+        let mut out = String::new();
+        for abs_row in start_row..=end_row {
+            let v = if alt {
+                abs_row as u16
+            } else {
+                let top = total - self.screen().scrollback();
+                if abs_row < top || abs_row >= top + rows {
+                    let wanted = total.saturating_sub(abs_row);
+                    self.parser.screen_mut().set_scrollback(wanted);
+                }
+                let top = total - self.screen().scrollback();
+                (abs_row - top) as u16
+            };
+            let screen = self.screen();
+            let mut c0 = if abs_row == lo.row { lo.col.min(cols - 1) } else { 0 };
+            if c0 > 0 && screen.cell(v, c0).is_some_and(|c| c.is_wide_continuation()) {
+                c0 -= 1;
+            }
+            let mut c1 = if abs_row == hi.row { hi.col.min(cols - 1) } else { cols - 1 };
+            if c1 + 1 < cols && screen.cell(v, c1).is_some_and(|c| c.is_wide()) {
+                c1 += 1;
+            }
+            let width = c1.saturating_sub(c0) + 1;
+            let mut text = screen.rows(c0, width).nth(v as usize).unwrap_or_default();
+            let wrapped = screen.row_wrapped(v);
+            if !wrapped && (abs_row < hi.row || c1 >= cols - 1) {
+                let trimmed = text.trim_end_matches(' ').len();
+                text.truncate(trimmed);
+            }
+            out.push_str(&text);
+            if abs_row < end_row && !wrapped {
+                out.push('\n');
+            }
+        }
+
+        if !alt {
+            self.parser.screen_mut().set_scrollback(saved_scrollback);
+        }
+        out
+    }
+
+    /// Moves through the normal screen's scrollback: positive goes up into older lines, negative
+    /// goes down toward the live screen. Does nothing on the alternate screen.
+    pub fn scroll_by(&mut self, delta: isize) {
+        let screen = self.parser.screen_mut();
+        if screen.alternate_screen() {
+            return;
+        }
+        let current = screen.scrollback();
+        let next = if delta >= 0 { current.saturating_add(delta as usize) } else { current.saturating_sub(delta.unsigned_abs()) };
+        screen.set_scrollback(next);
+    }
+
+    /// Jumps back to the live bottom of the screen.
+    pub fn scroll_to_bottom(&mut self) {
+        self.parser.screen_mut().set_scrollback(0);
+    }
+
+    /// Resizes the terminal if `(cols, rows)` differs from its current size. Returns true when it
+    /// actually resized.
+    pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
         let size = (cols.max(2), rows.max(2));
         if size != self.size {
             self.size = size;
             self.parser.screen_mut().set_size(nonzero(size.1), nonzero(size.0));
             let _ = self.master.resize(pty_size(size));
+            true
+        } else {
+            false
         }
     }
 
@@ -163,11 +312,35 @@ impl Term {
     }
 
     pub fn key(&mut self, key: KeyEvent) {
+        let screen = self.screen();
+        if !screen.alternate_screen() {
+            let page = (self.size.1 as isize - 2).max(1);
+            let mods = key.modifiers;
+            if mods == KeyModifiers::SHIFT {
+                match key.code {
+                    KeyCode::PageUp => return self.scroll_by(page),
+                    KeyCode::PageDown => return self.scroll_by(-page),
+                    KeyCode::Home => return self.parser.screen_mut().set_scrollback(usize::MAX),
+                    KeyCode::End => return self.scroll_to_bottom(),
+                    _ => {}
+                }
+            } else if mods.is_empty() && screen.scrollback() > 0 {
+                match key.code {
+                    KeyCode::PageUp => return self.scroll_by(page),
+                    KeyCode::PageDown => return self.scroll_by(-page),
+                    _ => {}
+                }
+            }
+        }
         let bytes = encode_key(key, self.screen().application_cursor());
-        self.send(&bytes);
+        if !bytes.is_empty() {
+            self.scroll_to_bottom();
+            self.send(&bytes);
+        }
     }
 
     pub fn paste(&mut self, text: &str) {
+        self.scroll_to_bottom();
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         if self.screen().bracketed_paste() {
             // Strip bracketed-paste delimiters so pasted text cannot break out of paste mode.
@@ -183,13 +356,18 @@ impl Term {
         let screen = self.screen();
         let (mode, encoding) = (screen.mouse_protocol_mode(), screen.mouse_protocol_encoding());
         let wheel = matches!(event.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown);
-        if mode == MouseProtocolMode::None {
-            // Like terminals do for full-screen programs that don't take the mouse: the wheel
-            // moves the cursor.
-            if wheel && screen.alternate_screen() {
-                let code = if event.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
-                let bytes = encode_key(KeyEvent::new(code, KeyModifiers::NONE), screen.application_cursor()).repeat(3);
-                self.send(&bytes);
+        // Without mouse tracking (or with Shift held on the normal screen), the wheel scrolls the
+        // terminal's own scrollback on the normal screen, or moves the cursor on the alternate one.
+        if mode == MouseProtocolMode::None || (wheel && !screen.alternate_screen() && event.modifiers.contains(KeyModifiers::SHIFT)) {
+            if wheel {
+                if screen.alternate_screen() {
+                    let code = if event.kind == MouseEventKind::ScrollUp { KeyCode::Up } else { KeyCode::Down };
+                    let bytes = encode_key(KeyEvent::new(code, KeyModifiers::NONE), screen.application_cursor()).repeat(3);
+                    self.send(&bytes);
+                } else {
+                    let delta = if event.kind == MouseEventKind::ScrollUp { 3 } else { -3 };
+                    self.scroll_by(delta);
+                }
             }
             return;
         }
@@ -375,5 +553,140 @@ mod tests {
         let expected = dir.canonicalize().unwrap();
         let name = expected.file_name().unwrap().to_string_lossy();
         assert!(contents.starts_with("here /") && contents.trim_end().ends_with(&*name), "{contents:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn normal_screen_keeps_scrollback_for_wheel_and_keys() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "i=1; while [ $i -le 20 ]; do printf 'line %02d\\r\\n' $i; i=$((i+1)); done; sleep 10"]);
+        let mut term = Term::spawn(&command, (40, 5), 1, tx).unwrap();
+        while let Ok(Some((_, event))) = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            if let PtyEvent::Output(bytes) = event {
+                term.feed(&bytes);
+                if term.screen().contents().contains("line 20") {
+                    break;
+                }
+            }
+        }
+        assert_eq!(term.screen().scrollback(), 0);
+        assert!(term.screen().scrollback_len() >= 15);
+        assert!(!term.screen().contents().contains("line 01"));
+
+        let wheel = |kind, modifiers| MouseEvent { kind, column: 0, row: 0, modifiers };
+        // Mouse wheel scrolls up into older output and back down.
+        term.mouse(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE), 0, 0);
+        assert_eq!(term.screen().scrollback(), 3);
+        term.mouse(wheel(MouseEventKind::ScrollDown, KeyModifiers::NONE), 0, 0);
+        assert_eq!(term.screen().scrollback(), 0);
+
+        // Shift+Home jumps to the oldest line; Shift+End jumps back to the live screen.
+        term.key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert!(term.screen().contents().contains("line 01"), "{:?}", term.screen().contents());
+        assert_eq!(term.screen().scrollback(), term.screen().scrollback_len());
+        term.key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
+        assert_eq!(term.screen().scrollback(), 0);
+        assert!(term.screen().contents().contains("line 20"));
+
+        // Shift+PageUp scrolls by a page (rows - 2 = 3); plain PageUp keeps paging while scrolled back.
+        term.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        assert_eq!(term.screen().scrollback(), 3);
+        term.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(term.screen().scrollback(), 6);
+        term.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        assert_eq!(term.screen().scrollback(), 3);
+
+        // Typing a key jumps back to the live bottom.
+        term.key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE));
+        assert_eq!(term.screen().scrollback(), 0);
+
+        // Even if a normal-screen program enables mouse tracking, Shift+wheel still scrolls scrollback.
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        term.mouse(wheel(MouseEventKind::ScrollUp, KeyModifiers::NONE), 0, 0);
+        assert_eq!(term.screen().scrollback(), 0, "plain wheel goes to the program when mouse tracking is on");
+        term.mouse(wheel(MouseEventKind::ScrollUp, KeyModifiers::SHIFT), 0, 0);
+        assert_eq!(term.screen().scrollback(), 3, "Shift+wheel scrolls scrollback");
+        term.paste("hi");
+        assert_eq!(term.screen().scrollback(), 0, "pasting jumps back to the live bottom");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alternate_screen_wheel_does_not_scroll_scrollback() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "printf '\\033[?1049hready'; read -r line; printf '\\r\\ngot %d' ${#line}"]);
+        let mut term = Term::spawn(&command, (40, 5), 1, tx).unwrap();
+        let mut sent = false;
+        let mut exited = false;
+        while let Ok(Some((_, event))) = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv()).await {
+            match event {
+                PtyEvent::Output(bytes) => term.feed(&bytes),
+                PtyEvent::Exited(_) => exited = true,
+            }
+            if !sent && term.screen().alternate_screen() && term.screen().contents().contains("ready") {
+                sent = true;
+                let up = MouseEvent { kind: MouseEventKind::ScrollUp, column: 0, row: 0, modifiers: KeyModifiers::NONE };
+                term.mouse(up, 0, 0);
+                assert_eq!(term.screen().scrollback(), 0);
+                term.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            }
+            if exited && term.screen().contents().contains("got ") {
+                break;
+            }
+        }
+        // Three Up arrows (`ESC [ A` x 3 = 9 bytes), echoed as ^[[A^[[A^[[A.
+        let contents = term.screen().contents();
+        assert!(contents.contains("^[[A^[[A^[[A") && contents.contains("got 9"), "{contents:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn selection_copies_across_scrollback_and_wrapped_lines() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 10"]);
+        let mut term = Term::spawn(&command, (10, 4), 1, tx).unwrap();
+        let _ = rx.try_recv();
+
+        // Feed 8 numbered lines plus one 14-char line that soft-wraps across 2 rows of width 10.
+        for i in 1..=8 {
+            term.feed(format!("line {i:02}   \r\n").as_bytes());
+        }
+        term.feed(b"abcdefghijklmno\r\nend");
+        assert!(!term.takes_mouse(KeyModifiers::NONE));
+
+        // Anchor on "end" (bottom live row, col 2 -> 'd'), scroll up into scrollback, drag to "line 02" col 5 -> '0'.
+        let anchor = term.pos_at(2, 3);
+        term.scroll_by(8);
+        let saved = term.screen().scrollback();
+        assert!(saved > 0);
+        // Visual row 0 is now line 01 or 02; find "line 02" directly by checking top_row.
+        let line02_row = 1; // 0-indexed: line 01 is row 0, line 02 is row 1.
+        let head = TermPos { row: line02_row, col: 5 };
+        let sel = TermSelection { anchor, head };
+        assert!(sel.contains(line02_row, 5));
+        assert!(!sel.contains(line02_row, 4));
+        assert!(sel.contains(anchor.row, 2));
+        assert!(!sel.contains(anchor.row, 3));
+
+        let text = term.selected_text(&sel);
+        assert_eq!(term.screen().scrollback(), saved, "extracting text restores scrollback offset");
+        assert_eq!(text, "02\nline 03\nline 04\nline 05\nline 06\nline 07\nline 08\nabcdefghijklmno\nend");
+
+        // Single-line backward selection on "end" (col 2 back to col 0).
+        let single = TermSelection { anchor: TermPos { row: anchor.row, col: 2 }, head: TermPos { row: anchor.row, col: 0 } };
+        assert_eq!(term.selected_text(&single), "end");
+
+        // New output arriving keeps the existing selection anchored to the same lines.
+        let before = term.selected_text(&sel);
+        term.feed(b"\r\nmore 1\r\nmore 2\r\nmore 3");
+        assert_eq!(term.selected_text(&sel), before);
+
+        // Mouse-tracking programs take clicks unless Shift is held.
+        term.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(term.takes_mouse(KeyModifiers::NONE));
+        assert!(!term.takes_mouse(KeyModifiers::SHIFT));
     }
 }
