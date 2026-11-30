@@ -191,7 +191,16 @@ impl Agent {
                 &[],
             ),
             // Antigravity's CLI reads a workspace's servers from .agents/mcp_config.json.
-            agent("agy", &["agy"], &[(".agents/mcp_config.json", r#"{"mcpServers":{"familiar":{"serverUrl":"{url}"}}}"#)]),
+            // Eagerly register the client's two always-present tools so agy can call them directly
+            // without an extra turn reading their lazy-loaded schema files from disk.
+            agent(
+                "agy",
+                &["agy"],
+                &[(
+                    ".agents/mcp_config.json",
+                    r#"{"mcpServers":{"familiar":{"serverUrl":"{url}","tools":{"world_output":{"eager":true},"send_command":{"eager":true}}}}}"#,
+                )],
+            ),
             // Grok Build reads Claude Code's project file, .mcp.json.
             agent("grok", &["grok"], &[(".mcp.json", r#"{"mcpServers":{"familiar":{"type":"http","url":"{url}"}}}"#)]),
         ]
