@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.3 (2026-11-30)
+
+- Terminal client:
+  - `/agent` panes now keep 10,000 lines of scrollback and support mouse wheel scrolling,
+    `Shift+PgUp`/`Shift+PgDn`/`Shift+Home`/`Shift+End`, and a `▲ scrolled back` indicator.
+  - Mouse drag in `/agent` (and non-mouse `$EDITOR`) panes highlights text, autoscrolls when
+    dragged past the top or bottom edge, and copies to the clipboard on release. Hold `Shift`
+    while dragging to select inside mouse-tracking editors.
+- Agents:
+  - Antigravity CLI (`agy`) eagerly registers `world_output` and `send_command` in its MCP
+    config so it can call them directly without an extra schema-loading turn.
+
 ## 0.7.2 (2026-11-29)
 
 - Fixed crashes:

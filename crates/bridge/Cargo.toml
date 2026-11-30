@@ -14,15 +14,15 @@ publish = false
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
-familiar-agent = { version = "0.7.2", path = "../agent" }
-familiar-ansi = { version = "0.7.2", path = "../ansi" }
-familiar-code = { version = "0.7.2", path = "../code" }
-familiar-config = { version = "0.7.2", path = "../config" }
-familiar-engine = { version = "0.7.2", path = "../engine" }
-familiar-import = { version = "0.7.2", path = "../import" }
-familiar-map = { version = "0.7.2", path = "../map" }
-familiar-net = { version = "0.7.2", path = "../net" }
-familiar-script = { version = "0.7.2", path = "../script" }
+familiar-agent = { version = "0.7.3", path = "../agent" }
+familiar-ansi = { version = "0.7.3", path = "../ansi" }
+familiar-code = { version = "0.7.3", path = "../code" }
+familiar-config = { version = "0.7.3", path = "../config" }
+familiar-engine = { version = "0.7.3", path = "../engine" }
+familiar-import = { version = "0.7.3", path = "../import" }
+familiar-map = { version = "0.7.3", path = "../map" }
+familiar-net = { version = "0.7.3", path = "../net" }
+familiar-script = { version = "0.7.3", path = "../script" }
 portable-pty = "0.9.0"
 serde = "1.0.229"
 serde_json = { version = "1.0.154", features = ["preserve_order"] }
@@ -30,5 +30,5 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "net", "time", "syn
 
 # Sounds, speech and notifications for the Windows app, which leaves them to us.
 [target.'cfg(windows)'.dependencies]
-familiar-platform = { version = "0.7.2", path = "../platform" }
-familiar-speech = { version = "0.7.2", path = "../speech" }
+familiar-platform = { version = "0.7.3", path = "../platform" }
+familiar-speech = { version = "0.7.3", path = "../speech" }
