@@ -110,6 +110,8 @@ internal sealed class ConnectPage : UserControl
         {
             AppState.ConfigChanged -= Fill;
             AppState.ConfigChanged += Fill;
+            // What changed while this wasn't listening (its tab was hidden).
+            Fill();
             search.Focus(FocusState.Programmatic);
         };
         Fill();
@@ -251,7 +253,8 @@ internal sealed class ConnectPage : UserControl
     private async void Edit()
     {
         if (Selected is not { Saved: true } row) return;
-        await WorldDialog.Edit(XamlRoot, row.World, isNew: false);
+        // The world as it is now, which the row may be behind.
+        await WorldDialog.Edit(XamlRoot, AppState.World(row.World.Str("name")) ?? row.World, isNew: false);
     }
 
     private async void Delete()

@@ -26,7 +26,11 @@ internal static class WindowPlacement
             var overlapX = Math.Min(rect.X + rect.Width, work.X + work.Width) - Math.Max(rect.X, work.X);
             var overlapY = Math.Min(rect.Y + rect.Height, work.Y + work.Height) - Math.Max(rect.Y, work.Y);
             if (overlapX < 120 || overlapY < 80) return false;
+            // The title bar is what the window is moved by: it has to be on the screen too.
+            if (rect.Y < work.Y - 20 || rect.Y > work.Y + work.Height - 40) return false;
             window.MoveAndResize(rect);
+            // So that quitting while still maximised keeps the size to go back to.
+            normal = rect;
             if (saved.Bool("maximized") && window.Presenter is OverlappedPresenter presenter) presenter.Maximize();
             return true;
         }

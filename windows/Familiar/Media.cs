@@ -8,8 +8,10 @@ namespace Familiar;
 internal sealed class SoundPlayer(long session)
 {
     private readonly List<(string Name, string Key)> playing = [];
-    /// <summary>Bumped by every stop, so a sound still downloading when it arrives doesn't start.</summary>
-    private int stops;
+    /// <summary>The sounds still downloading, each with the number of the request for it: one
+    /// that's stopped or asked for again meanwhile doesn't start when the first download ends.</summary>
+    private readonly Dictionary<string, int> pending = [];
+    private int requests;
     private int next;
 
     private bool IsPlaying(string name)
@@ -35,7 +37,8 @@ internal sealed class SoundPlayer(long session)
 
     public void Stop(string? name)
     {
-        stops++;
+        if (name is null) pending.Clear();
+        else pending.Remove(name);
         foreach (var sound in playing.Where(s => name is null || s.Name == name).ToList())
         {
             Core.Send("sound.stop", Json.Args(("name", sound.Key)));
@@ -67,12 +70,13 @@ internal sealed class SoundPlayer(long session)
                 break;
             case "play":
                 var name = command.Str("name");
-                if (IsPlaying(name))
+                if (pending.ContainsKey(name) || IsPlaying(name))
                 {
                     if (!command.Bool("restart")) return;
                     Stop(name);
                 }
-                var stopsBefore = stops;
+                var request = ++requests;
+                pending[name] = request;
                 var volume = command.OptNum("volume") ?? 1;
                 var loops = (int)(command.OptNum("loops") ?? 1);
                 var ui = DispatcherQueue.GetForCurrentThread();
@@ -89,7 +93,8 @@ internal sealed class SoundPlayer(long session)
                     }
                     ui.TryEnqueue(() =>
                     {
-                        if (stops != stopsBefore) return;
+                        if (!pending.TryGetValue(name, out var wanted) || wanted != request) return;
+                        pending.Remove(name);
                         if (path is not null) Play(name, path, volume, loops, problem);
                         else problem($"Couldn’t get the sound: {error}");
                     });

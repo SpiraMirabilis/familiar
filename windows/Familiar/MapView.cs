@@ -131,7 +131,8 @@ internal sealed class MapView : UserControl
         foreach (var name in names) areas.Items.Add(name);
         var here = current is { } id && rooms.TryGetValue(id, out var room) ? room : null;
         // Following where you are takes the map to its area.
-        if (here is not null && (follow.IsChecked == true || !names.Contains(area))) area = here.Area;
+        // (When you move, that is: a change to the map elsewhere leaves the view where it is.)
+        if (here is not null && ((follow.IsChecked == true && (current != was || !placed)) || !names.Contains(area))) area = here.Area;
         else if (!names.Contains(area)) area = names.FirstOrDefault() ?? "";
         areas.SelectedItem = area;
         areas.Visibility = names.Count > 1 ? Visibility.Visible : Visibility.Collapsed;
@@ -287,7 +288,13 @@ internal sealed class MapView : UserControl
         dragged = true;
         if (dragRoom is { } room)
         {
-            rooms[room.Id] = rooms[room.Id] with { X = room.X + delta.X, Y = room.Y + delta.Y };
+            // The map can be read again in the middle of a drag, and the room be gone from it.
+            if (!rooms.TryGetValue(room.Id, out var held))
+            {
+                dragRoom = null;
+                return;
+            }
+            rooms[room.Id] = held with { X = room.X + delta.X, Y = room.Y + delta.Y };
         }
         else
         {

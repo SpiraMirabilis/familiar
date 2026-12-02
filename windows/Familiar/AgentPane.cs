@@ -49,6 +49,12 @@ internal sealed class AgentPane : UserControl
             {
                 if (JsonNode.Parse(e.WebMessageAsJson) is { } message) OnMessage(message);
             };
+            // A link in the terminal opens in the browser, not in a window of this one.
+            core.NewWindowRequested += (_, e) =>
+            {
+                e.Handled = true;
+                Session.OpenUri(e.Uri);
+            };
             core.Navigate($"https://{Host}/terminal.html");
         }
         catch (Exception e)

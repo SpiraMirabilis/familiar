@@ -79,6 +79,9 @@ internal sealed class OutputBuffer
     public event Action? Changed;
     /// <summary>This many of the oldest lines were dropped.</summary>
     public event Action<int>? Trimmed;
+    /// <summary>How many lines have been dropped in all, for a view that wasn't listening
+    /// (its tab was hidden) to catch up by.</summary>
+    public long TrimmedTotal { get; private set; }
     /// <summary>A whole line of text arrived (not a prompt), for reading aloud to a screen reader.</summary>
     public event Action<string>? LineAdded;
 
@@ -195,6 +198,7 @@ internal sealed class OutputBuffer
         lines.Clear();
         prompt = PromptState.None;
         nextAvatar = null;
+        TrimmedTotal += count;
         if (count > 0) Trimmed?.Invoke(count);
         Changed?.Invoke();
     }
@@ -205,6 +209,7 @@ internal sealed class OutputBuffer
         if (lines.Count <= maxLines + 200) return;
         var drop = lines.Count - maxLines;
         lines.RemoveRange(0, drop);
+        TrimmedTotal += drop;
         Trimmed?.Invoke(drop);
     }
 

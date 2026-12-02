@@ -120,13 +120,31 @@ internal static class WorldDialog
         if (name.Length == 0) return "Give the world a name.";
         if (draft.Str("host").Length == 0) return "Give the world a host to connect to.";
         if (name != original && AppState.World(name) is not null) return $"There’s already a world called {name}.";
-        var characters = (JsonArray)draft["character"]!;
+        // Nothing is taken out of the draft here: the form goes on editing it if this fails.
+        var names = new List<string>();
+        if (draft["character"] is JsonArray characters)
+        {
+            foreach (var character in characters.OfType<JsonObject>())
+            {
+                var who = character.Str("name").Trim();
+                if (who.Length > 0) names.Add(who);
+                else if (character.Str("login").Trim().Length > 0) return "Give every character a name.";
+            }
+        }
+        if (names.GroupBy(n => n).Any(g => g.Count() > 1)) return "Two characters have the same name.";
+        return null;
+    }
+
+    /// <summary>The draft as it's saved: a copy without the characters and puppets left unnamed.</summary>
+    private static JsonObject Cleaned(JsonObject draft)
+    {
+        var world = (JsonObject)draft.DeepClone();
+        if (world["character"] is not JsonArray characters) return world;
         foreach (var character in characters.OfType<JsonObject>().ToList())
         {
             character["name"] = character.Str("name").Trim();
             if (character.Str("name").Length == 0)
             {
-                if (character.Str("login").Trim().Length > 0) return "Give every character a name.";
                 characters.Remove(character);
                 continue;
             }
@@ -134,17 +152,39 @@ internal static class WorldDialog
             foreach (var puppet in puppets.OfType<JsonObject>().Where(p => p.Str("name").Trim().Length == 0).ToList()) puppets.Remove(puppet);
             if (puppets.Count == 0) character.Remove("puppet");
         }
-        if (characters.OfType<JsonObject>().GroupBy(c => c.Str("name")).Any(g => g.Count() > 1)) return "Two characters have the same name.";
-        if (characters.Count == 0) draft.Remove("character");
-        return null;
+        if (characters.Count == 0) world.Remove("character");
+        return world;
+    }
+
+    /// <summary>Rules aren't edited here, so they're kept as they are now: a trigger added or a
+    /// variable set since the dialog opened isn't put back.</summary>
+    private static void KeepRules(JsonNode? saved, JsonObject edited)
+    {
+        if (saved?["rules"] is { } rules) edited["rules"] = rules.DeepClone();
+        else edited.Remove("rules");
     }
 
     private static string? Save(JsonObject draft, string? original) => AppState.Update(config =>
     {
         if (config["world"] is not JsonArray worlds) config["world"] = worlds = [];
         var at = original is null ? -1 : worlds.ToList().FindIndex(w => w.Str("name") == original);
-        if (at >= 0) worlds[at] = draft.DeepClone();
-        else worlds.Add(draft.DeepClone());
+        var world = Cleaned(draft);
+        if (at < 0)
+        {
+            worlds.Add(world);
+            return;
+        }
+        var saved = worlds[at];
+        KeepRules(saved, world);
+        if (world["character"] is JsonArray characters)
+        {
+            foreach (var character in characters.OfType<JsonObject>())
+            {
+                var same = (saved?["character"] as JsonArray)?.FirstOrDefault(c => c.Str("name") == character.Str("name"));
+                if (same is not null) KeepRules(same, character);
+            }
+        }
+        worlds[at] = world;
     });
 
     private static Expander CharacterEditor(JsonArray list, JsonObject character, StackPanel owner)

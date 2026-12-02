@@ -111,9 +111,14 @@ internal sealed class OutputView : UserControl
         ContextFlyout = menu;
     }
 
+    /// <summary>The buffer's count of dropped lines as of the last one we heard about.</summary>
+    private long trimmedSeen;
+
     private void Attach()
     {
         Detach();
+        // Lines dropped while we weren't listening (the tab was hidden) move what's shown too.
+        if (buffer.TrimmedTotal > trimmedSeen) OnTrimmed((int)Math.Min(buffer.TrimmedTotal - trimmedSeen, int.MaxValue));
         buffer.Changed += OnChanged;
         buffer.Trimmed += OnTrimmed;
         buffer.LineAdded += Announce;
@@ -553,6 +558,7 @@ internal sealed class OutputView : UserControl
 
     private void OnTrimmed(int count)
     {
+        trimmedSeen = buffer.TrimmedTotal;
         topLine = Math.Max(0, topLine - count);
         var lines = buffer.Lines;
         if (anchor is { } a && !lines.Contains(a.Line)) anchor = caret = null;

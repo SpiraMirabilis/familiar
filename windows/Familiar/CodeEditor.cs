@@ -198,11 +198,12 @@ internal sealed class CodeEditorWindow : Window
         return button;
     }
 
-    /// <summary>The language a request is in: its own, or the world's, or MOO.</summary>
+    /// <summary>The language a request is in. One that names none isn't a program (a
+    /// description, a note), and is plain text.</summary>
     private static string Language(JsonNode request)
     {
         var id = (request.OptStr("language") ?? "").ToLowerInvariant();
-        return id.Length == 0 ? "moo" : CodeLanguages.All.Any(l => l.Id == id) ? id : "text";
+        return CodeLanguages.All.Any(l => l.Id == id) ? id : "text";
     }
 
     private string Text => editor.GetText().Replace("\r\n", "\n").Replace('\r', '\n');

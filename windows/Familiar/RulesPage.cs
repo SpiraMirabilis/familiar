@@ -85,6 +85,8 @@ internal sealed class RulesPage : UserControl
         {
             AppState.ConfigChanged -= OnConfigChanged;
             AppState.ConfigChanged += OnConfigChanged;
+            // What changed while this wasn't listening (its tab was hidden).
+            OnConfigChanged();
         };
         Fill();
     }
@@ -248,7 +250,11 @@ internal sealed class RulesPage : UserControl
         {
             var enabled = new ToggleSwitch { IsOn = rule.Bool("enabled"), OnContent = "", OffContent = "", MinWidth = 0 };
             Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(enabled, "Enabled");
-            enabled.Toggled += (_, _) => Change(rules => ArrayOf(rules, kind)[index]!["enabled"] = enabled.IsOn);
+            enabled.Toggled += (_, _) => Change(rules =>
+            {
+                var list = ArrayOf(rules, kind);
+                if (index < list.Count && list[index] is { } changed) changed["enabled"] = enabled.IsOn;
+            });
             controls.Children.Add(enabled);
         }
         var menu = new MenuFlyout();
@@ -261,6 +267,7 @@ internal sealed class RulesPage : UserControl
         void Move(int to) => Change(rules =>
         {
             var list = ArrayOf(rules, kind);
+            if (index >= list.Count || to >= list.Count) return;
             var moved = list[index];
             list.RemoveAt(index);
             list.Insert(to, moved);
@@ -273,7 +280,7 @@ internal sealed class RulesPage : UserControl
         Item("Delete", Symbol.Delete, true, () => Change(rules =>
         {
             var list = ArrayOf(rules, kind);
-            list.RemoveAt(index);
+            if (index < list.Count) list.RemoveAt(index);
             if (list.Count == 0) rules.Remove(kind);
         }));
         var more = new Button { Content = new SymbolIcon(Symbol.More), Flyout = menu, Style = Form.Style("CommandBarFlyoutEllipsisButtonStyle"), Width = 36, Height = 32 };
@@ -304,6 +311,12 @@ internal sealed class RulesPage : UserControl
 
     internal void Edit(int index)
     {
+        // A row from before the list changed under it: show the list as it is instead.
+        if (Kind != "variables" && index >= List.Count)
+        {
+            Fill();
+            return;
+        }
         switch (Kind)
         {
             case "trigger": EditTrigger(index); break;

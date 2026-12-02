@@ -274,7 +274,22 @@ internal sealed class SettingsPage : UserControl
     private static ToggleSwitch Toggle(string key)
     {
         var toggle = new ToggleSwitch { IsOn = AppState.Settings.Bool(key) };
-        toggle.Toggled += (_, _) => Set(key, toggle.IsOn);
+        toggle.Toggled += (_, _) =>
+        {
+            if (toggle.IsOn != AppState.Settings.Bool(key)) Set(key, toggle.IsOn);
+        };
+        // The setting can change elsewhere (/images on, an import) while this shows.
+        Action sync = () =>
+        {
+            if (toggle.IsOn != AppState.Settings.Bool(key)) toggle.IsOn = AppState.Settings.Bool(key);
+        };
+        toggle.Loaded += (_, _) =>
+        {
+            AppState.ConfigChanged -= sync;
+            AppState.ConfigChanged += sync;
+            sync();
+        };
+        toggle.Unloaded += (_, _) => AppState.ConfigChanged -= sync;
         return toggle;
     }
 

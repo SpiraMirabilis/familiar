@@ -122,6 +122,8 @@ internal sealed class SessionView : UserControl
         session.Attach(Handle);
         // Whenever this tab comes on screen, typing goes to the input.
         Loaded += (_, _) => Input.FocusInput();
+        // Questions that arrived while this tab was hidden.
+        Loaded += (_, _) => ShowWebViewPrompts();
     }
 
     /// <summary>The output keeps the world's own colours; a rounded card sets it apart from the window.</summary>
@@ -420,17 +422,30 @@ internal sealed class SessionView : UserControl
     private readonly Queue<(JsonNode command, bool canRemember)> webViewPrompts = [];
     private bool askingWebView;
 
-    private async void AskWebView(JsonNode command, bool canRemember)
+    private void AskWebView(JsonNode command, bool canRemember)
     {
+        // A server can ask as often as it likes; the questions don't pile up.
+        if (webViewPrompts.Count >= 4)
+        {
+            Session.Output.Notice("Blocked a web view from the server (it has asked for several at once).");
+            return;
+        }
         webViewPrompts.Enqueue((command, canRemember));
+        ShowWebViewPrompts();
+    }
+
+    private async void ShowWebViewPrompts()
+    {
         if (askingWebView) return;
         askingWebView = true;
         try
         {
             while (webViewPrompts.Count > 0)
             {
+                if (Session.IsClosed) return;
+                // A tab that isn't showing has nowhere to ask: the question waits until it is.
+                if (XamlRoot is null) return;
                 var (next, remember) = webViewPrompts.Dequeue();
-                if (Session.IsClosed || XamlRoot is null) return;
                 var target = next.OptStr("url") ?? "a page it sent";
                 var text = new TextBlock { Text = $"{Session.Title} wants to open {target} inside Familiar. Pages it opens can send commands and read the output, like a script.", TextWrapping = TextWrapping.Wrap };
                 var dialog = Form.Dialog(XamlRoot, "Open a Web View?", text, "Allow Once", "Block");
@@ -443,6 +458,7 @@ internal sealed class SessionView : UserControl
                 catch (Exception e)
                 {
                     System.Diagnostics.Debug.WriteLine($"Familiar: web view prompt failed: {e.Message}");
+                    Session.Output.Notice("Blocked a web view from the server (there was no way to ask about it just then).");
                     continue;
                 }
                 if (Session.IsClosed) return;

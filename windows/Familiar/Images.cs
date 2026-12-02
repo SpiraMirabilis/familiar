@@ -12,6 +12,10 @@ internal static class Images
     private static readonly Dictionary<string, CanvasBitmap?> Cache = [];
     private static readonly Queue<string> Order = [];
     private static readonly Dictionary<string, List<Action>> Waiting = [];
+    /// <summary>Pictures that couldn't be fetched, and when: they're tried again after a while,
+    /// since the network may only have been down.</summary>
+    private static readonly Dictionary<string, DateTime> Failed = [];
+    private static readonly TimeSpan RetryAfter = TimeSpan.FromMinutes(1);
     private static readonly Lazy<HttpClient> Http = new(() =>
     {
         var client = new HttpClient { Timeout = TimeSpan.FromSeconds(30) };
@@ -40,6 +44,11 @@ internal static class Images
     public static CanvasBitmap? Get(string url, Action loaded)
     {
         if (Cache.TryGetValue(url, out var bitmap)) return bitmap;
+        if (Failed.TryGetValue(url, out var failedAt))
+        {
+            if (DateTime.UtcNow - failedAt < RetryAfter) return null;
+            Failed.Remove(url);
+        }
         if (Waiting.TryGetValue(url, out var callbacks))
         {
             if (!callbacks.Contains(loaded)) callbacks.Add(loaded);
@@ -77,6 +86,7 @@ internal static class Images
     private static async void Load(string url, Uri address)
     {
         CanvasBitmap? bitmap = null;
+        var fetched = true;
         try
         {
             if (await DownloadCapped(address) is { } bytes)
@@ -89,9 +99,19 @@ internal static class Images
         }
         catch (Exception e)
         {
+            // The network, rather than the picture (too big, or not one): worth another try.
+            fetched = e is not (HttpRequestException or TaskCanceledException or IOException);
             System.Diagnostics.Debug.WriteLine($"Familiar: couldn't get the picture {url}: {e.Message}");
         }
-        Store(url, bitmap);
+        if (fetched)
+        {
+            Store(url, bitmap);
+        }
+        else
+        {
+            if (Failed.Count >= 1024) Failed.Clear();
+            Failed[url] = DateTime.UtcNow;
+        }
         if (!Waiting.Remove(url, out var callbacks) || bitmap is null) return;
         foreach (var callback in callbacks) callback();
     }
