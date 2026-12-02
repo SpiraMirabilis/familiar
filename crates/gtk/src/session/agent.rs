@@ -253,20 +253,32 @@ fn monospace_font(terminal: &vte4::Terminal, font: &str) -> gtk::pango::FontDesc
     desc
 }
 
-/// Ctrl+Shift+C and Ctrl+Shift+V copy and paste, as in other terminals. (Ctrl+C goes to the
-/// program.)
+/// Ctrl+Shift+C and Ctrl+Shift+V copy and paste, as in other terminals. So do Ctrl+C when text
+/// is selected and Ctrl+V when the clipboard holds text, which is also what a desktop's own copy
+/// and paste keys send to a window that isn't a terminal's (Omarchy's Super+C and Super+V).
+/// Otherwise those two go to the program: Ctrl+C to interrupt it, Ctrl+V for what it pastes
+/// itself, such as a picture.
 fn copy_and_paste_keys(terminal: &vte4::Terminal) {
     let keys = gtk::EventControllerKey::new();
     let weak = terminal.downgrade();
     keys.connect_key_pressed(move |_, key, _, state| {
         let Some(terminal) = weak.upgrade() else { return glib::Propagation::Proceed };
-        let wanted = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK;
-        if state & (wanted | gdk::ModifierType::ALT_MASK) != wanted {
+        let ctrl = gdk::ModifierType::CONTROL_MASK;
+        let shift = gdk::ModifierType::SHIFT_MASK;
+        let held = state & (ctrl | shift | gdk::ModifierType::ALT_MASK | gdk::ModifierType::SUPER_MASK);
+        if held != ctrl && held != ctrl | shift {
             return glib::Propagation::Proceed;
         }
+        let plain = held == ctrl;
         match key.to_lower() {
-            gdk::Key::c => terminal.copy_clipboard_format(vte4::Format::Text),
-            gdk::Key::v => terminal.paste_clipboard(),
+            gdk::Key::c if !plain || terminal.has_selection() => {
+                terminal.copy_clipboard_format(vte4::Format::Text);
+                // So that the next Ctrl+C is the program's again.
+                if plain {
+                    terminal.unselect_all();
+                }
+            }
+            gdk::Key::v if !plain || clipboard_has_text(&terminal) => terminal.paste_clipboard(),
             _ => return glib::Propagation::Proceed,
         }
         glib::Propagation::Stop
@@ -274,4 +286,9 @@ fn copy_and_paste_keys(terminal: &vte4::Terminal) {
     // Before the terminal sees the keys.
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     terminal.add_controller(keys);
+}
+
+fn clipboard_has_text(terminal: &vte4::Terminal) -> bool {
+    let formats = terminal.clipboard().formats();
+    formats.contains_type(glib::Type::STRING) || ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"].iter().any(|mime| formats.contain_mime_type(mime))
 }

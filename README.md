@@ -127,7 +127,7 @@ Languages: **MOO (Stunt)** built from the Stunt lexer (keywords, `/* */` and str
 
 ### LLM agents
 
-`/agent` runs an LLM coding agent (Claude Code, Codex, Antigravity or Grok Build) in a terminal in the side dock, and serves it the world's tools over MCP (Model Context Protocol), as in [the terminal client](#the-terminal-client). The tab closes when the agent quits, on `/agent stop`, or when the world's tab closes. In the agent's terminal, Ctrl+Shift+C and Ctrl+Shift+V copy and paste; Ctrl+C goes to the agent.
+`/agent` runs an LLM coding agent (Claude Code, Codex, Antigravity or Grok Build) in a terminal in the side dock, and serves it the world's tools over MCP (Model Context Protocol), as in [the terminal client](#the-terminal-client). The tab closes when the agent quits, on `/agent stop`, or when the world's tab closes. In the agent's terminal, Ctrl+Shift+C and Ctrl+Shift+V copy and paste. So do Ctrl+C while text is selected and Ctrl+V while the clipboard holds text (which makes a desktop's own copy and paste keys work, such as Omarchy's Super+C and Super+V); otherwise those two go to the agent.
 
 ### Map
 
