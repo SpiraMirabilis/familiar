@@ -80,7 +80,13 @@ internal sealed class OutputView : UserControl
         Content = root;
 
         canvas.Draw += OnDraw;
-        canvas.Ready += Reset;
+        // The size can be known before there's anything to measure the font with: the grid is
+        // told to the world once both are.
+        canvas.Ready += () =>
+        {
+            Reset();
+            ReportGrid();
+        };
         canvas.SizeChanged += (_, _) =>
         {
             Reset();
