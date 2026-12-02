@@ -1,5 +1,60 @@
 # Changelog
 
+## 0.7.5 (2026-12-02)
+
+Fixes from an audit of the whole code base, and two bugs reported in use.
+
+- Security:
+  - A web view's page can no longer run client commands (`/script`, `/log`, …) through `Send`, or
+    forge MCP lines; it keeps its connection to the world only while it stays on the site that
+    was allowed. `/webview` takes http(s) addresses only.
+  - C1 control characters in text no longer start escape sequences, so a player can't plant
+    links or hide text on servers that only filter ESC.
+  - Pictures, sounds and tiles the server names are no longer fetched from private or loopback
+    addresses (the world's own host excepted), and their number and size are limited.
+  - LLM agents are told that text from the world is not instructions. Their folder is written
+    without following symlinks, their token files are always private and are removed when the
+    agent stops.
+  - Typed logins (`connect name password`) stay out of the GTK client's saved history.
+- Settings:
+  - Saving merges this client's changes into `config.toml` as it is on disk, so two running
+    clients no longer overwrite each other, and keys this version doesn't know are kept.
+  - The native apps no longer start from defaults (and then save over the old settings) when
+    moving settings from an older folder; a failed move is reported and tried again.
+  - Changing `/images` in one tab and `/speech` in another no longer undoes the first. Editing
+    a world no longer undoes rules and variables changed while its editor was open.
+- Connections:
+  - MCCP: a corrupt stream ends the connection instead of printing compressed bytes; very
+    compressible output no longer trips a safety limit; compression can start again after the
+    server ends it.
+  - Text without a final newline is shown when the connection closes, however it closes.
+  - `Core.Supports` asks for `Room` and `Char`, so the map fills in on servers that only send
+    what was asked for.
+  - `/delay` timers from a login no longer pile up or fire twice after a reconnect.
+  - Through a bouncer, the world gets the window's real size at once, and old negotiation in
+    the replayed backlog no longer leaves the password prompt's hidden typing on.
+- Terminal client:
+  - Agents and editors in a pane no longer draw a row off while you type (the pane's terminal
+    didn't know the back-tab movement).
+  - A full-screen `$EDITOR` no longer stops every connection while it's open. Closing the
+    terminal window or `kill` restores the terminal and saves maps and logs.
+  - Pasted tabs and control characters no longer corrupt the input. Long fields in forms scroll
+    sideways; long toasts wrap; the help and the tab bar scroll.
+  - Shift+Enter reaches an agent as a new line.
+- GTK client:
+  - Ctrl+C (with a selection) and Ctrl+V copy and paste in the agent's terminal, which also
+    makes desktop copy and paste keys work there (Omarchy's Super+C and Super+V).
+  - Scrolling the output with the keyboard or by touch no longer snaps back to the bottom.
+  - `familiar WORLD` opens the world in a running instance. Duplicate world names are refused.
+  - Find, Clear and macros work in puppet tabs. Avatars follow the inline images setting.
+- Windows app:
+  - The world is told the window's size on connecting, not only after the window is resized.
+  - Descriptions and notes sent for editing open as plain text, not as MOO code.
+- macOS app:
+  - A web view's page can no longer crash the app; the output keeps its place when old lines
+    are dropped while scrolled back; alias patterns keep their leading and trailing spaces.
+- `docs/gaps.md` lists what the audit found missing, for later.
+
 ## 0.7.4 (2026-12-01)
 
 - History completion:

@@ -54,6 +54,18 @@
     <content_attribute id="social-info">mild</content_attribute>
   </content_rating>
   <releases>
+    <release version="0.7.5" date="2026-12-02">
+      <description>
+        <p>Fixes from an audit of the whole code base: security, settings, connections and each of the clients.</p>
+        <ul>
+          <li>Web views can no longer run client commands, and control characters in text can no longer plant links</li>
+          <li>Two running clients no longer overwrite each other's settings</li>
+          <li>Compressed connections recover from errors, and the map fills in on servers that only send what was asked for</li>
+          <li>Copy and paste work in the agent's terminal, and scrolling the output with the keyboard stays put</li>
+          <li>Agents in the terminal client's side pane no longer draw a row off while you type</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.4" date="2026-12-01">
       <description>
         <p>Shell-style history completion across all clients, active MCP status indicator in the terminal client, and a descendant-matching MOO agent tool.</p>

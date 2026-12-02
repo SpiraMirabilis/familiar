@@ -15,16 +15,16 @@ readme = "../../README.md"
 [dependencies]
 clap = { version = "4.6.9", features = ["derive"] }
 encoding_rs = "0.8.44"
-familiar-agent = { version = "0.7.4", path = "../agent" }
-familiar-ansi = { version = "0.7.4", path = "../ansi" }
-familiar-config = { version = "0.7.4", path = "../config" }
-familiar-engine = { version = "0.7.4", path = "../engine" }
-familiar-import = { version = "0.7.4", path = "../import" }
-familiar-map = { version = "0.7.4", path = "../map" }
-familiar-platform = { version = "0.7.4", path = "../platform" }
-familiar-net = { version = "0.7.4", path = "../net" }
-familiar-script = { version = "0.7.4", path = "../script" }
-familiar-speech = { version = "0.7.4", path = "../speech" }
+familiar-agent = { version = "0.7.5", path = "../agent" }
+familiar-ansi = { version = "0.7.5", path = "../ansi" }
+familiar-config = { version = "0.7.5", path = "../config" }
+familiar-engine = { version = "0.7.5", path = "../engine" }
+familiar-import = { version = "0.7.5", path = "../import" }
+familiar-map = { version = "0.7.5", path = "../map" }
+familiar-platform = { version = "0.7.5", path = "../platform" }
+familiar-net = { version = "0.7.5", path = "../net" }
+familiar-script = { version = "0.7.5", path = "../script" }
+familiar-speech = { version = "0.7.5", path = "../speech" }
 ratatui = "0.30.2"
 tokio = { version = "1.54.1", features = ["full"] }
 unicode-segmentation = "1.13.3"
