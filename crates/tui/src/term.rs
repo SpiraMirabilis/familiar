@@ -57,12 +57,39 @@ impl TermSelection {
 struct Replies {
     bytes: Vec<u8>,
     evicted: usize,
+    /// A cursor movement the emulator doesn't know, as one it does: see [`process`].
+    moved: Vec<u8>,
+}
+
+/// Feeds a program's output to the emulator, with the tab movements it leaves out (`CSI n Z`
+/// back, `CSI n I` forward). Programs that draw with relative movements (Bubble Tea's renderer
+/// does) lose their place for good when one is dropped, and draw rows away from where they should.
+fn process(parser: &mut vt100::Parser<Replies>, bytes: &[u8]) {
+    // The emulator reports a sequence it doesn't know but can't be told to move the cursor, so
+    // stop after each byte that could end one and say where the cursor goes in terms it knows.
+    for chunk in bytes.split_inclusive(|b| matches!(b, b'Z' | b'I')) {
+        parser.process(chunk);
+        let moved = std::mem::take(&mut parser.callbacks_mut().moved);
+        if !moved.is_empty() {
+            parser.process(&moved);
+        }
+    }
 }
 
 impl vt100::Callbacks for Replies {
     fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
         let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
         let reply = match (i1, c, first) {
+            // Back or forward by tab stops, which are every eight columns.
+            (None, 'Z' | 'I', count) => {
+                let last = screen.size().1.get() - 1;
+                let mut col = screen.cursor_position().1.min(last);
+                for _ in 0..count.max(1) {
+                    col = if c == 'Z' { col.saturating_sub(1) / 8 * 8 } else { (col / 8 * 8 + 8).min(last) };
+                }
+                self.moved = format!("\x1b[{}G", col + 1).into_bytes();
+                return;
+            }
             // Device status: fine, and where the cursor is.
             (None, 'n', 5) => "\x1b[0n".to_string(),
             (None, 'n', 6) => {
@@ -180,7 +207,7 @@ impl Term {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) {
-        self.parser.process(bytes);
+        process(&mut self.parser, bytes);
         let replies = std::mem::take(&mut self.parser.callbacks_mut().bytes);
         if !replies.is_empty() {
             self.send(&replies);
@@ -497,6 +524,26 @@ mod tests {
         assert_eq!(enc(KeyCode::F(1), none), "\x1bOP");
         assert_eq!(enc(KeyCode::F(5), none), "\x1b[15~");
         assert_eq!(encode_key(KeyEvent::new(KeyCode::Up, none), true), b"\x1bOA", "application cursor keys");
+    }
+
+    #[test]
+    fn tab_movements_move_the_cursor() {
+        let mut parser = vt100::Parser::new_with_callbacks(nonzero(5), nonzero(40), 0, Replies::default());
+        let mut at = |bytes: &[u8]| {
+            process(&mut parser, bytes);
+            parser.screen().cursor_position()
+        };
+        assert_eq!(at(b"\x1b[2;21H\x1b[Z"), (1, 16), "back to the stop before");
+        assert_eq!(at(b"\x1b[2Z"), (1, 0));
+        assert_eq!(at(b"\x1b[Z"), (1, 0), "no further than the first column");
+        assert_eq!(at(b"\x1b[3I"), (1, 24));
+        assert_eq!(at(b"\x1b[9I"), (1, 39), "no further than the last column");
+        // A sequence that arrives in two reads.
+        assert_eq!(at(b"\x1b["), (1, 39));
+        assert_eq!(at(b"Z"), (1, 32));
+        // The letters themselves are text, and what follows a movement is drawn from where it went.
+        assert_eq!(at(b"\rZIZ\x1b[Zab"), (1, 2));
+        assert_eq!(parser.screen().rows(0, 40).nth(1).unwrap(), "abZ");
     }
 
     #[cfg(unix)]
