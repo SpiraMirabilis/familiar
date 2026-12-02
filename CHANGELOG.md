@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.7.4 (2026-12-01)
+
+- History completion:
+  - Shell-style inline grey history autosuggestions (complete with `Tab`), prefix-filtered `↑`/`↓`
+    history scrolling, and persistent per-world history stored in `history/<world>.txt`.
+  - Enabled by default in the terminal client (`terminal_history_completion = true`), and
+    optionally enabled in the GTK, macOS, and Windows desktop clients (`history_completion = false`,
+    with a toggle in Preferences/Settings → Input).
+- Terminal client:
+  - Shows a green `● MCP` indicator in the bottom status bar when connected with a confirmed
+    MCP 2.1 session.
+- MOO agent tools:
+  - Added the `match_descendants` tool to `$agent_tools` (`moo/familiar-agent/agent_tools.moo`),
+    supporting substring or regex matching across name and aliases with `fertile`,
+    `has_props_or_verbs` (default true), and `has_children` (OR-combined) filters.
+
 ## 0.7.3 (2026-11-30)
 
 - Terminal client:
