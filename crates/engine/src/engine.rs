@@ -431,6 +431,11 @@ impl Engine {
         self.handle.as_ref().is_some_and(|h| !h.is_closed())
     }
 
+    /// True once the server has confirmed MCP 2.1 on this connection.
+    pub fn is_mcp_active(&self) -> bool {
+        self.world.mcp && self.is_connected() && self.mcp.server_confirmed()
+    }
+
     /// Tells the engine the UI can show web views, so it advertises "WebView 1" over GMCP.
     pub fn set_webviews_supported(&mut self, supported: bool) {
         self.webviews_supported = supported;
@@ -455,6 +460,7 @@ impl Engine {
         self.room_info_seen = false;
         self.compile_watch = None;
         self.media = Media::default();
+        self.mcp = Mcp::new(self.agents_supported);
         for t in &mut self.rules.triggers {
             t.suspended = false;
             t.recent_sends.clear();
@@ -508,7 +514,6 @@ impl Engine {
             opts.telnet.gmcp_supports.push("WebView 1".into());
         }
         self.reset_connection_state();
-        self.mcp = Mcp::new(self.agents_supported);
         self.via_bouncer = self.world.bouncer && !self.bouncer.is_unset();
         if self.via_bouncer {
             let mut connect = ConnectOptions::new(&self.bouncer.host, self.bouncer.port);

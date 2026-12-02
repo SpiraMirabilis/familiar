@@ -757,13 +757,11 @@ fn draw_suggestions(f: &mut Frame, app: &mut App, input: Rect, output: Rect) {
 
 // ----- Status line -----
 
-fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
-    let Some((i, _)) = app.current() else { return };
-    let s = &app.sessions[i];
+fn status_left(s: &Session, spin: &'static str, elsewhere: usize) -> Vec<Span<'static>> {
     let mut left = vec![Span::raw(" ")];
     match &s.status {
         Status::Connected => left.push(Span::styled("● connected", Style::new().fg(GOOD))),
-        Status::Connecting => left.push(Span::styled(format!("{} connecting…", spinner(app)), Style::new().fg(WARN))),
+        Status::Connecting => left.push(Span::styled(format!("{spin} connecting…"), Style::new().fg(WARN))),
         Status::Disconnected(_) => left.push(Span::styled("○ disconnected", Style::new().fg(BAD))),
     }
     let world = s.engine.world();
@@ -771,13 +769,22 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     if world.tls {
         left.push(Span::styled(" 🔒", theme::faint()));
     }
+    if s.status == Status::Connected && s.engine.is_mcp_active() {
+        left.push(Span::styled("  ● MCP", Style::new().fg(GOOD)));
+    }
     if s.logging {
         left.push(Span::styled("  ⏺ logging", Style::new().fg(BAD)));
     }
-    let elsewhere: usize = app.sessions.iter().enumerate().filter(|(n, _)| *n != i).map(|(_, s)| s.unread).sum();
     if elsewhere > 0 {
         left.push(Span::styled(format!("  ◆ {elsewhere} unread in other tabs"), Style::new().fg(ACCENT_2)));
     }
+    left
+}
+
+fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
+    let Some((i, _)) = app.current() else { return };
+    let elsewhere: usize = app.sessions.iter().enumerate().filter(|(n, _)| *n != i).map(|(_, s)| s.unread).sum();
+    let left = status_left(&app.sessions[i], spinner(app), elsewhere);
     let right = if app.quit_armed.is_some() {
         Line::styled("Press Ctrl+C again to quit ", Style::new().fg(WARN))
     } else {
@@ -1299,4 +1306,55 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
     cmds.push(Line::raw(""));
     cmds.push(Line::from(vec![Span::styled("Help: ", theme::muted()), Span::styled("github.com/SpiraMirabilis/familiar", Style::new().fg(ACCENT_2))]));
     f.render_widget(Paragraph::new(cmds).wrap(ratatui::widgets::Wrap { trim: true }), right);
+}
+
+#[cfg(test)]
+mod tests {
+    use familiar_config::World;
+    use familiar_net::{SessionCommand, SessionEvent, SessionHandle};
+
+    use super::*;
+
+    fn status_text(s: &Session) -> String {
+        status_left(s, "⠋", 0).into_iter().map(|span| span.content.into_owned()).collect()
+    }
+
+    #[test]
+    fn status_shows_mcp_only_when_connected_and_confirmed() {
+        let world = World { name: "Test".into(), host: "example.org".into(), port: 7777, ..World::default() };
+        let (mut session, _) = Session::new(1, &Config::default(), world, None);
+        session.engine.detach_map();
+        let (handle, mut rx) = SessionHandle::channel();
+        session.engine.attach(handle);
+
+        // Disconnected: no MCP indicator.
+        assert!(!status_text(&session).contains("MCP"));
+
+        // Connected, before MCP starts: no MCP indicator.
+        let out = session.engine.handle_event(SessionEvent::Connected { addr: "127.0.0.1:7777".parse().unwrap() });
+        session.apply(out, true);
+        assert!(status_text(&session).contains("● connected"));
+        assert!(!status_text(&session).contains("MCP"));
+
+        // Server starts MCP, client replies, server hasn't confirmed yet: still no MCP indicator.
+        let out = session.engine.handle_event(SessionEvent::Line("#$#mcp version: 2.1 to: 2.1".into()));
+        session.apply(out, true);
+        let key = match rx.try_recv().unwrap() {
+            SessionCommand::SendLine(line) => line.split_whitespace().nth(2).unwrap().to_string(),
+            other => panic!("expected auth key, got {other:?}"),
+        };
+        assert!(!status_text(&session).contains("MCP"));
+
+        // Server replies with our key: MCP indicator appears in GOOD color.
+        let out = session.engine.handle_event(SessionEvent::Line(format!("#$#mcp-negotiate-end {key}")));
+        session.apply(out, true);
+        let spans = status_left(&session, "⠋", 0);
+        assert!(spans.iter().any(|span| span.content.as_ref() == "  ● MCP" && span.style.fg == Some(GOOD)));
+
+        // Disconnected: MCP indicator disappears.
+        let out = session.engine.handle_event(SessionEvent::Disconnected { error: None });
+        session.apply(out, true);
+        assert!(status_text(&session).contains("○ disconnected"));
+        assert!(!status_text(&session).contains("MCP"));
+    }
 }
