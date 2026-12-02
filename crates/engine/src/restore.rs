@@ -34,7 +34,7 @@ impl RestoreLog {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        let file = open_private(path)?;
         let size = file.metadata()?.len();
         let mut log = Self { path: path.into(), file: Some(BufWriter::new(file)), size };
         log.write(&format!("{MARK}{}", Local::now().naive_local().format("%Y-%m-%d %H:%M:%S")))?;
@@ -67,8 +67,13 @@ impl RestoreLog {
             file.flush()?;
         }
         let bytes = std::fs::read(&self.path)?;
-        familiar_config::paths::write_atomic(&self.path, tail(&bytes))?;
-        let file = OpenOptions::new().append(true).open(&self.path)?;
+        // Rewritten in place rather than replaced: another session of the same character holds
+        // the file open too, and would go on writing to a replaced file that nothing reads.
+        let mut file = OpenOptions::new().write(true).truncate(true).open(&self.path)?;
+        file.write_all(tail(&bytes))?;
+        file.flush()?;
+        drop(file);
+        let file = open_private(&self.path)?;
         self.size = file.metadata()?.len();
         self.file = Some(BufWriter::new(file));
         Ok(())
@@ -103,6 +108,23 @@ impl RestoreLog {
         }
         Ok(entries)
     }
+}
+
+/// Opens the log for appending, readable by its owner only: it holds what the world said.
+fn open_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        options.mode(0o600);
+        let file = options.open(path)?;
+        // One made by an earlier version keeps the mode it was made with otherwise.
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        Ok(file)
+    }
+    #[cfg(not(unix))]
+    options.open(path)
 }
 
 /// The last [`KEEP_BYTES`] of `bytes`, starting at a line.

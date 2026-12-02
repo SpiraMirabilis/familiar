@@ -8,12 +8,15 @@ fn info(json: &str) -> RoomInfo {
 fn parses_the_common_room_info_shapes() {
     let ire = info(r#"{"num": 12, "name": "Town Square", "area": "Town", "coords": "45,2,-1,0", "exits": {"n": 13, "e": "14"}}"#);
     assert_eq!(ire.id.as_deref(), Some("12"));
-    assert_eq!(ire.position, Some((2.0 * GRID_X, -GRID_Y)));
+    // y of -1 is south of the origin, which is down the map.
+    assert_eq!(ire.position, Some((2.0 * GRID_X, GRID_Y)));
     assert_eq!(ire.exits, vec![("n".to_string(), Some("13".to_string())), ("e".to_string(), Some("14".to_string()))]);
 
     let aard = info(r#"{"num": 32418, "name": "Inn", "zone": "aylor", "coord": {"id": 0, "x": 3, "y": 4, "cont": 0}, "exits": {"s": 32417}}"#);
     assert_eq!(aard.area.as_deref(), Some("aylor"));
-    assert_eq!(aard.position, Some((3.0 * GRID_X, 4.0 * GRID_Y)));
+    assert_eq!(aard.position, None, "in a zone, coord is the zone's place on the continent");
+    let continent = info(r#"{"num": 9, "name": "Plain", "zone": "mesolar", "coord": {"id": 0, "x": 3, "y": 4, "cont": 1}}"#);
+    assert_eq!(continent.position, Some((3.0 * GRID_X, 4.0 * GRID_Y)));
 
     let beip = info(r#"{"area": "Arx", "name": "Gate", "coords": {"x": 100, "y": 40}, "size": {"x": 80, "y": 30}}"#);
     assert_eq!((beip.id, beip.position, beip.size), (None, Some((100.0, 40.0)), Some((80.0, 30.0))));
@@ -140,7 +143,7 @@ fn directions() {
 #[test]
 fn ire_non_numeric_area_and_exit_retarget_and_next_id() {
     let named_area = info(r#"{"num": 7, "name": "Dock", "coords": "Harbor,2,-3,0"}"#);
-    assert_eq!(named_area.position, Some((2.0 * GRID_X, -3.0 * GRID_Y)));
+    assert_eq!(named_area.position, Some((2.0 * GRID_X, 3.0 * GRID_Y)), "south of the origin is down the map");
 
     let mut atlas = Atlas::default();
     let a = atlas.add_room("A", "Z", Some((0.0, 0.0)));
@@ -188,4 +191,17 @@ fn bad_numbers_from_the_server_or_a_file_are_made_safe() {
     assert_eq!(loaded.room(1).unwrap().x, 0.0);
     assert_eq!(loaded.add_room("Next", "Z", None), 2);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn rooms_given_one_position_do_not_stack() {
+    let mut atlas = Atlas::default();
+    let a = atlas.apply_room_info(&info(r#"{"num": 1, "name": "A", "area": "Z", "coords": {"x": 96, "y": 32}}"#), None, None).unwrap();
+    let b = atlas.apply_room_info(&info(r#"{"num": 2, "name": "B", "area": "Z", "coords": {"x": 96, "y": 32}}"#), Some(a), Some("n")).unwrap();
+    let at = |atlas: &Atlas, id| atlas.room(id).map(|r| (r.x, r.y)).unwrap();
+    assert_ne!(at(&atlas, a), at(&atlas, b));
+    // Seen again with the same position, neither moves onto the other.
+    let (was_a, was_b) = (at(&atlas, a), at(&atlas, b));
+    atlas.apply_room_info(&info(r#"{"num": 2, "name": "B", "area": "Z", "coords": {"x": 96, "y": 32}}"#), Some(a), None);
+    assert_eq!((at(&atlas, a), at(&atlas, b)), (was_a, was_b));
 }

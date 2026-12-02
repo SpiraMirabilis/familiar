@@ -1071,3 +1071,107 @@ fn a_session_follows_its_world_to_a_new_name() {
     e.submit("c", false);
     assert_eq!(sent(&mut rx), ["world alias", "character alias"]);
 }
+
+#[test]
+fn a_web_view_cannot_run_client_commands() {
+    let global = Rules {
+        aliases: vec![
+            Alias { matcher: pattern("k"), replacement: "kill $1".into(), ..Alias::default() },
+            Alias { matcher: pattern("go"), replacement: "/set went $1".into(), ..Alias::default() },
+        ],
+        ..Rules::default()
+    };
+    let (mut e, mut rx) = engine(&config(global, Rules::default(), Rules::default()));
+    let out = e.send_text("k rat\n/set x 1\n/@1+1\ngo home\n//literal", true);
+    assert_eq!(sent(&mut rx), ["kill rat", "/literal"]);
+    assert_eq!(e.variable("x"), None);
+    assert_eq!(e.variable("went"), None);
+    assert!(notices(&out).iter().any(|n| n.contains("client command")), "{out:?}");
+    // The user's own input still does.
+    e.submit("go home", false);
+    assert_eq!(e.variable("went").as_deref(), Some("home"));
+    // And the user's /webview only opens web addresses.
+    assert!(!e.submit("/webview file:///etc/passwd", false).iter().any(|o| matches!(o, Output::WebView(_))));
+    assert!(e.submit("/webview https://example.org/", false).iter().any(|o| matches!(o, Output::WebView(_))));
+}
+
+#[test]
+fn a_web_view_cannot_speak_mcp() {
+    let mut cfg = config(Rules::default(), Rules::default(), Rules::default());
+    cfg.worlds[0].mcp = true;
+    let (mut e, mut rx) = engine(&cfg);
+    let out = e.inject_line("#$#mcp version: 2.1 to: 2.1");
+    assert!(sent(&mut rx).is_empty(), "no handshake for a page's line");
+    assert_eq!(main_lines(&out).len(), 1, "it's shown as text");
+}
+
+#[test]
+fn prompt_links_cannot_stage_a_client_command() {
+    let (mut e, _rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    assert_eq!(e.follow_link("prompt:/script%20load%20x"), [Output::SetInput("//script load x".into())]);
+    assert_eq!(e.follow_link("prompt:say%20hi"), [Output::SetInput("say hi".into())]);
+}
+
+#[test]
+fn an_alias_that_expands_to_nothing_sends_nothing() {
+    let global = Rules { aliases: vec![Alias { matcher: pattern("shh"), replacement: String::new(), ..Alias::default() }], ..Rules::default() };
+    let (mut e, mut rx) = engine(&config(global, Rules::default(), Rules::default()));
+    e.submit("shh", false);
+    assert!(sent(&mut rx).is_empty());
+    e.submit("", false);
+    assert_eq!(sent(&mut rx), [""], "an empty line is still sent");
+}
+
+#[test]
+fn delays_do_not_outlive_the_connection_they_were_for() {
+    let mut cfg = config(Rules::default(), Rules::default(), Rules::default());
+    cfg.worlds[0].characters[0].login = "/delay 1s connect bob pw\n/delay every 60s idle".into();
+    let (mut e, mut rx) = engine(&cfg);
+    e.handle_event(SessionEvent::Connected { addr: "127.0.0.1:4000".parse().unwrap() });
+    e.submit("/delay 5s later", false);
+    e.submit("/delay id mine every 1s ping", false);
+    // The connection drops before anything ran, and comes back.
+    e.handle_event(SessionEvent::Disconnected { error: None });
+    assert!(e.tick(Instant::now() + Duration::from_secs(10)).iter().all(|o| !matches!(o, Output::Notice(n) if n.contains("Not connected"))), "a repeating command waits quietly");
+    let (handle, mut rx2) = SessionHandle::channel();
+    e.attach(handle);
+    e.handle_event(SessionEvent::Connected { addr: "127.0.0.1:4000".parse().unwrap() });
+    e.tick(Instant::now() + Duration::from_secs(100));
+    let mut lines = sent(&mut rx2);
+    lines.sort();
+    assert_eq!(lines, ["connect bob pw", "idle", "ping"], "one login, one of each repeating command, no stale one-shot");
+    assert!(sent(&mut rx).is_empty());
+}
+
+#[test]
+fn a_suspended_trigger_still_gags() {
+    let global = Rules { triggers: vec![Trigger { matcher: pattern("spam"), gag: true, send: "reply".into(), ..Trigger::default() }], ..Rules::default() };
+    let (mut e, mut rx) = engine(&config(global, Rules::default(), Rules::default()));
+    for _ in 0..40 {
+        let out = e.handle_event(SessionEvent::Line("spam".into()));
+        assert!(main_lines(&out).is_empty());
+        assert!(!out.iter().any(|o| matches!(o, Output::Activity { .. })), "a gagged line isn't activity");
+    }
+    assert_eq!(sent(&mut rx).len(), MAX_SENDS);
+}
+
+#[test]
+fn a_stale_move_does_not_explain_a_later_room() {
+    let (mut e, _rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":1,"name":"Square","area":"Town"}"#.into() });
+    e.submit("north", false);
+    e.last_move.as_mut().unwrap().1 = Instant::now() - Duration::from_secs(60);
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":9,"name":"Temple","area":"Town"}"#.into() });
+    let square = e.map.find_by_server_id("1").and_then(|id| e.map.room(id)).unwrap();
+    assert!(square.exit("north").is_none(), "{:?}", square.exits);
+}
+
+#[test]
+fn stat_panes_go_when_reconnecting() {
+    let (mut e, _rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    e.handle_event(SessionEvent::Gmcp { package: "beip.stats".into(), data: r#"{"Vitals":{"values":{"hp":{"value":"5"}}}}"#.into() });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let _guard = rt.enter();
+    let (_events, out) = e.connect();
+    assert!(out.contains(&Output::Stats { pane: "Vitals".into(), data: None }), "{out:?}");
+}

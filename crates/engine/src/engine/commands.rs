@@ -84,7 +84,7 @@ impl Engine {
         }
         // Remember movement, for the automapper and live tracking.
         if familiar_map::offset(command).is_some() || self.current_room.and_then(|r| self.map.room(r)).is_some_and(|r| r.exit(command).is_some()) {
-            self.last_move = Some(command.to_string());
+            self.last_move = Some((command.to_string(), Instant::now()));
         }
         if self.send_raw(command) {
             out.push(Output::Sent(command.to_string()));
@@ -115,7 +115,9 @@ impl Engine {
             }
         }
         if text.is_empty() {
-            return vec![text];
+            // An empty line sends an empty line; an alias that expands to nothing swallows the
+            // command.
+            return if line.is_empty() { vec![text] } else { Vec::new() };
         }
         text.lines().map(str::to_string).collect()
     }
@@ -281,6 +283,10 @@ impl Engine {
             "webview" if !args.is_empty() => {
                 // Accept BeipMU's form, /webview url="...", as well as a bare URL.
                 let url = args.strip_prefix("url=").unwrap_or(args).trim_matches('"').to_string();
+                if !crate::media::is_http_url(&url) {
+                    out.push(Output::Notice("/webview: the address must start with http:// or https://".into()));
+                    return;
+                }
                 out.push(Output::WebView(WebViewCommand::Open(WebViewOpen {
                     id: url.clone(),
                     url: Some(url),
@@ -338,7 +344,11 @@ impl Engine {
         } else if let Some(text) = uri.strip_prefix("prompt:") {
             // One line only: a second one could hide a client command behind what's shown.
             let decoded = familiar_config::paths::percent_decode(text);
-            out.push(Output::SetInput(decoded.lines().next().unwrap_or("").to_string()));
+            let line = decoded.lines().next().unwrap_or("");
+            // The server means text for the world: a leading "/" is doubled so that Enter sends
+            // it rather than running a client command the link chose.
+            let line = if line.starts_with('/') && !line.starts_with("//") { format!("/{line}") } else { line.to_string() };
+            out.push(Output::SetInput(line));
         } else if crate::media::is_safe_open_uri(uri) {
             out.push(Output::OpenUri(uri.to_string()));
         } else {

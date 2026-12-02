@@ -6,6 +6,10 @@ use std::collections::BTreeMap;
 use familiar_ansi::Palette;
 use serde_json::{Map, Value};
 
+/// More panes, or stats in a pane, than any world shows.
+const MAX_PANES: usize = 64;
+const MAX_STATS: usize = 256;
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum StatColor {
     Rgb(u8, u8, u8),
@@ -194,17 +198,27 @@ impl Stats {
         self.panes.clear();
     }
 
+    /// Removes every pane and returns their names.
+    pub fn take_panes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.panes).into_keys().collect()
+    }
+
     /// Applies a `beip.stats` message and returns the names of the panes it changed.
     pub fn apply(&mut self, json: &str) -> Result<Vec<String>, String> {
         let root: Value = serde_json::from_str(json).map_err(|e| format!("beip.stats: {e}"))?;
         let Some(root) = root.as_object() else { return Err("beip.stats: expected an object".into()) };
         let mut changed = Vec::new();
         for (pane_name, pane_value) in root {
-            changed.push(pane_name.clone());
             let Some(obj) = pane_value.as_object() else {
+                changed.push(pane_name.clone());
                 self.panes.remove(pane_name);
                 continue;
             };
+            // A server can't grow these without limit.
+            if !self.panes.contains_key(pane_name) && self.panes.len() >= MAX_PANES {
+                continue;
+            }
+            changed.push(pane_name.clone());
             let pane = self.panes.entry(pane_name.clone()).or_default();
             if let Some(bg) = obj.get("background-color") {
                 pane.background = as_color(bg);
@@ -215,7 +229,11 @@ impl Stats {
                     for (key, v) in values {
                         match v.as_object() {
                             // null or {} deletes the stat.
-                            Some(props) if !props.is_empty() => merge_stat(pane.values.entry(key.clone()).or_default(), props),
+                            Some(props) if !props.is_empty() => {
+                                if pane.values.contains_key(key) || pane.values.len() < MAX_STATS {
+                                    merge_stat(pane.values.entry(key.clone()).or_default(), props);
+                                }
+                            }
                             _ => {
                                 pane.values.remove(key);
                             }

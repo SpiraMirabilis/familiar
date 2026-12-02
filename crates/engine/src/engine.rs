@@ -232,7 +232,7 @@ pub struct Engine {
     map_path: Option<PathBuf>,
     current_room: Option<RoomId>,
     /// The last movement command sent, for placing new rooms and live tracking.
-    last_move: Option<String>,
+    last_move: Option<(String, Instant)>,
     /// Follow room names in the output to track position (when there's no Room.Info).
     map_tracking: bool,
     /// The server sends Room.Info, so tracking by name isn't needed.
@@ -251,6 +251,8 @@ pub struct Engine {
     /// When scripts sent lately, and whether they've been stopped from sending for flooding.
     script_sends: std::collections::VecDeque<Instant>,
     script_sends_off: bool,
+    /// A web view's text is being handled as if the server had sent it: MCP doesn't see it.
+    injecting: bool,
     /// Commands waiting to run (/delay).
     delays: Vec<Delay>,
     next_delay_id: u32,
@@ -305,6 +307,7 @@ impl Engine {
             script_depth: 0,
             script_sends: Default::default(),
             script_sends_off: false,
+            injecting: false,
             delays: Vec::new(),
             next_delay_id: 1,
         };
@@ -509,11 +512,15 @@ impl Engine {
         opts.encoding = Encoding::from_name(&self.world.encoding).unwrap_or_default();
         opts.prompt_timeout = Some(Duration::from_millis(self.settings.prompt_timeout_ms));
         opts.telnet.client_name = familiar_config::APP_NAME.into();
-        opts.telnet.gmcp_supports = vec!["Beip.Stats 1".into(), "Client.Media 1".into()];
+        // Room and Char are asked for by name: servers that honour Core.Supports (IRE's, for
+        // one) send only the modules on the list, and the map draws itself from Room.Info.
+        opts.telnet.gmcp_supports = vec!["Beip.Stats 1".into(), "Client.Media 1".into(), "Room 1".into(), "Char 1".into()];
         if self.webviews_supported {
             opts.telnet.gmcp_supports.push("WebView 1".into());
         }
         self.reset_connection_state();
+        // A server on this machine or network may serve its own sounds and pictures.
+        crate::media::allow_host(&self.world.host);
         self.via_bouncer = self.world.bouncer && !self.bouncer.is_unset();
         if self.via_bouncer {
             let mut connect = ConnectOptions::new(&self.bouncer.host, self.bouncer.port);
@@ -538,6 +545,8 @@ impl Engine {
         self.handle = Some(handle);
         self.ansi = AnsiParser::new();
         let via = if self.via_bouncer { format!(" through the bouncer at {}:{}", self.bouncer.host, self.bouncer.port) } else { String::new() };
+        // The last connection's stat panes go: the server sends them again if it still has them.
+        let stale: Vec<Output> = self.stats.take_panes().into_iter().map(|pane| Output::Stats { pane, data: None }).collect();
         let mut out = vec![
             Output::Status(Status::Connecting),
             Output::Notice(format!(
@@ -550,6 +559,7 @@ impl Engine {
         if self.world.bouncer && self.bouncer.is_unset() {
             out.push(Output::Notice("This world is set to use a bouncer, but config.toml has no [bouncer] section, so the connection is direct.".into()));
         }
+        out.extend(stale);
         (events, out)
     }
 
@@ -581,14 +591,41 @@ impl Engine {
         out
     }
 
-    /// Sends text for a web view or script: through aliases like typed input, or as is.
+    /// Sends text to the world for a web view: through aliases like typed input, or as is.
+    ///
+    /// A page isn't the user, so nothing it sends runs a client command: a line that is one, or
+    /// that an alias turns into one, is dropped with a notice. (`//text` still sends `/text`.)
     pub fn send_text(&mut self, text: &str, process_aliases: bool) -> Vec<Output> {
-        if process_aliases {
-            return self.submit(text, false);
-        }
         let mut out = Vec::new();
-        for line in text.lines() {
-            self.send_command(line, &mut out);
+        if !process_aliases {
+            for line in text.lines() {
+                self.send_command(line, &mut out);
+            }
+            return out;
+        }
+        if !self.is_connected() {
+            out.push(Output::Notice(format!("Not connected. {}", self.reconnect_hint())));
+            return out;
+        }
+        let lines: Vec<&str> = if text.is_empty() { vec![""] } else { text.lines().collect() };
+        let mut refused = false;
+        for line in lines {
+            if let Some(literal) = line.strip_prefix("//") {
+                self.send_command(&format!("/{literal}"), &mut out);
+            } else if line.starts_with('/') {
+                refused = true;
+            } else {
+                for command in self.expand_aliases(line) {
+                    match command.strip_prefix('/') {
+                        Some(client) if !client.starts_with('/') => refused = true,
+                        Some(literal) => self.send_command(literal, &mut out),
+                        None => self.send_command(&command, &mut out),
+                    }
+                }
+            }
+        }
+        if refused {
+            out.push(Output::Notice("A web view tried to run a client command (a line starting with /), which only you can do; it was ignored.".into()));
         }
         out
     }

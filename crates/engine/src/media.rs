@@ -155,8 +155,118 @@ fn prune_cache(dir: &std::path::Path) {
     }
 }
 
+/// Hosts that may be fetched from although they're on this machine or network: the worlds'
+/// own, which may well serve their sounds and pictures themselves.
+static ALLOWED_HOSTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Lets [`fetch`] download from `host` even if it's a private address: the engine says this of
+/// each world it connects to.
+pub fn allow_host(host: &str) {
+    let host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let mut hosts = ALLOWED_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
+    if !host.is_empty() && !hosts.contains(&host) {
+        hosts.push(host);
+    }
+}
+
+fn host_allowed(host: &str) -> bool {
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    ALLOWED_HOSTS.lock().unwrap_or_else(|e| e.into_inner()).contains(&host)
+}
+
+/// An address the wider internet can't reach: this machine, the local network, link-local and
+/// the like. A server that names a URL there would have the client make requests inside the
+/// user's network for it.
+pub fn is_private_address(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                // Carrier-grade NAT (100.64.0.0/10), which VPN meshes use too.
+                || (a == 100 && (64..128).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_address(IpAddr::V4(v4));
+            }
+            let first = v6.segments()[0];
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // Unique local (fc00::/7) and link-local (fe80::/10).
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+        }
+    }
+}
+
+/// Resolves names as usual, then leaves out private addresses, so that neither a URL nor a
+/// redirect from one, nor a name that resolves differently the second time, reaches them.
+#[derive(Debug)]
+struct PublicResolver;
+
+impl ureq::unversioned::resolver::Resolver for PublicResolver {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<ureq::unversioned::resolver::ResolvedSocketAddrs, ureq::Error> {
+        let found = ureq::unversioned::resolver::DefaultResolver::default().resolve(uri, config, timeout)?;
+        // Through a proxy, the name being resolved is the proxy's, which the user chose.
+        if config.proxy().is_some() || uri.host().is_some_and(host_allowed) {
+            return Ok(found);
+        }
+        let mut public = self.empty();
+        for addr in found.iter().filter(|addr| !is_private_address(addr.ip())) {
+            public.push(*addr);
+        }
+        if public.is_empty() {
+            return Err(ureq::Error::Other(format!("{} is an address on this machine or network, which servers can't have the client fetch from", uri.host().unwrap_or("it")).into()));
+        }
+        Ok(public)
+    }
+}
+
+/// Downloads at once. More wait their turn, so a server naming a new URL on every line can't
+/// have the client hold hundreds of files in memory.
+const MAX_FETCHES: usize = 6;
+static FETCHES: (std::sync::Mutex<usize>, std::sync::Condvar) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+struct FetchSlot;
+
+impl FetchSlot {
+    fn take() -> Self {
+        let (count, freed) = &FETCHES;
+        let mut count = count.lock().unwrap_or_else(|e| e.into_inner());
+        while *count >= MAX_FETCHES {
+            count = freed.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+        *count += 1;
+        Self
+    }
+}
+
+impl Drop for FetchSlot {
+    fn drop(&mut self) {
+        let (count, freed) = &FETCHES;
+        *count.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
+        freed.notify_one();
+    }
+}
+
 /// Returns a local path for a remote media URL (`http://` or `https://`), downloading it into
 /// the cache if needed. Blocks, so call it off the UI thread.
+///
+/// Addresses on this machine or the local network are refused (see [`is_private_address`]),
+/// except the hosts of worlds in use ([`allow_host`]).
 pub fn fetch(url: &str) -> Result<PathBuf, String> {
     if !is_http_url(url) {
         return Err(format!("{url}: only http:// and https:// URLs are allowed"));
@@ -174,6 +284,11 @@ pub fn fetch(url: &str) -> Result<PathBuf, String> {
     if path.is_file() {
         return Ok(path);
     }
+    let _slot = FetchSlot::take();
+    // Another download of the same URL may have finished while this one waited.
+    if path.is_file() {
+        return Ok(path);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let agent = format!("{}/{} (MU* client; +https://github.com/SpiraMirabilis/familiar)", familiar_config::APP_NAME, env!("CARGO_PKG_VERSION"));
     // Without these a server that stops answering would hold a worker thread forever.
@@ -182,8 +297,9 @@ pub fn fetch(url: &str) -> Result<PathBuf, String> {
         .timeout_global(Some(Duration::from_secs(120)))
         .max_redirects(5)
         .build();
+    let client = ureq::Agent::with_parts(config, ureq::unversioned::transport::DefaultConnector::default(), PublicResolver);
     let mut response =
-        ureq::Agent::new_with_config(config).get(url).header("User-Agent", &agent).call().map_err(|e| format!("{url}: {e}"))?;
+        client.get(url).header("User-Agent", &agent).call().map_err(|e| format!("{url}: {e}"))?;
     let bytes = response
         .body_mut()
         .with_config()
@@ -236,6 +352,28 @@ mod tests {
         let mut m = Media::default();
         assert_eq!(m.handle("stop", r#"{"name":"a"}"#).unwrap(), vec![MediaCommand::Stop { name: Some("a".into()) }]);
         assert_eq!(m.handle("stop", "").unwrap(), vec![MediaCommand::Stop { name: None }]);
+    }
+
+    #[test]
+    fn private_addresses_are_recognised() {
+        let private = ["127.0.0.1", "10.1.2.3", "172.16.0.9", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.100.1.1", "::1", "fe80::1", "fd00::1", "::ffff:192.168.0.1"];
+        for ip in private {
+            assert!(is_private_address(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "93.184.216.34", "100.63.0.1", "2606:4700::1111"] {
+            assert!(!is_private_address(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[test]
+    fn fetch_refuses_private_addresses() {
+        // Nothing listens there, so only the refusal can say so.
+        let error = fetch("http://127.0.0.1:9/a.png").unwrap_err();
+        assert!(error.contains("this machine or network"), "{error}");
+        assert!(fetch("http://[::1]:9/a.png").unwrap_err().contains("this machine or network"));
+        // A world's own host is allowed (and here just fails to connect).
+        allow_host("127.0.0.2");
+        assert!(!fetch("http://127.0.0.2:9/a.png").unwrap_err().contains("this machine or network"));
     }
 
     #[test]

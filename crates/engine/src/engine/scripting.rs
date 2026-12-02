@@ -52,11 +52,16 @@ impl Engine {
             self.drain_script(&mut out);
         }
         let mut due: Vec<(String, bool)> = Vec::new();
+        let connected = self.is_connected();
         self.delays.retain_mut(|d| {
             if d.due > now {
                 return true;
             }
-            due.push((d.command.clone(), d.secret));
+            // While disconnected, a repeating command for the world waits rather than filling
+            // the window with "Not connected". Client commands (/reconnect, say) still run.
+            if connected || (d.command.starts_with('/') && !d.command.starts_with("//")) {
+                due.push((d.command.clone(), d.secret));
+            }
             match d.every {
                 Some(every) => {
                     d.due = now.checked_add(every).unwrap_or(now);

@@ -2,6 +2,9 @@
 
 use super::*;
 
+/// How long a movement command explains the next room the server reports.
+const MOVE_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl Engine {
     pub fn handle_event(&mut self, event: SessionEvent) -> Vec<Output> {
         let mut out = Vec::new();
@@ -10,6 +13,9 @@ impl Engine {
                 out.push(Output::Status(Status::Connected));
                 out.push(Output::Notice(format!("Connected to {addr}")));
                 let login = self.character.as_ref().map(|c| c.login.clone()).unwrap_or_default();
+                // What the last connection's login left waiting would log in twice, or run
+                // beside the copy of itself this login starts.
+                self.delays.retain(|d| !d.secret);
                 // Through a bouncer, the bouncer sends the login (and only when it connects to
                 // the world, not when resuming); client commands it can't run still run here.
                 let login = if self.via_bouncer { familiar_net::login_script(&login, scripting::parse_duration).1.join("\n") } else { login };
@@ -70,6 +76,9 @@ impl Engine {
                 }
                 self.handle = None;
                 self.reset_connection_state();
+                // Commands waiting to be sent have nowhere to go, and shouldn't reach the next
+                // connection instead. Repeating ones the user set wait for it (see `tick`).
+                self.delays.retain(|d| d.every.is_some() && !d.secret);
                 self.agent_disconnected(&mut out);
                 if let Err(e) = self.save_map() {
                     out.push(Output::Notice(format!("Couldn't save the map: {e}")));
@@ -150,7 +159,8 @@ impl Engine {
             "room.info" => match RoomInfo::parse(&data) {
                 Some(info) => {
                     self.room_info_seen = true;
-                    let last = self.last_move.take();
+                    let last = self.recent_move();
+                    self.last_move = None;
                     if let Some(room) = self.map.apply_room_info(&info, self.current_room, last.as_deref()) {
                         self.current_room = Some(room);
                     }
@@ -189,8 +199,17 @@ impl Engine {
     /// Handles text as if the server had sent it, e.g. from a web view.
     pub fn inject_line(&mut self, text: &str) -> Vec<Output> {
         let mut out = Vec::new();
+        // A page can't speak MCP for the server (open editors, answer an agent's tool calls).
+        self.injecting = true;
         self.incoming(text, None, &mut out);
+        self.injecting = false;
         out
+    }
+
+    /// The movement command just sent, unless it's old: one the server never answered (a walk
+    /// into a wall) mustn't be taken for how the player got to a room much later.
+    fn recent_move(&self) -> Option<String> {
+        self.last_move.as_ref().filter(|(_, at)| at.elapsed() <= MOVE_TIMEOUT).map(|(command, _)| command.clone())
     }
 
     /// Looks for "Line 3:  syntax error" (MOO) or "Error in line 3: ..." (FuzzBall MUF) soon
@@ -229,20 +248,20 @@ impl Engine {
         // marks an MCP line; look past them.
         // Such cores often add a space before the reset code too, so trailing spaces go as well.
         let uncoloured;
-        let mcp_text = if self.world.mcp && text.contains('\x1b') {
+        let mcp_on = self.world.mcp && !self.injecting;
+        let mcp_text = if mcp_on && text.contains('\x1b') {
             uncoloured = familiar_ansi::AnsiParser::new().parse_line(text).text;
             if uncoloured.starts_with("#$") { uncoloured.trim_end() } else { text }
         } else {
             text
         };
-        if self.world.mcp && self.mcp_debug && mcp_text.starts_with("#$") {
+        if mcp_on && self.mcp_debug && mcp_text.starts_with("#$") {
             // The raw line, with escape characters made visible.
             out.push(Output::Notice(format!("MCP ← {}", text.replace('\x1b', "␛"))));
         }
-        let text = if self.world.mcp {
-            let text = mcp_text;
+        let text = if mcp_on {
             let mut events = Vec::new();
-            let (disposition, sends) = self.mcp.on_line(text, &mut events);
+            let (disposition, sends) = self.mcp.on_line(mcp_text, &mut events);
             for line in sends {
                 if self.mcp_debug {
                     out.push(Output::Notice(format!("MCP → {line}")));
@@ -273,6 +292,7 @@ impl Engine {
                     quoted = text;
                     quoted.as_str()
                 }
+                // Not MCP after all: as it came, with its colours.
                 Disposition::Display => text,
             }
         } else {
@@ -289,7 +309,7 @@ impl Engine {
         let mut plain = line.text.clone();
         if self.map_tracking && !self.room_info_seen
             && let Some(current) = self.current_room
-            && let Some(next) = self.map.track(current, &plain, self.last_move.as_deref())
+            && let Some(next) = self.map.track(current, &plain, self.recent_move().as_deref())
         {
             self.current_room = Some(next);
             self.last_move = None;
@@ -326,9 +346,8 @@ impl Engine {
 
         for i in 0..self.rules.triggers.len() {
             let t = &self.rules.triggers[i];
-            if t.suspended {
-                continue;
-            }
+            // A suspended trigger only stops sending: it still gags, highlights and the rest.
+            let suspended = t.suspended;
             let matches: Vec<_> = t.regex.captures_iter(plain.as_str()).flatten().collect();
             let Some(caps) = matches.first() else { continue };
             let trigger = &t.trigger;
@@ -395,7 +414,7 @@ impl Engine {
             if !trigger.send.is_empty() {
                 let caps = Captures::from_regex(&t.regex, caps);
                 let template = trigger.send.clone();
-                if self.note_trigger_send(i, out) {
+                if !suspended && self.note_trigger_send(i, out) {
                     let text = expand(&template, &caps, |name| self.variable(name));
                     sends.extend(text.lines().map(str::to_string));
                 }
@@ -447,11 +466,15 @@ impl Engine {
                 }
             }
         }
+        let shown_elsewhere = !spawns.is_empty();
         for name in spawns {
             out.push(Output::Line { line: line.clone(), target: Target::Spawn(name) });
         }
         out.extend(speech.into_iter().map(Output::Speak));
-        out.push(Output::Activity { important });
+        // A line nobody sees isn't activity.
+        if !gag || important || shown_elsewhere {
+            out.push(Output::Activity { important });
+        }
         self.drain_script(out);
         for command in sends {
             if self.send_raw(&command) {

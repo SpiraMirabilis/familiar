@@ -135,8 +135,19 @@ pub struct Mcp {
     /// Packages the server says it supports, with their max version.
     server_packages: HashMap<String, String>,
     next_tag: u32,
+    /// The session a new start line replaced, until the server uses the new key: see
+    /// [`Mcp::on_line`].
+    previous: Option<Box<Session>>,
     /// Whether to offer dns-com-familiar-agent: only frontends that can run agents do.
     agents: bool,
+}
+
+/// What a confirmed session knows, kept aside while a start line that may be forged is answered.
+#[derive(Debug)]
+struct Session {
+    key: String,
+    pending: HashMap<String, Message>,
+    server_packages: HashMap<String, String>,
 }
 
 /// How many `#$#mcp version` lines in a row are answered without the server using our key.
@@ -283,6 +294,18 @@ impl Mcp {
             }
             let key = random_key();
             let mut out = vec![format!("#$#mcp authentication-key: {key} version: 2.1 to: 2.1")];
+            // The line carries no key, so a player may have forged it. If the server was using
+            // our key, keep that session aside: a server that didn't restart MCP goes on using
+            // the old key, and the session comes back when it does.
+            if self.server_confirmed()
+                && let Some(old) = self.key.take()
+            {
+                self.previous = Some(Box::new(Session {
+                    key: old,
+                    pending: std::mem::take(&mut self.pending),
+                    server_packages: std::mem::take(&mut self.server_packages),
+                }));
+            }
             self.key = Some(key);
             self.confirmed = false;
             self.pending.clear();
@@ -322,6 +345,14 @@ impl Mcp {
             }
         } else if let Some((name, rest)) = body.split_once(' ') {
             let (key, rest) = rest.split_once(' ').unwrap_or((rest, ""));
+            if self.previous.as_ref().is_some_and(|p| p.key == key) {
+                // The server never restarted MCP: the start line was forged. Back to its session.
+                if let Some(previous) = self.previous.take() {
+                    self.key = Some(previous.key);
+                    self.pending = previous.pending;
+                    self.server_packages = previous.server_packages;
+                }
+            }
             if Some(key) != self.key.as_deref() {
                 // Wrong key: someone (maybe another player) is trying to spoof the server. If the
                 // server has never used our key, though, MCP may itself have been started by a
@@ -330,6 +361,7 @@ impl Mcp {
                 return (disposition, Vec::new());
             }
             self.confirmed = true;
+            self.previous = None;
             let Some(kv) = parse_keyvals(rest) else {
                 events.push(McpEvent::Notice(format!("Ignored an MCP message the client couldn't read: {name} {rest}")));
                 return (Disposition::Hide, Vec::new());
@@ -481,6 +513,33 @@ impl Mcp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forged_start_line_does_not_end_the_servers_session() {
+        let mut mcp = Mcp::default();
+        let mut events = Vec::new();
+        let start = "#$#mcp version: 2.1 to: 2.1";
+        mcp.on_line(start, &mut events);
+        let key = mcp.key.clone().unwrap();
+        mcp.on_line(&format!("#$#mcp-negotiate-can {key} package: dns-com-awns-status min-version: 1.0 max-version: 1.0"), &mut events);
+        assert!(mcp.server_confirmed() && mcp.server_supports("dns-com-awns-status"));
+        // A player's line. The server knows nothing of it and goes on with its key.
+        mcp.on_line(start, &mut events);
+        assert_ne!(mcp.key.as_deref(), Some(key.as_str()));
+        events.clear();
+        let (d, _) = mcp.on_line(&format!("#$#dns-com-awns-status {key} text: \"hello\""), &mut events);
+        assert_eq!(d, Disposition::Hide);
+        assert_eq!(events, [McpEvent::Status("hello".into())]);
+        assert_eq!(mcp.key.as_deref(), Some(key.as_str()));
+        assert!(mcp.server_supports("dns-com-awns-status"));
+        // A real restart: the server uses the new key, and the old one is forgotten.
+        mcp.on_line(start, &mut events);
+        let new = mcp.key.clone().unwrap();
+        mcp.on_line(&format!("#$#mcp-negotiate-end {new}"), &mut events);
+        let (d, _) = mcp.on_line(&format!("#$#dns-com-awns-status {key} text: \"old\""), &mut events);
+        assert_eq!(d, Disposition::Hide, "a wrong key is hidden, not obeyed");
+        assert_eq!(mcp.key.as_deref(), Some(new.as_str()));
+    }
 
     #[test]
     fn forged_start_lines_stop_being_answered() {

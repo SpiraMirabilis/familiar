@@ -145,7 +145,7 @@ impl Atlas {
             return Ok(());
         }
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
-        familiar_config::paths::write_atomic(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        familiar_config::paths::write_atomic_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
         self.dirty = false;
         Ok(())
     }
@@ -205,6 +205,12 @@ impl Atlas {
     }
 
     /// The nearest free grid position to (x, y), searching outwards.
+    /// Whether a room of `area` other than `except` is at exactly `pos`.
+    fn spot_taken(&self, area: &str, pos: (f64, f64), except: Option<RoomId>) -> bool {
+        let (x, y) = (coord(pos.0), coord(pos.1));
+        self.rooms.values().any(|r| Some(r.id) != except && r.area == area && r.x == x && r.y == y)
+    }
+
     fn free_spot(&self, area: &str, x: f64, y: f64) -> (f64, f64) {
         for ring in 0i32..20 {
             for dy in -ring..=ring {
@@ -385,6 +391,9 @@ impl Atlas {
             Some(id) => id,
             None => {
                 let at = match (info.position, previous.and_then(|p| self.rooms.get(&p)), last_move.and_then(offset)) {
+                    // Where the server says, unless another room is exactly there already (a
+                    // server that gives every room of a zone one position): then beside it.
+                    (Some(pos), _, _) if self.spot_taken(&area, pos, None) => self.free_spot(&area, pos.0, pos.1),
                     (Some(pos), _, _) => pos,
                     (None, Some(prev), Some((dx, dy))) if prev.area == area => self.free_spot(&area, prev.x + dx * GRID_X, prev.y + dy * GRID_Y),
                     _ => self.free_spot(&area, 0.0, 0.0),
@@ -406,6 +415,8 @@ impl Atlas {
             }
         };
         let mut changed = false;
+        // A room isn't moved onto another one.
+        let position = info.position.map(|(x, y)| (coord(x), coord(y))).filter(|pos| !self.spot_taken(&area, *pos, Some(id)));
         let room = self.rooms.get_mut(&id).unwrap();
         if !name.is_empty() && room.name != name {
             room.name = name;
@@ -417,7 +428,7 @@ impl Atlas {
             room.area = area.clone();
             changed = true;
         }
-        if let Some((x, y)) = info.position.map(|(x, y)| (coord(x), coord(y)))
+        if let Some((x, y)) = position
             && (room.x != x || room.y != y)
         {
             room.x = x;

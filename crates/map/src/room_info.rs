@@ -1,9 +1,11 @@
 //! GMCP `Room.Info` in its common shapes:
 //!
 //! - IRE (Achaea etc.): `{"num": 1234, "name": "...", "area": "...", "coords": "45,5,4,0",
-//!   "exits": {"n": 1235}}`
-//! - Aardwolf: `{"num": 1234, "name": "...", "zone": "...", "coord": {"x": 3, "y": 7},
-//!   "exits": {"n": 1235}}`
+//!   "exits": {"n": 1235}}`. The coordinates are "area,x,y,z" with y growing northwards.
+//! - Aardwolf: `{"num": 1234, "name": "...", "zone": "...", "coord": {"id": 0, "x": 3, "y": 7,
+//!   "cont": 0}, "exits": {"n": 1235}}`. `coord` places the room only on a continent
+//!   (`cont` 1); otherwise it is where the whole zone is on its continent, the same for every
+//!   room of it.
 //! - BeipMU: `{"area": "...", "name": "...", "coords": {"x": 100, "y": 40},
 //!   "size": {"x": 96, "y": 32}}`, with rooms identified by name and placed in map units.
 
@@ -57,9 +59,13 @@ impl RoomInfo {
                 let parts: Vec<&str> = c.split(',').collect();
                 let x = parts.get(1).and_then(|p| p.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
                 let y = parts.get(2).and_then(|p| p.trim().parse::<f64>().ok()).filter(|n| n.is_finite());
-                x.zip(y).map(|(x, y)| (x * GRID_X, y * GRID_Y)).filter(finite)
+                // North is up on the map, which is towards smaller y here.
+                x.zip(y).map(|(x, y)| (x * GRID_X, -y * GRID_Y)).filter(finite)
             }
-            // Aardwolf: grid cells.
+            // Aardwolf: grid cells, for a room on a continent. In a zone it's the zone's place
+            // on the continent, which says nothing about the room, so the map places it by how
+            // the player got there.
+            (_, Some(c)) if c.get("cont").is_some_and(|cont| cont.as_i64() != Some(1) && cont.as_bool() != Some(true)) => None,
             (_, Some(c)) => pair(c).map(|(x, y)| (x * GRID_X, y * GRID_Y)).filter(finite),
             _ => None,
         };
