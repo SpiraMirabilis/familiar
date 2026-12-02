@@ -178,8 +178,19 @@ impl App {
         }
 
         if key.code == KeyCode::Tab {
-            // Complete a word from recent output (names, mostly), cycling on repeated presses.
             let s = &mut self.sessions[idx];
+            let password = s.password && puppet.is_none();
+            if !password {
+                let input = match &puppet {
+                    Some(name) => &mut s.puppet_mut(name).input,
+                    None => &mut s.input,
+                };
+                if input.accept_history_suggestion() {
+                    self.suggestion = 0;
+                    return;
+                }
+            }
+            // Complete a word from recent output (names, mostly), cycling on repeated presses.
             let (word, words) = match &puppet {
                 Some(name) => {
                     let p = s.puppet_mut(name);

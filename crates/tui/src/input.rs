@@ -1,5 +1,7 @@
 //! The command line: a small multi-line editor with readline keys and history.
 
+use std::path::PathBuf;
+
 use familiar_engine::history::History;
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -9,6 +11,8 @@ pub struct Input {
     /// Byte offset, always on a grapheme boundary.
     pub cursor: usize,
     history: History,
+    /// Where command history is persisted, if anywhere.
+    history_path: Option<PathBuf>,
     /// The last killed text, for Ctrl+Y.
     kill: String,
     /// Tab completion in progress: (start of the word, candidates, which one is shown).
@@ -21,7 +25,34 @@ pub struct Input {
 
 impl Input {
     pub fn new(history_size: usize) -> Self {
-        Self { text: String::new(), cursor: 0, history: History::new(history_size), kill: String::new(), completion: None, anchor: None, recalled: false }
+        Self {
+            text: String::new(),
+            cursor: 0,
+            history: History::new(history_size),
+            history_path: None,
+            kill: String::new(),
+            completion: None,
+            anchor: None,
+            recalled: false,
+        }
+    }
+
+    pub fn with_history_file(history_size: usize, path: PathBuf) -> Self {
+        let history = History::load(&path, history_size);
+        Self {
+            text: String::new(),
+            cursor: 0,
+            history,
+            history_path: Some(path),
+            kill: String::new(),
+            completion: None,
+            anchor: None,
+            recalled: false,
+        }
+    }
+
+    pub fn set_history_path(&mut self, path: PathBuf) {
+        self.history_path = Some(path);
     }
 
     pub fn is_empty(&self) -> bool {
@@ -39,6 +70,7 @@ impl Input {
         self.completion = None;
         self.anchor = None;
         self.recalled = false;
+        self.history.reset();
     }
 
     /// The selected text's byte range, if any is selected.
@@ -79,8 +111,10 @@ impl Input {
         self.edited();
         if remember {
             self.history.push(&text);
+            if let Some(path) = &self.history_path {
+                let _ = self.history.save(path);
+            }
         }
-        self.history.reset();
         text
     }
 
@@ -245,17 +279,42 @@ impl Input {
     }
 
     pub fn history_older(&mut self) {
-        if let Some(text) = self.history.older(&self.text) {
-            self.set(&text);
+        if let Some(text) = self.history.older_matching(&self.text) {
+            self.text = text;
+            self.cursor = self.text.len();
+            self.completion = None;
+            self.anchor = None;
             self.recalled = true;
         }
     }
 
     pub fn history_newer(&mut self) {
-        if let Some(text) = self.history.newer() {
-            self.set(&text);
-            self.recalled = true;
+        if let Some(text) = self.history.newer_matching() {
+            self.text = text;
+            self.cursor = self.text.len();
+            self.completion = None;
+            self.anchor = None;
+            self.recalled = self.history.is_browsing();
         }
+    }
+
+    /// The rest of the most recent history entry starting with what's typed, for inline grey
+    /// ghost text. Hidden while browsing history, editing mid-line, selecting, or cycling Tab
+    /// word completions.
+    pub fn history_suggestion(&self) -> Option<&str> {
+        if self.recalled || self.text.is_empty() || self.cursor != self.text.len() || self.selection().is_some() || self.completion.is_some() {
+            return None;
+        }
+        self.history.suggest(&self.text)
+    }
+
+    /// Accepts the inline history suggestion into the input. Returns false if none is active.
+    pub fn accept_history_suggestion(&mut self) -> bool {
+        let Some(suffix) = self.history_suggestion().map(str::to_string) else { return false };
+        self.text.push_str(&suffix);
+        self.cursor = self.text.len();
+        self.edited();
+        true
     }
 
     /// The word before the cursor and where it starts, for completion.
@@ -273,6 +332,7 @@ impl Input {
     pub fn complete(&mut self, candidates: impl FnOnce(&str) -> Vec<String>) -> bool {
         self.anchor = None;
         self.recalled = false;
+        self.history.reset();
         // The cursor moves freely (keys, the mouse), so a completion only continues if the cursor
         // is still where it left it.
         if let Some((start, list, i)) = self.completion.take()
@@ -397,10 +457,16 @@ mod tests {
     fn history_and_completion() {
         let mut i = typed("look");
         i.take(true);
-        i.insert("kill g");
+        // Empty input recalls history and returns to empty on ↓.
         i.history_older();
         assert_eq!(i.text, "look");
         i.history_newer();
+        assert_eq!(i.text, "");
+        assert!(!i.recalled);
+
+        i.insert("kill g");
+        // No history starts with "kill g", so ↑ leaves the typed text alone.
+        i.history_older();
         assert_eq!(i.text, "kill g");
         let names = |w: &str| ["Gandalf", "Gimli"].iter().filter(|n| n.to_lowercase().starts_with(&w.to_lowercase())).map(|n| n.to_string()).collect();
         assert!(i.complete(names));
@@ -417,6 +483,64 @@ mod tests {
         let mut nbsp = typed("say\u{00A0}Gand");
         assert!(nbsp.complete(names));
         assert_eq!(nbsp.text, "say\u{00A0}Gandalf");
+    }
+
+    #[test]
+    fn history_suggestions_and_prefix_browsing() {
+        let mut i = Input::new(50);
+        for cmd in ["get katana", "look north", "get sword"] {
+            i.insert(cmd);
+            i.take(true);
+        }
+
+        // Typing shows the rest of the most recent matching command.
+        i.insert("get ");
+        assert_eq!(i.history_suggestion(), Some("sword"));
+
+        // Moving off the end or selecting hides the inline suggestion.
+        i.left();
+        assert_eq!(i.history_suggestion(), None);
+        i.right();
+        assert_eq!(i.history_suggestion(), Some("sword"));
+        i.select(Input::left);
+        assert_eq!(i.history_suggestion(), None);
+        i.right();
+        assert_eq!(i.history_suggestion(), Some("sword"));
+
+        // ↑ / ↓ scrolls only through commands starting with "get ", returning to the draft.
+        i.history_older();
+        assert_eq!(i.text, "get sword");
+        assert!(i.recalled);
+        assert_eq!(i.history_suggestion(), None);
+        i.history_older();
+        assert_eq!(i.text, "get katana");
+        i.history_older();
+        assert_eq!(i.text, "get katana");
+        i.history_newer();
+        assert_eq!(i.text, "get sword");
+        i.history_newer();
+        assert_eq!(i.text, "get ");
+        assert!(!i.recalled);
+        assert_eq!(i.history_suggestion(), Some("sword"));
+
+        // Tab accepts the inline suggestion.
+        assert!(i.accept_history_suggestion());
+        assert_eq!(i.text, "get sword");
+        assert_eq!(i.cursor, i.text.len());
+        assert_eq!(i.history_suggestion(), None);
+
+        // Editing a recalled command starts a fresh prefix search.
+        i.take(false);
+        i.insert("get ");
+        i.history_older();
+        assert_eq!(i.text, "get sword");
+        for _ in 0..5 {
+            i.backspace();
+        }
+        i.insert("k");
+        assert_eq!(i.history_suggestion(), Some("atana"));
+        i.history_older();
+        assert_eq!(i.text, "get katana");
     }
 
     #[test]

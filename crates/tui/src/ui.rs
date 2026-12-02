@@ -601,6 +601,7 @@ fn input_height(app: &mut App, width: u16) -> u16 {
 
 fn draw_input(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
     let Some((i, puppet)) = app.current() else { return };
+    let has_popup = !app.suggestions().is_empty();
     let s = &mut app.sessions[i];
     let password = s.password && puppet.is_none();
     let connected = s.status == Status::Connected;
@@ -652,14 +653,20 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
         }
         return;
     }
+    let ghost = (!password && !has_popup).then(|| input.history_suggestion()).flatten().map(|g| match g.split_once('\n') {
+        Some((first_line, _)) => format!("{first_line}…"),
+        None => g.to_string(),
+    });
     let (rows, (cx, cy)) = input.layout_rows(text_area.width);
     let first = (cy as usize + 1).saturating_sub(text_area.height as usize);
     let selection = input.selection();
+    let last_row = rows.len().saturating_sub(1);
     let lines: Vec<Line> = rows
         .iter()
+        .enumerate()
         .skip(first)
         .take(text_area.height as usize)
-        .map(|(start, r)| {
+        .map(|(row_idx, (start, r))| {
             // The selection, as a byte range in this row.
             let selected = selection.as_ref().map(|s| s.start.saturating_sub(*start).min(r.len())..s.end.saturating_sub(*start).min(r.len()));
             if password {
@@ -673,7 +680,13 @@ fn draw_input(f: &mut Frame, app: &mut App, area: Rect, focused: bool) {
                     None => Line::raw(dots(r)),
                 }
             } else {
-                mark_selected(highlight_command(r), selected)
+                let mut line = mark_selected(highlight_command(r), selected);
+                if row_idx == last_row
+                    && let Some(g) = &ghost
+                {
+                    line.spans.push(Span::styled(g.clone(), theme::faint()));
+                }
+                line
             }
         })
         .collect();

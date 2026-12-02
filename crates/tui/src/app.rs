@@ -654,6 +654,11 @@ impl App {
     pub(crate) fn world_renamed(&mut self, before: &Config) {
         if let Some((from, to)) = before.renamed_world(&self.config) {
             familiar_engine::Engine::world_renamed(self.sessions.iter_mut().map(|s| &mut s.engine), &from, &to);
+            for s in &mut self.sessions {
+                if s.engine.world().name == to {
+                    s.input.set_history_path(familiar_config::history_path(&to));
+                }
+            }
         }
     }
 

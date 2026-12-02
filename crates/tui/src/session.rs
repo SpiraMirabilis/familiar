@@ -95,6 +95,7 @@ pub struct Session {
 
 impl Session {
     pub fn new(id: u64, config: &Config, world: World, character: Option<Character>) -> (Self, Vec<Output>) {
+        let history_key = if world.name.is_empty() { format!("{}:{}", world.host, world.port) } else { world.name.clone() };
         let (mut engine, out) = Engine::new(config, world, character);
         engine.set_agents_supported(true);
         engine.set_keymap_platform(familiar_engine::keymap::Platform::Terminal);
@@ -105,7 +106,7 @@ impl Session {
                 engine,
                 generation: 0,
                 output: Buffer::new(s.scrollback_lines),
-                input: Input::new(s.input_history_size),
+                input: Input::with_history_file(s.input_history_size, familiar_config::history_path(&history_key)),
                 prompt: None,
                 status: Status::Disconnected(None),
                 status_text: String::new(),

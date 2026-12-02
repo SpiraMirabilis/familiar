@@ -1,4 +1,8 @@
-//! Input history with shell-style navigation. The unsent text is kept as a draft while browsing.
+//! Input history with shell-style navigation, prefix autosuggestions, and flat-file persistence.
+//! The unsent text is kept as a draft while browsing.
+
+use std::io;
+use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub struct History {
@@ -14,8 +18,36 @@ impl History {
         Self { entries: Vec::new(), max: max.max(1), cursor: None, draft: String::new() }
     }
 
+    /// Loads history from `path` (one escaped entry per line). A missing or unreadable file starts
+    /// empty.
+    pub fn load(path: &Path, max: usize) -> Self {
+        let mut history = Self::new(max);
+        let Ok(text) = std::fs::read_to_string(path) else {
+            return history;
+        };
+        for line in text.lines() {
+            let entry = unescape_line(line);
+            history.push(&entry);
+        }
+        history
+    }
+
+    /// Writes the history to `path` atomically with owner-only permissions.
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let mut out = String::new();
+        for entry in &self.entries {
+            escape_line(entry, &mut out);
+            out.push('\n');
+        }
+        familiar_config::paths::write_atomic_private(path, out.as_bytes())
+    }
+
     pub fn entries(&self) -> &[String] {
         &self.entries
+    }
+
+    pub fn is_browsing(&self) -> bool {
+        self.cursor.is_some()
     }
 
     /// Records a sent line. Blank lines and repeats of the last entry are skipped.
@@ -30,6 +62,18 @@ impl History {
             let excess = self.entries.len() - self.max;
             self.entries.drain(..excess);
         }
+    }
+
+    /// The rest of the most recent entry starting with `prefix` (ASCII case-insensitive), or None
+    /// if `prefix` is empty, browsing is in progress, or no longer match exists.
+    pub fn suggest(&self, prefix: &str) -> Option<&str> {
+        if prefix.is_empty() || self.cursor.is_some() {
+            return None;
+        }
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|entry| strip_prefix_ci(entry, prefix).filter(|rest| !rest.is_empty()))
     }
 
     /// Moves to an older entry. `current` is the text in the input box, saved as the draft when
@@ -60,10 +104,95 @@ impl History {
         }
     }
 
+    /// Moves to an older entry starting with the draft (`current` when browsing starts). When the
+    /// draft is empty, matches every entry. Skips consecutive duplicates and entries identical to
+    /// the draft.
+    pub fn older_matching(&mut self, current: &str) -> Option<String> {
+        let (start, prefix, shown) = match self.cursor {
+            None => (self.entries.len(), current, current),
+            Some(i) => (i, self.draft.as_str(), self.entries[i].as_str()),
+        };
+        let index = (0..start).rev().find(|&i| {
+            let entry = self.entries[i].as_str();
+            strip_prefix_ci(entry, prefix).is_some() && entry != shown && entry != prefix
+        })?;
+        if self.cursor.is_none() {
+            self.draft = current.to_string();
+        }
+        self.cursor = Some(index);
+        Some(self.entries[index].clone())
+    }
+
+    /// Moves to a newer entry starting with the saved draft, ending with the draft itself.
+    pub fn newer_matching(&mut self) -> Option<String> {
+        let cur = self.cursor?;
+        let prefix = self.draft.as_str();
+        let shown = self.entries[cur].as_str();
+        if let Some(index) = (cur + 1..self.entries.len()).find(|&i| {
+            let entry = self.entries[i].as_str();
+            strip_prefix_ci(entry, prefix).is_some() && entry != shown && entry != prefix
+        }) {
+            self.cursor = Some(index);
+            Some(self.entries[index].clone())
+        } else {
+            self.cursor = None;
+            Some(std::mem::take(&mut self.draft))
+        }
+    }
+
     /// Stops browsing, for example when the user edits the recalled text.
     pub fn reset(&mut self) {
         self.cursor = None;
     }
+}
+
+/// Strips `prefix` from `entry` (exact match first, then ASCII case-insensitive).
+fn strip_prefix_ci<'a>(entry: &'a str, prefix: &str) -> Option<&'a str> {
+    if let Some(rest) = entry.strip_prefix(prefix) {
+        return Some(rest);
+    }
+    let mut entry_chars = entry.char_indices();
+    for p in prefix.chars() {
+        let (_, e) = entry_chars.next()?;
+        if !e.eq_ignore_ascii_case(&p) {
+            return None;
+        }
+    }
+    let end = entry_chars.next().map_or(entry.len(), |(i, _)| i);
+    Some(&entry[end..])
+}
+
+fn escape_line(s: &str, out: &mut String) {
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn unescape_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -84,6 +213,67 @@ mod tests {
     }
 
     #[test]
+    fn prefix_suggestions_and_filtered_navigation() {
+        let mut h = History::new(20);
+        for cmd in ["look", "get katana", "get sword", "look north", "get sword"] {
+            h.push(cmd);
+        }
+
+        // Suggestions return the suffix of the most recent prefix match.
+        assert_eq!(h.suggest(""), None);
+        assert_eq!(h.suggest("g"), Some("et sword"));
+        assert_eq!(h.suggest("get k"), Some("atana"));
+        assert_eq!(h.suggest("GET "), Some("sword"));
+        assert_eq!(h.suggest("get sword"), None);
+        assert_eq!(h.suggest("xyz"), None);
+
+        // Filtered ↑ / ↓ scrolls only through entries starting with what was typed,
+        // skipping consecutive duplicates and returning to the draft.
+        assert_eq!(h.older_matching("get ").as_deref(), Some("get sword"));
+        assert_eq!(h.suggest("get sword"), None);
+        assert_eq!(h.older_matching("get sword").as_deref(), Some("get katana"));
+        assert_eq!(h.older_matching("get katana"), None);
+        assert_eq!(h.newer_matching().as_deref(), Some("get sword"));
+        assert_eq!(h.newer_matching().as_deref(), Some("get "));
+        assert_eq!(h.newer_matching(), None);
+        assert!(!h.is_browsing());
+
+        // Non-matching prefix leaves browsing inactive.
+        assert_eq!(h.older_matching("xyz"), None);
+        assert!(!h.is_browsing());
+
+        // Empty input browses everything.
+        assert_eq!(h.older_matching("").as_deref(), Some("get sword"));
+        assert_eq!(h.older_matching("get sword").as_deref(), Some("look north"));
+        h.reset();
+
+        // Typing an exact existing command skips that exact match.
+        assert_eq!(h.older_matching("look").as_deref(), Some("look north"));
+        assert_eq!(h.older_matching("look north"), None);
+        assert_eq!(h.newer_matching().as_deref(), Some("look"));
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history/world.txt");
+        let mut h = History::new(3);
+        for cmd in ["old", "say hi\\there", "first\nsecond", "look"] {
+            h.push(cmd);
+        }
+        h.save(&path).unwrap();
+
+        let loaded = History::load(&path, 10);
+        assert_eq!(loaded.entries(), ["say hi\\there", "first\nsecond", "look"]);
+
+        let capped = History::load(&path, 2);
+        assert_eq!(capped.entries(), ["first\nsecond", "look"]);
+
+        let missing = History::load(&dir.path().join("missing.txt"), 5);
+        assert!(missing.entries().is_empty());
+    }
+
+    #[test]
     fn skips_blank_and_repeats_and_caps_size() {
         let mut h = History::new(2);
         for line in ["a", "a", " ", "b", "c"] {
@@ -97,5 +287,7 @@ mod tests {
         let mut h = History::new(5);
         assert_eq!(h.older("x"), None);
         assert_eq!(h.newer(), None);
+        assert_eq!(h.older_matching("x"), None);
+        assert_eq!(h.newer_matching(), None);
     }
 }

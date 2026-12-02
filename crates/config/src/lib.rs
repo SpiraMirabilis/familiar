@@ -464,10 +464,15 @@ pub fn map_path(world: &str) -> PathBuf {
     data_dir().join("maps").join(format!("{}.json", paths::file_name(world, "map")))
 }
 
-/// Moves what's kept under a world's name (its map, its agent's folder) when the world is
+/// Where a world's input command history is saved.
+pub fn history_path(world: &str) -> PathBuf {
+    data_dir().join("history").join(format!("{}.txt", paths::file_name(world, "world")))
+}
+
+/// Moves what's kept under a world's name (its map, history, agent folder) when the world is
 /// renamed, unless the new name already has its own. Open sessions should save their map first.
 pub fn rename_world_files(from: &str, to: &str) {
-    for (old, new) in [(map_path(from), map_path(to)), (agent_dir(from), agent_dir(to))] {
+    for (old, new) in [(map_path(from), map_path(to)), (history_path(from), history_path(to)), (agent_dir(from), agent_dir(to))] {
         if old != new && old.exists() && !new.exists() {
             let _ = std::fs::rename(old, new);
         }
