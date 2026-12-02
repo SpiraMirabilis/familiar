@@ -18,7 +18,10 @@ extension NSAttributedString.Key {
 /// lines themselves, the prompt at the bottom, and the scrollback limit. Views show `storage`.
 final class OutputBuffer {
     let storage = NSTextStorage()
-    var maxLines: Int
+    var maxLines: Int {
+        // Never so few that a trim would take everything on screen with it.
+        didSet { if maxLines < 100 { maxLines = 100 } }
+    }
     var font: NSFont {
         didSet { if font != oldValue { refont() } }
     }
@@ -171,6 +174,11 @@ final class OutputBuffer {
     }
 
     /// Drops the oldest lines once there are too many, a few hundred at a time.
+    /// Posted around a trim, for views that are scrolled back to stay on the text they show.
+    /// `willTrim` says how many characters go, as "length".
+    static let willTrim = Notification.Name("FamiliarOutputWillTrim")
+    static let didTrim = Notification.Name("FamiliarOutputDidTrim")
+
     private func trim() {
         guard lines > maxLines + 200 else { return }
         let text = storage.string as NSString
@@ -182,9 +190,11 @@ final class OutputBuffer {
             drop -= 1
             dropped += 1
         }
+        NotificationCenter.default.post(name: OutputBuffer.willTrim, object: self, userInfo: ["length": end])
         storage.deleteCharacters(in: NSRange(location: 0, length: end))
         promptStart = max(0, promptStart - end)
         lines = max(0, lines - dropped)
+        NotificationCenter.default.post(name: OutputBuffer.didTrim, object: self)
     }
 
     // MARK: Pictures
@@ -274,6 +284,7 @@ final class Images {
     private var cache: [String: NSImage] = [:]
     private var order: [String] = []
     private var waiting: [String: [(NSImage?) -> Void]] = [:]
+    private let loader = CappedLoader(limit: Images.maxBytes)
 
     /// Calls `done` on the main thread once the picture is here, or `failed` if it can't be had.
     func get(_ url: String, failed: (() -> Void)? = nil, _ done: @escaping (NSImage) -> Void) {
@@ -292,15 +303,7 @@ final class Images {
         waiting[url] = [finish]
         var request = URLRequest(url: address, timeoutInterval: 30)
         request.setValue("Familiar (MU* client; +https://github.com/SpiraMirabilis/familiar)", forHTTPHeaderField: "User-Agent")
-        URLSession.shared.dataTask(with: request) { data, response, _ in
-            let expected = response?.expectedContentLength ?? -1
-            let capped: Data? = if expected > Int64(Self.maxBytes) {
-                nil
-            } else if let data, data.count <= Self.maxBytes {
-                data
-            } else {
-                nil
-            }
+        loader.load(request) { capped in
             let image = capped.flatMap(NSImage.init(data:))
             DispatchQueue.main.async {
                 let callbacks = self.waiting.removeValue(forKey: url) ?? []
@@ -316,7 +319,49 @@ final class Images {
                 }
                 callbacks.forEach { $0(image) }
             }
-        }.resume()
+        }
+    }
+}
+
+/// Downloads that stop at a size: a body that goes past the limit is dropped as it arrives,
+/// rather than kept whole to be measured at the end.
+private final class CappedLoader: NSObject, URLSessionDataDelegate {
+    private let limit: Int
+    private var loads: [Int: (data: Data, done: (Data?) -> Void)] = [:]
+    private let lock = NSLock()
+    private lazy var session = URLSession(configuration: .default, delegate: self, delegateQueue: nil)
+
+    init(limit: Int) {
+        self.limit = limit
+    }
+
+    /// Calls `done` (off the main thread) with the body, or nil if it failed or was too big.
+    func load(_ request: URLRequest, done: @escaping (Data?) -> Void) {
+        let task = session.dataTask(with: request)
+        lock.lock()
+        loads[task.taskIdentifier] = (Data(), done)
+        lock.unlock()
+        task.resume()
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse, completionHandler: @escaping (URLSession.ResponseDisposition) -> Void) {
+        completionHandler(response.expectedContentLength > Int64(limit) ? .cancel : .allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        loads[dataTask.taskIdentifier]?.data.append(data)
+        let size = loads[dataTask.taskIdentifier]?.data.count ?? 0
+        lock.unlock()
+        if size > limit { dataTask.cancel() }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let load = loads.removeValue(forKey: task.taskIdentifier)
+        lock.unlock()
+        guard let load else { return }
+        load.done(error == nil && load.data.count <= limit ? load.data : nil)
     }
 }
 
@@ -384,6 +429,8 @@ final class OutputScrollView: NSScrollView, NSTextViewDelegate {
         center.addObserver(self, selector: #selector(scrolled), name: NSView.boundsDidChangeNotification, object: contentView)
         center.addObserver(self, selector: #selector(resized), name: NSView.frameDidChangeNotification, object: self)
         center.addObserver(self, selector: #selector(textChanged), name: NSTextStorage.didProcessEditingNotification, object: buffer.storage)
+        center.addObserver(self, selector: #selector(willTrim(_:)), name: OutputBuffer.willTrim, object: buffer)
+        center.addObserver(self, selector: #selector(didTrim), name: OutputBuffer.didTrim, object: buffer)
     }
 
     @available(*, unavailable)
@@ -405,6 +452,31 @@ final class OutputScrollView: NSScrollView, NSTextViewDelegate {
         if !scrolling {
             follow = contentView.bounds.origin.y >= bottom - 4
         }
+    }
+
+    /// How tall the lines about to be trimmed off the top are, while scrolled back.
+    private var trimmedHeight: CGFloat = 0
+
+    @objc private func willTrim(_ note: Notification) {
+        trimmedHeight = 0
+        guard !follow, let length = note.userInfo?["length"] as? Int, length > 0,
+              let layout = textView.layoutManager, let container = textView.textContainer
+        else { return }
+        let range = NSRange(location: 0, length: min(length, buffer.storage.length))
+        layout.ensureLayout(forCharacterRange: range)
+        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        trimmedHeight = layout.boundingRect(forGlyphRange: glyphs, in: container).height
+    }
+
+    /// Scrolled back, the text being read stays where it is as older lines go.
+    @objc private func didTrim() {
+        guard trimmedHeight > 0, !follow else { return }
+        let y = max(0, contentView.bounds.origin.y - trimmedHeight)
+        trimmedHeight = 0
+        scrolling = true
+        contentView.scroll(to: NSPoint(x: 0, y: y))
+        reflectScrolledClipView(contentView)
+        scrolling = false
     }
 
     @objc private func resized() {

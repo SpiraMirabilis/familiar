@@ -79,7 +79,10 @@ private final class MapModel: ObservableObject {
     @Published private(set) var areas: [String] = []
     @Published var area = "" {
         didSet {
-            if area != oldValue { reshow() }
+            guard area != oldValue else { return }
+            reshow()
+            // Somewhere the character isn't: look at the area itself.
+            if current.flatMap({ room($0) })?.area != area { centerOnArea() }
         }
     }
     @Published var follow = true {
@@ -147,6 +150,9 @@ private final class MapModel: ObservableObject {
         if follow, let current, index[current] != nil, shownCurrent != current {
             shownCurrent = current
             center(on: current)
+        } else if !placed {
+            // No room to follow yet (a map just imported, say): show what there is.
+            centerOnArea()
         }
     }
 
@@ -199,6 +205,7 @@ private final class MapModel: ObservableObject {
     func center(on id: Int) {
         guard let room = room(id) else { return }
         if areas.contains(room.area) { area = room.area }
+        placed = true
         let size = canvas?.bounds.size ?? .zero
         // Before the view is laid out there's nothing to centre in; canvasResized puts it right.
         sizeForOrigin = size
@@ -219,7 +226,22 @@ private final class MapModel: ObservableObject {
     }
 
     func centerOnCurrent() {
-        if let current { center(on: current) }
+        if let current, index[current] != nil { center(on: current) } else { centerOnArea() }
+    }
+
+    /// Whether the view has been pointed at something yet.
+    private var placed = false
+
+    /// Centres the view on the shown area's rooms, for when there's no room of ours to centre on.
+    private func centerOnArea() {
+        guard let first = shown.first else { return }
+        var box = rooms[first].rect
+        for i in shown { box = box.union(rooms[i].rect) }
+        placed = true
+        let size = canvas?.bounds.size ?? .zero
+        sizeForOrigin = size
+        origin = CGPoint(x: box.midX - size.width / 2 / zoom, y: box.midY - size.height / 2 / zoom)
+        canvas?.needsDisplay = true
     }
 
     func search(_ text: String) {

@@ -223,9 +223,25 @@ struct WorldEditor: View {
         if world["host"].string.isEmpty { return problem = "Enter the server’s host name." }
         if !(1...65535).contains(world["port"].int) { return problem = "The port must be between 1 and 65535." }
         if name != draft.original, app.world(named: name) != nil { return problem = "You already have a world called \(name)." }
-        if world["character"].array.contains(where: { $0["name"].string.trimmingCharacters(in: .whitespaces).isEmpty }) {
-            return problem = "Give every character a name."
+        var people = world["character"].array
+        var names = Set<String>()
+        for i in people.indices {
+            let who = people[i]["name"].string.trimmingCharacters(in: .whitespaces)
+            if who.isEmpty { return problem = "Give every character a name." }
+            if !names.insert(who).inserted { return problem = "Two characters are called \(who)." }
+            people[i]["name"] = .string(who)
         }
+        // Rules aren't edited here, so they're taken as they are now: a trigger added or a
+        // variable set since this opened isn't put back.
+        if let original = draft.original, let saved = app.world(named: original) {
+            world["rules"] = saved["rules"]
+            for i in people.indices {
+                if let same = saved["character"].array.first(where: { $0["name"].string == people[i]["name"].string }) {
+                    people[i]["rules"] = same["rules"]
+                }
+            }
+        }
+        if !people.isEmpty { world["character"] = .array(people) }
         var worlds = app.worlds
         if let i = worlds.firstIndex(where: { $0["name"].string == draft.original }) {
             worlds[i] = world

@@ -5,8 +5,10 @@ import UserNotifications
 /// A session's sounds: trigger sounds and the server's (GMCP Client.Media), by name.
 final class SoundPlayer: NSObject, AVAudioPlayerDelegate {
     private var playing: [(name: String, player: AVAudioPlayer)] = []
-    /// Bumped by every stop, so a sound still downloading when it arrives doesn't start.
-    private var stops = 0
+    /// The sounds still downloading, each with the number of the request for it: a sound
+    /// that's stopped or asked for again meanwhile doesn't start when the first download ends.
+    private var pending: [String: Int] = [:]
+    private var requests = 0
 
     func play(name: String, file: URL, volume: Double, loops: Int, problem: (String) -> Void) {
         do {
@@ -23,7 +25,7 @@ final class SoundPlayer: NSObject, AVAudioPlayerDelegate {
     }
 
     func stop(_ name: String?) {
-        stops += 1
+        if let name { pending.removeValue(forKey: name) } else { pending.removeAll() }
         playing.removeAll { sound in
             let match = name == nil || sound.name == name
             if match { sound.player.stop() }
@@ -44,15 +46,18 @@ final class SoundPlayer: NSObject, AVAudioPlayerDelegate {
             DispatchQueue.global(qos: .utility).async { _ = try? Core.callAnywhere("media.fetch", ["url": .of(url)]) }
         case "play":
             let name = command["name"].string
-            if playing.contains(where: { $0.name == name }) {
+            if pending[name] != nil || playing.contains(where: { $0.name == name }) {
                 if !command["restart"].bool { return }
                 stop(name)
             }
-            let stopsBefore = stops
+            requests += 1
+            let request = requests
+            pending[name] = request
             DispatchQueue.global(qos: .userInitiated).async {
                 let result = Result { try Core.callAnywhere("media.fetch", ["url": .of(url)]) }
                 DispatchQueue.main.async { [weak self] in
-                    guard let self, self.stops == stopsBefore else { return }
+                    guard let self, self.pending[name] == request else { return }
+                    self.pending.removeValue(forKey: name)
                     switch result {
                     case .success(let reply):
                         self.play(name: name, file: URL(fileURLWithPath: reply["path"].string), volume: command["volume"].optionalDouble ?? 1, loops: command["loops"].optionalInt ?? 1, problem: problem)

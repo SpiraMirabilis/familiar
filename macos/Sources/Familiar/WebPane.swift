@@ -53,7 +53,10 @@ final class WebPane: NSObject, WKScriptMessageHandler, WKUIDelegate, NSWindowDel
     }
 
     func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+        // Not everything a page can post is JSON (NaN, a Date), and JSONSerialization raises an
+        // exception for those rather than throwing.
         guard message.frameInfo.isMainFrame,
+              JSONSerialization.isValidJSONObject([message.body]),
               let data = try? JSONSerialization.data(withJSONObject: message.body, options: [.fragmentsAllowed]),
               let json = try? JSON(text: String(decoding: data, as: UTF8.self))
         else { return }

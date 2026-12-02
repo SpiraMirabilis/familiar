@@ -374,10 +374,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     /// (the rules', say) the text being edited.
     private func find(_ action: NSTextFinder.Action, editor id: String) {
         if let editor = NSApp.keyWindow?.windowController as? CodeEditorController { return editor.perform(id) }
-        guard let view = current?.outputView?.textView ?? NSApp.keyWindow?.firstResponder as? NSTextView else { return }
+        // A puppet's window has no session of its own, but it has an output.
+        let output: NSTextView? = current?.outputView?.textView ?? Self.outputView(in: NSApp.keyWindow?.contentView)?.textView
+        guard let view = output ?? NSApp.keyWindow?.firstResponder as? NSTextView else { return }
         let item = NSMenuItem()
         item.tag = action.rawValue
         view.performTextFinderAction(item)
+    }
+
+    private static func outputView(in view: NSView?) -> OutputScrollView? {
+        guard let view else { return nil }
+        if let found = view as? OutputScrollView { return found }
+        for child in view.subviews {
+            if let found = outputView(in: child) { return found }
+        }
+        return nil
     }
 
     @objc func find(_ sender: Any?) { find(.showFindInterface, editor: "editor-find") }

@@ -144,7 +144,7 @@ private enum RuleKind: String, CaseIterable, Identifiable {
             ["name", "spawn", "sound", "script", "speak"].forEach { trim($0) }
             trim("send", endOnly: true)
         case .alias:
-            trim("pattern", keepEmpty: true)
+            // The pattern is kept as typed: its spaces can matter ("^t " or " teh ").
             trim("replacement", keepEmpty: true, endOnly: true)
         case .macro:
             trim("key", keepEmpty: true)
