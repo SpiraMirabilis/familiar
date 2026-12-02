@@ -19,7 +19,9 @@ const MAX_TTY_BYTES: usize = 8 * 1024 * 1024;
 
 pub struct Tty {
     master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    /// What's typed, for the thread that writes it: a program that isn't reading would
+    /// otherwise hold up the app's main thread.
+    typed: std::sync::mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     output: Arc<Mutex<TtyOutput>>,
 }
@@ -51,7 +53,19 @@ impl Tty {
         drop(pair.slave);
         let mut guard = KillOnError(Some(child.clone_killer()));
         let mut reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
-        let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let mut writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+        let (typed, to_write) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::Builder::new()
+            .name("familiar-agent-in".into())
+            .spawn(move || {
+                // Ends when the terminal is dropped, or the program stops taking input.
+                while let Ok(data) = to_write.recv() {
+                    if writer.write_all(&data).and_then(|()| writer.flush()).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
 
         let output = Arc::new(Mutex::new(TtyOutput::default()));
         let (out, woken) = (output.clone(), wake.clone());
@@ -85,7 +99,7 @@ impl Tty {
             })
             .map_err(|e| e.to_string())?;
         let killer = guard.0.take().unwrap();
-        Ok(Self { master: pair.master, writer, killer, output })
+        Ok(Self { master: pair.master, typed, killer, output })
     }
 
     pub fn take_output(&self) -> TtyOutput {
@@ -94,8 +108,7 @@ impl Tty {
 
     /// Types into the program.
     pub fn write(&mut self, data: &[u8]) {
-        let _ = self.writer.write_all(data);
-        let _ = self.writer.flush();
+        let _ = self.typed.send(data.to_vec());
     }
 
     pub fn resize(&self, cols: u16, rows: u16) {

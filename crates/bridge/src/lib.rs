@@ -92,6 +92,8 @@ struct State {
     config_path: PathBuf,
     /// Set when config.toml couldn't be read. Saving then would replace it with defaults.
     load_error: Option<String>,
+    /// What was copied from the folders of the app's old name when we started, for the app to show.
+    migrated: Vec<String>,
     palette: Palette,
     sessions: HashMap<u64, Session>,
     next_id: u64,
@@ -130,6 +132,15 @@ impl familiar_agent::World for AgentWorld<'_> {
     }
 }
 
+/// Text in Windows-1252, which is Latin-1 except for 0x80 to 0x9F (curly quotes, dashes, the euro).
+fn windows_1252(bytes: &[u8]) -> String {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž', '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ',
+        '\u{9d}', 'ž', 'Ÿ',
+    ];
+    bytes.iter().map(|&b| if (0x80..0xa0).contains(&b) { HIGH[usize::from(b - 0x80)] } else { char::from(b) }).collect()
+}
+
 fn text<'a>(args: &'a Value, key: &str) -> Result<&'a str, String> {
     args.get(key).and_then(Value::as_str).ok_or_else(|| format!("missing \"{key}\""))
 }
@@ -148,6 +159,9 @@ fn room(args: &Value, key: &str) -> Result<u64, String> {
 
 impl State {
     fn new() -> Self {
+        // Before the config is read: read first, a config that isn't there yet would be the
+        // defaults, and the first save would replace the one this copies.
+        let migrated = familiar_config::migrate_old_dirs();
         let config_path = familiar_config::default_config_path();
         let (config, load_error) = match Config::load(&config_path) {
             Ok(config) => (config, None),
@@ -172,6 +186,7 @@ impl State {
             config,
             config_path,
             load_error,
+            migrated,
             palette: Palette::default(),
             sessions: HashMap::new(),
             next_id: 1,
@@ -247,6 +262,7 @@ impl State {
         let mut queue: VecDeque<Output> = outputs.into();
         let mut shown = Vec::new();
         let mut config_changed = false;
+        let mut settings_changed = false;
         while let Some(output) = queue.pop_front() {
             let v = match output {
                 Output::Line { line, target } => {
@@ -296,6 +312,7 @@ impl State {
                 Output::SettingsChanged(settings) => {
                     self.config.settings = settings;
                     config_changed = true;
+                    settings_changed = true;
                     continue;
                 }
                 Output::LoggingChanged(path) => json!({ "t": "logging", "path": path.map(|p| p.to_string_lossy().into_owned()) }),
@@ -335,6 +352,17 @@ impl State {
                 }
             };
             shown.push(v);
+        }
+        // The other sessions have the settings as they were: one of them changing another setting
+        // would put this one back.
+        if settings_changed {
+            for (other, session) in &mut self.sessions {
+                if *other != id {
+                    let out = session.engine.reload(&self.config);
+                    session.pending.extend(out);
+                    session.inbox.wake(*other);
+                }
+            }
         }
         if config_changed {
             if let Err(e) = self.save() {
@@ -591,7 +619,7 @@ impl State {
             Err(e) => return reply("Couldn’t Read the File", format!("{}: {e}", path.display()), &[]),
         };
         // BeipMU writes UTF-8; very old configs may be Windows-1252.
-        let contents = String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
+        let contents = String::from_utf8(bytes).unwrap_or_else(|e| windows_1252(e.as_bytes()));
         let imported = familiar_import::config::import(&contents);
         let summary = familiar_import::config::merge(&mut self.config, &imported);
         let mut body = summary.describe();
@@ -625,7 +653,7 @@ impl State {
             "start" => Ok(json!({
                 "config": serde_json::to_value(&self.config).map_err(|e| e.to_string())?,
                 "load_error": self.load_error,
-                "migrated": familiar_config::migrate_old_dirs(),
+                "migrated": self.migrated,
                 "palette": json::palette(&self.palette),
                 "config_path": self.config_path.to_string_lossy(),
                 "config_dir": familiar_config::config_dir().to_string_lossy(),
@@ -1014,6 +1042,11 @@ pub unsafe extern "C" fn familiar_free(reply: *mut c_char) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn old_configs_are_read_as_windows_1252() {
+        assert_eq!(windows_1252(b"\x93caf\xe9\x94 \x80 5 \x96 ok"), "“café” € 5 – ok");
+    }
 
     #[test]
     fn scopes_read_back_as_written() {
