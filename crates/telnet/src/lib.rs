@@ -74,6 +74,9 @@ pub struct TelnetConfig {
 }
 
 const MAX_SB_LEN: usize = 256 * 1024;
+/// The most a single [`Telnet::feed`] inflates before it returns, with the rest left for the
+/// next call (see [`Telnet::has_pending`]). Bounds the work and memory of one call, however well
+/// the server's output compresses.
 const MAX_INFLATE_PER_FEED: usize = 2 * 1024 * 1024;
 
 impl Default for TelnetConfig {
@@ -110,7 +113,9 @@ pub enum Event {
     CharsetChanged(String),
     CompressionStarted,
     CompressionEnded,
-    /// The compressed stream was corrupt. Compression is switched off.
+    /// The compressed stream was corrupt. What the server sends from here on can't be read (it
+    /// keeps compressing until it sees the refusal, and there's no telling where that is in the
+    /// stream), so nothing more comes out of [`Telnet::feed`]: the connection should be closed.
     CompressionError(String),
 }
 
@@ -140,6 +145,12 @@ pub struct Telnet {
     local: [bool; 256],
     remote: [bool; 256],
     inflate: Option<Decompress>,
+    /// Compressed bytes not inflated yet, because the last feed reached its limit.
+    pending: Vec<u8>,
+    /// The last feed stopped at its limit: there may be more to inflate, even with no input.
+    more: bool,
+    /// The compressed stream broke, so the rest of the connection is unreadable.
+    broken: bool,
     ttype_index: usize,
     window_size: Option<(u16, u16)>,
 }
@@ -158,6 +169,9 @@ impl Telnet {
             local: [false; 256],
             remote: [false; 256],
             inflate: None,
+            pending: Vec::new(),
+            more: false,
+            broken: false,
             ttype_index: 0,
             window_size: None,
         }
@@ -184,11 +198,42 @@ impl Telnet {
         std::mem::take(&mut self.out)
     }
 
+    /// True if the last [`Telnet::feed`] stopped before it had inflated everything it was given.
+    /// Call `feed(&[])` for the next part, until this is false. (Feeding more bytes also carries
+    /// on, but then what's held grows.)
+    pub fn has_pending(&self) -> bool {
+        self.more
+    }
+
+    /// True once the compressed stream has broken (see [`Event::CompressionError`]).
+    pub fn is_broken(&self) -> bool {
+        self.broken
+    }
+
     /// Feeds raw bytes from the socket and returns the events they produced.
-    pub fn feed(&mut self, mut input: &[u8]) -> Vec<Event> {
-        while !input.is_empty() {
+    pub fn feed(&mut self, input: &[u8]) -> Vec<Event> {
+        if self.broken {
+            return Vec::new();
+        }
+        let held = std::mem::take(&mut self.pending);
+        let joined;
+        let mut input = if held.is_empty() {
+            input
+        } else {
+            joined = [held.as_slice(), input].concat();
+            joined.as_slice()
+        };
+        // After a feed that stopped at its limit, the decompressor may have output waiting even
+        // if there's no input left.
+        let mut resume = std::mem::take(&mut self.more);
+        while (!input.is_empty() || resume) && !self.broken {
+            resume = false;
             if self.inflate.is_some() {
                 input = self.feed_compressed(input);
+                if self.more {
+                    self.pending = input.to_vec();
+                    break;
+                }
             } else {
                 let used = self.parse(input);
                 input = &input[used..];
@@ -199,7 +244,8 @@ impl Telnet {
     }
 
     /// Inflates as much of `input` as possible and returns whatever comes after the end of the
-    /// compressed stream, if it ended.
+    /// compressed stream, if it ended, or what's left to inflate if it stopped at the limit for
+    /// one feed (`self.more` is set then).
     fn feed_compressed<'a>(&mut self, input: &'a [u8]) -> &'a [u8] {
         let mut buf = [0u8; 16384];
         let mut input = input;
@@ -214,11 +260,6 @@ impl Telnet {
             input = &input[consumed..];
             total_inflated = total_inflated.saturating_add(produced);
 
-            if total_inflated > MAX_INFLATE_PER_FEED {
-                self.abort_compression("compressed stream exceeded safety limit".into());
-                return &input[input.len()..];
-            }
-
             // Parse the inflated bytes. If they turn compression off again (they shouldn't), the
             // remaining inflated bytes are still plain telnet, so parse them all.
             let mut plain = &buf[..produced];
@@ -230,6 +271,10 @@ impl Telnet {
             match result {
                 Ok(Status::StreamEnd) => {
                     self.inflate = None;
+                    // The option is off again, as if the server had said WONT: it starts the
+                    // next stream (after a copyover, say) by offering WILL, which gets a DO
+                    // only if the option isn't still thought to be on.
+                    self.remote[opt::MCCP2 as usize] = false;
                     self.flush_data();
                     self.events.push(Event::CompressionEnded);
                     return input;
@@ -244,6 +289,10 @@ impl Telnet {
                         }
                         return &input[input.len()..];
                     }
+                    if total_inflated >= MAX_INFLATE_PER_FEED {
+                        self.more = true;
+                        return input;
+                    }
                 }
                 Err(e) => {
                     self.abort_compression(e.to_string());
@@ -255,6 +304,7 @@ impl Telnet {
 
     fn abort_compression(&mut self, reason: String) {
         self.inflate = None;
+        self.broken = true;
         if self.remote[opt::MCCP2 as usize] {
             self.remote[opt::MCCP2 as usize] = false;
             self.send_cmd(cmd::DONT, opt::MCCP2);
@@ -505,7 +555,8 @@ impl Telnet {
 
     fn send_ttype(&mut self) {
         let names = [
-            self.config.client_name.clone(),
+            // In capitals, as MTTS asks.
+            self.config.client_name.to_uppercase(),
             self.config.terminal_type.clone(),
             format!("MTTS {}", self.config.mtts),
         ];
@@ -877,17 +928,91 @@ mod tests {
     }
 
     #[test]
-    fn mccp2_decompression_bomb_is_aborted() {
+    fn highly_compressed_output_is_inflated_in_bounded_steps() {
         let mut t = telnet();
         t.feed(&[IAC, WILL, opt::MCCP2]);
         t.take_output();
-        let bomb = vec![b'A'; MAX_INFLATE_PER_FEED + 65536];
+        // Compresses to a few kilobytes: one read from the socket.
+        let mut text = vec![b' '; 3 * MAX_INFLATE_PER_FEED + 12345];
+        text.extend_from_slice(b"the end");
         let mut stream = vec![IAC, SB, opt::MCCP2, IAC, SE];
-        stream.extend_from_slice(&compress(&bomb, true));
-        let ev = t.feed(&stream);
-        assert!(ev.iter().any(|e| matches!(e, Event::CompressionError(_))));
-        assert!(!t.is_compressed());
+        stream.extend_from_slice(&compress(&text, false));
+        let mut got = 0;
+        let mut steps = 1;
+        let mut ev = t.feed(&stream);
+        loop {
+            assert!(!ev.iter().any(|e| matches!(e, Event::CompressionError(_))));
+            let data = data_of(&ev);
+            assert!(data.len() <= MAX_INFLATE_PER_FEED + 16384, "one feed inflated {}", data.len());
+            got += data.len();
+            if got == text.len() {
+                assert!(data.ends_with(b"the end"));
+            }
+            if !t.has_pending() {
+                break;
+            }
+            ev = t.feed(&[]);
+            steps += 1;
+        }
+        assert_eq!(got, text.len());
+        assert!(steps >= 3, "{steps}");
+        assert!(t.is_compressed());
+        assert!(t.take_output().is_empty(), "compression wasn't refused");
+        // What arrives while some is held back comes after it.
+        let mut rest = vec![b'x'; MAX_INFLATE_PER_FEED + 10];
+        rest.extend_from_slice(b"\n");
+        let mut c = Compress::new(Compression::default(), true);
+        let mut all = text.clone();
+        all.extend_from_slice(&rest);
+        let mut out = Vec::with_capacity(all.len() + 64);
+        c.compress_vec(&all, &mut out, FlushCompress::Sync).unwrap();
+        let mut t = telnet();
+        t.feed(&[IAC, WILL, opt::MCCP2, IAC, SB, opt::MCCP2, IAC, SE]);
+        let (first, second) = out.split_at(out.len() / 2);
+        let mut data = data_of(&t.feed(first));
+        data.extend(data_of(&t.feed(second)));
+        while t.has_pending() {
+            data.extend(data_of(&t.feed(&[])));
+        }
+        assert!(data == all);
+    }
+
+    #[test]
+    fn nothing_is_read_after_a_broken_compressed_stream() {
+        let mut t = telnet();
+        t.feed(&[IAC, WILL, opt::MCCP2, IAC, SB, opt::MCCP2, IAC, SE]);
+        t.take_output();
+        let ev = t.feed(b"definitely not zlib");
+        assert!(matches!(ev.last(), Some(Event::CompressionError(_))));
+        assert!(t.is_broken());
         assert_eq!(t.take_output(), vec![IAC, DONT, opt::MCCP2]);
+        // The server is still compressing: these bytes mean nothing, and must not be answered.
+        assert!(t.feed(&[b'x', IAC, DO, opt::TTYPE, IAC, SB, 1, 2]).is_empty());
+        assert!(t.take_output().is_empty());
+    }
+
+    #[test]
+    fn mccp2_starts_again_after_the_stream_ends() {
+        let mut t = telnet();
+        t.feed(&[IAC, WILL, opt::MCCP2]);
+        assert_eq!(t.take_output(), vec![IAC, DO, opt::MCCP2]);
+        let mut stream = vec![IAC, SB, opt::MCCP2, IAC, SE];
+        stream.extend_from_slice(&compress(b"before the copyover\n", true));
+        // A new stream without a new offer isn't one.
+        stream.extend_from_slice(&[IAC, SB, opt::MCCP2, IAC, SE]);
+        stream.extend_from_slice(b"plain\n");
+        let ev = t.feed(&stream);
+        assert_eq!(data_of(&ev), b"before the copyover\nplain\n");
+        assert!(ev.contains(&Event::CompressionEnded));
+        assert!(!t.is_compressed() && !t.is_remote_enabled(opt::MCCP2));
+        // The server offers it again, and is told yes again.
+        t.feed(&[IAC, WILL, opt::MCCP2]);
+        assert_eq!(t.take_output(), vec![IAC, DO, opt::MCCP2]);
+        let mut stream = vec![IAC, SB, opt::MCCP2, IAC, SE];
+        stream.extend_from_slice(&compress(b"after\n", false));
+        let ev = t.feed(&stream);
+        assert_eq!(data_of(&ev), b"after\n");
+        assert!(t.is_compressed());
     }
 
     #[test]

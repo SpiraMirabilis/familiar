@@ -36,7 +36,8 @@ impl LineSplitter {
                 _ => {
                     self.partial.push(b);
                     if self.partial.len() >= MAX_LINE_BYTES {
-                        lines.push(Line { bytes: std::mem::take(&mut self.partial), prompt: false });
+                        let rest = self.partial.split_off(safe_split(&self.partial));
+                        lines.push(Line { bytes: std::mem::replace(&mut self.partial, rest), prompt: false });
                     }
                 }
             }
@@ -67,9 +68,68 @@ impl LineSplitter {
     }
 }
 
+/// Where to cut an overlong line: at its end, or a little before if that would cut a UTF-8
+/// character or an escape sequence in two (the first half would be shown as garbage and the
+/// second as text).
+fn safe_split(bytes: &[u8]) -> usize {
+    let mut at = bytes.len();
+    // An escape sequence that started in the last few bytes and hasn't ended: CSI ends at a
+    // byte from '@' to '~', and other sequences are short enough to treat the same way.
+    let tail = at.saturating_sub(64);
+    if let Some(esc) = bytes[tail..].iter().rposition(|&b| b == 0x1b) {
+        let seq = &bytes[tail + esc + 1..];
+        let body = seq.strip_prefix(b"[").unwrap_or(seq);
+        let ended = seq.first().is_some_and(|&b| b != b'[' && b != b']') || body.iter().any(|b| (0x40..=0x7e).contains(b));
+        if seq.first() != Some(&b']') && !ended && tail + esc > 0 {
+            at = tail + esc;
+        }
+    }
+    // A UTF-8 character whose last bytes haven't arrived.
+    let start = at.saturating_sub(3);
+    for i in (start..at).rev() {
+        let b = bytes[i];
+        if b & 0xc0 != 0x80 {
+            let len = match b {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                0xf0..=0xf7 => 4,
+                _ => 1,
+            };
+            if i + len > at && i > 0 {
+                at = i;
+            }
+            break;
+        }
+    }
+    at
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forced_split_keeps_characters_and_escapes_whole() {
+        let mut s = LineSplitter::new();
+        let mut data = vec![b'a'; MAX_LINE_BYTES - 2];
+        data.extend_from_slice("☃ after\n".as_bytes());
+        let lines = s.push(&data);
+        assert_eq!(lines[0].bytes.len(), MAX_LINE_BYTES - 2);
+        assert_eq!(lines[1].bytes, "☃ after".as_bytes());
+
+        let mut data = vec![b'a'; MAX_LINE_BYTES - 4];
+        data.extend_from_slice(b"\x1b[38;5;196mred\n");
+        let lines = s.push(&data);
+        assert_eq!(lines[0].bytes.len(), MAX_LINE_BYTES - 4);
+        assert_eq!(lines[1].bytes, b"\x1b[38;5;196mred");
+
+        // A finished sequence at the end is left alone.
+        let mut data = vec![b'a'; MAX_LINE_BYTES - 4];
+        data.extend_from_slice(b"\x1b[1mbold\n");
+        let lines = s.push(&data);
+        assert_eq!(lines[0].bytes.len(), MAX_LINE_BYTES);
+        assert_eq!(lines[1].bytes, b"bold");
+    }
 
     #[test]
     fn splits_and_strips_cr() {

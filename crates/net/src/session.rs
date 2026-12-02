@@ -118,9 +118,11 @@ pub fn spawn_session(mut opts: SessionOptions) -> (SessionHandle, mpsc::Unbounde
     if opts.connect.tls {
         opts.telnet.mtts |= mtts::SSL;
     }
-    // Don't let CHARSET negotiation override an explicit legacy encoding chosen by the user.
+    // Don't let CHARSET negotiation override an explicit legacy encoding chosen by the user, and
+    // don't tell the server (through MTTS) that UTF-8 is fine: it would be read as that encoding.
     if !matches!(opts.encoding, Encoding::Auto | Encoding::Utf8) {
         opts.telnet.charsets.clear();
+        opts.telnet.mtts &= !mtts::UTF8;
     }
     tokio::spawn(async move {
         let error = run(opts, cmd_rx, &event_tx).await.err();
@@ -134,6 +136,8 @@ struct Session<'a> {
     lines: LineSplitter,
     encoding: Encoding,
     events: &'a mpsc::UnboundedSender<SessionEvent>,
+    /// Why the connection can't go on, once it can't.
+    fatal: Option<String>,
 }
 
 impl Session<'_> {
@@ -141,8 +145,25 @@ impl Session<'_> {
         let _ = self.events.send(event);
     }
 
+    /// Handles bytes from the world. The telnet parser inflates only so much at a time: while
+    /// `self.telnet.has_pending()`, call this again with nothing for the next part.
     fn on_data(&mut self, data: &[u8]) {
-        for event in self.telnet.feed(data) {
+        let events = self.telnet.feed(data);
+        self.handle(events, true);
+    }
+
+    /// Everything the telnet parser is holding back, at once.
+    fn drain(&mut self) {
+        while self.telnet.has_pending() {
+            self.on_data(&[]);
+        }
+    }
+
+    /// Handles the telnet parser's events. `live` is false for what a bouncer replays: its text
+    /// and messages are shown, but the state of a connection that's over (echo off for a
+    /// password, a charset) isn't this one's.
+    fn handle(&mut self, events: Vec<TelnetEvent>, live: bool) {
+        for event in events {
             match event {
                 TelnetEvent::Data(bytes) => {
                     for line in self.lines.push(&bytes) {
@@ -156,6 +177,8 @@ impl Session<'_> {
                 }
                 TelnetEvent::Gmcp { package, data } => self.emit(SessionEvent::Gmcp { package, data }),
                 TelnetEvent::Mssp(vars) => self.emit(SessionEvent::Mssp(vars)),
+                TelnetEvent::ServerEcho(_) | TelnetEvent::CharsetChanged(_) | TelnetEvent::CompressionStarted | TelnetEvent::CompressionEnded | TelnetEvent::CompressionError(_)
+                    if !live => {}
                 TelnetEvent::ServerEcho(on) => self.emit(SessionEvent::ServerEcho(on)),
                 TelnetEvent::CharsetChanged(name) => match Encoding::from_name(&name) {
                     Some(encoding) => {
@@ -166,9 +189,12 @@ impl Session<'_> {
                 },
                 TelnetEvent::CompressionStarted => self.emit(SessionEvent::Compression(true)),
                 TelnetEvent::CompressionEnded => self.emit(SessionEvent::Compression(false)),
+                // The server goes on compressing until it reads the refusal, and where that
+                // happens in the stream can't be known: nothing after this can be read, so the
+                // connection ends here rather than showing the rest as garbage.
                 TelnetEvent::CompressionError(e) => {
-                    self.emit(SessionEvent::Notice(format!("MCCP decompression failed: {e}")));
                     self.emit(SessionEvent::Compression(false));
+                    self.fatal = Some(format!("MCCP decompression failed: {e}"));
                 }
                 TelnetEvent::OptionChanged { .. } | TelnetEvent::Subnegotiation { .. } => {}
             }
@@ -227,8 +253,13 @@ async fn run(
     let mut bouncer = match &opts.bouncer {
         Some(b) => {
             let wait = opts.connect.timeout.max(Duration::from_secs(30));
+            // The size the window has now, if it has been said, for the bouncer to give the world.
+            let naws = pre_commands.iter().rev().find_map(|c| match c {
+                SessionCommand::WindowSize { width, height } => Some((*width, *height)),
+                _ => None,
+            });
             let open = async {
-                tokio::time::timeout(wait, BouncerLink::open(&mut stream, &opts, b, events))
+                tokio::time::timeout(wait, BouncerLink::open(&mut stream, &opts, b, naws, events))
                     .await
                     .map_err(|_| "the bouncer didn't answer".to_string())?
             };
@@ -249,6 +280,7 @@ async fn run(
         lines: LineSplitter::new(),
         encoding: opts.encoding,
         events,
+        fatal: None,
     };
     for command in pre_commands {
         match command {
@@ -263,8 +295,14 @@ async fn run(
     {
         return Ok(());
     }
-    write_pending(&mut stream, &mut session.telnet, bouncer.as_mut()).await?;
 
+    // Reading and writing go on side by side: a server that has stopped reading mustn't stop
+    // this end from reading (or from being told to disconnect) while what's to be sent waits.
+    let (mut reader, mut writer) = tokio::io::split(stream);
+    let mut out: Vec<u8> = Vec::new();
+    let mut need_flush = false;
+    // When the oldest unsent bytes last got anywhere.
+    let mut write_progress: Option<tokio::time::Instant> = None;
     let mut buf = vec![0u8; 16384];
     let mut partial_shown = false;
 
@@ -272,21 +310,34 @@ async fn run(
         if events.is_closed() {
             break;
         }
+        if let Some(error) = session.fatal.take() {
+            return Err(error);
+        }
+        collect_output(&mut session.telnet, bouncer.as_mut(), &mut out);
+        if out.is_empty() && !need_flush {
+            write_progress = None;
+        } else if write_progress.is_none() {
+            write_progress = Some(tokio::time::Instant::now());
+        }
         let prompt_wait = match opts.prompt_timeout {
             Some(t) if !partial_shown && !session.lines.partial().is_empty() => Some(t),
             _ => None,
         };
+        // Compressed output still to inflate comes before reading more, a part at a time with
+        // the other tasks (whoever takes the events) given a turn in between.
+        let inflating = session.telnet.has_pending();
         tokio::select! {
-            read = stream.read(&mut buf) => match read {
+            read = reader.read(&mut buf), if !inflating => match read {
+                // A TLS server that closes without saying so is still a server that closed.
                 Ok(0) => {
-                    if !partial_shown
-                        && let Some(line) = session.lines.take_prompt()
-                    {
-                        session.emit(SessionEvent::Prompt(session.encoding.decode(&line.bytes)));
-                    }
+                    end_partial(&mut session);
                     if bouncer.is_some() {
                         return Err("the bouncer closed the connection".into());
                     }
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && bouncer.is_none() => {
+                    end_partial(&mut session);
                     break;
                 }
                 Ok(n) => {
@@ -305,15 +356,33 @@ async fn run(
                         partial_shown = false;
                     }
                 }
-                Err(e) => return Err(e.to_string()),
+                // What the server said last (often why it's closing) may have no newline.
+                Err(e) => {
+                    end_partial(&mut session);
+                    return Err(e.to_string());
+                }
             },
+            _ = tokio::task::yield_now(), if inflating => {
+                let before = session.lines.changes();
+                session.on_data(&[]);
+                if session.lines.changes() != before {
+                    partial_shown = false;
+                }
+            }
             command = commands.recv() => match command {
                 None | Some(SessionCommand::Disconnect) => {
                     if let Some(link) = bouncer.as_mut() {
                         link.send(&ClientMsg::Detach { session: link.session });
-                        let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, write_pending(&mut stream, &mut session.telnet, bouncer.as_mut())).await;
+                        collect_output(&mut session.telnet, bouncer.as_mut(), &mut out);
                     }
-                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, stream.shutdown()).await;
+                    let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, async {
+                        if bouncer.is_some() {
+                            let _ = writer.write_all(&out).await;
+                            let _ = writer.flush().await;
+                        }
+                        writer.shutdown().await
+                    })
+                    .await;
                     break;
                 }
                 Some(SessionCommand::Bouncer(request)) if bouncer.is_some() => {
@@ -321,37 +390,50 @@ async fn run(
                 }
                 Some(command) => session.on_command(command),
             },
+            // One step of sending: more of what's waiting, or the flush once it has all gone.
+            wrote = async {
+                if out.is_empty() { writer.flush().await.map(|()| None) } else { writer.write(&out).await.map(Some) }
+            }, if !out.is_empty() || need_flush => match wrote {
+                Ok(Some(0)) => return Err("the connection closed while writing to the server".into()),
+                Ok(Some(n)) => {
+                    out.drain(..n);
+                    need_flush = true;
+                    write_progress = Some(tokio::time::Instant::now());
+                }
+                Ok(None) => need_flush = false,
+                Err(e) => return Err(e.to_string()),
+            },
+            _ = tokio::time::sleep_until(write_progress.unwrap_or_else(tokio::time::Instant::now) + WRITE_TIMEOUT), if write_progress.is_some() => {
+                return Err("timed out writing to the server".into());
+            }
             _ = tokio::time::sleep(prompt_wait.unwrap_or_default()), if prompt_wait.is_some() => {
                 let text = session.encoding.decode_partial(session.lines.partial());
                 session.emit(SessionEvent::PartialLine(text));
                 partial_shown = true;
             }
         }
-        write_pending(&mut stream, &mut session.telnet, bouncer.as_mut()).await?;
     }
     Ok(())
 }
 
-async fn write_pending(stream: &mut Box<dyn Stream>, telnet: &mut Telnet, bouncer: Option<&mut BouncerLink>) -> Result<(), String> {
-    let mut out = telnet.take_output();
-    if let Some(link) = bouncer {
-        // Chunk Frame::Data so it never exceeds MAX_FRAME_LEN.
-        let max_chunk = crate::bouncer::MAX_FRAME_LEN - 5;
-        for chunk in out.chunks(max_chunk) {
-            link.out.extend(Frame::Data { session: link.session, bytes: chunk.to_vec() }.encode());
+/// Ends the text since the last newline as a prompt, when no more is coming. Also when it has
+/// been shown as a partial line: that was provisional, and this is what replaces it.
+fn end_partial(session: &mut Session) {
+    if let Some(line) = session.lines.take_prompt() {
+        session.emit(SessionEvent::Prompt(session.encoding.decode(&line.bytes)));
+    }
+}
+
+/// Moves what's waiting to be sent (through the bouncer, as frames) to the end of `out`.
+fn collect_output(telnet: &mut Telnet, bouncer: Option<&mut BouncerLink>, out: &mut Vec<u8>) {
+    let bytes = telnet.take_output();
+    match bouncer {
+        Some(link) => {
+            link.data(&bytes);
+            out.append(&mut link.out);
         }
-        out = std::mem::take(&mut link.out);
+        None => out.extend_from_slice(&bytes),
     }
-    if !out.is_empty() {
-        tokio::time::timeout(WRITE_TIMEOUT, async {
-            stream.write_all(&out).await?;
-            stream.flush().await
-        })
-        .await
-        .map_err(|_| "timed out writing to the server".to_string())?
-        .map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// The state of a connection through a bouncer, once attached to a session.
@@ -363,6 +445,9 @@ struct BouncerLink {
     next_req: u64,
     /// When the last replayed backlog chunk arrived at the bouncer, while replaying.
     backlog_at: Option<i64>,
+    /// Reads the replayed backlog, apart from the live connection's parser: the negotiation in
+    /// it is history, and mustn't be answered or change what this connection thinks is on.
+    backlog_telnet: Telnet,
 }
 
 /// A gap this long in the replayed backlog gets a timestamp.
@@ -375,6 +460,7 @@ impl BouncerLink {
         stream: &mut Box<dyn Stream>,
         opts: &SessionOptions,
         bouncer: &BouncerOptions,
+        naws: Option<(u16, u16)>,
         events: &mpsc::UnboundedSender<SessionEvent>,
     ) -> Result<Self, String> {
         let mut frames = Deframer::default();
@@ -407,7 +493,7 @@ impl BouncerLink {
                 .collect(),
             client_options: vec![opt::TTYPE, opt::NAWS],
             ttype: vec![t.client_name.to_uppercase(), t.terminal_type.clone(), format!("MTTS {mtts}")],
-            naws: (80, 24),
+            naws: naws.unwrap_or((80, 24)),
         };
         let open = ClientMsg::Open {
             req: 1,
@@ -437,7 +523,16 @@ impl BouncerLink {
                 _ => {}
             }
         };
-        Ok(Self { session: info.session, frames, out: Vec::new(), next_req: 2, backlog_at: None })
+        // The bouncer inflates what it keeps, so the backlog is never compressed.
+        let backlog_telnet = Telnet::new(TelnetConfig { enable_mccp2: false, ..opts.telnet.clone() });
+        Ok(Self { session: info.session, frames, out: Vec::new(), next_req: 2, backlog_at: None, backlog_telnet })
+    }
+
+    /// Queues bytes for the world, in frames no longer than the bouncer takes.
+    fn data(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(crate::bouncer::MAX_FRAME_LEN - 5) {
+            self.out.extend(Frame::Data { session: self.session, bytes: chunk.to_vec() }.encode());
+        }
     }
 
     fn send(&mut self, msg: &ClientMsg) {
@@ -460,7 +555,10 @@ impl BouncerLink {
         self.frames.push(data);
         while let Some(frame) = self.frames.next()? {
             match frame {
-                Frame::Data { session: id, bytes } if id == self.session => session.on_data(&bytes),
+                Frame::Data { session: id, bytes } if id == self.session => {
+                    session.on_data(&bytes);
+                    session.drain();
+                }
                 Frame::Backlog { session: id, ts_ms, bytes } if id == self.session => {
                     match self.backlog_at {
                         None => session.emit(SessionEvent::Notice(format!("Bouncer: what arrived while you were away, from {}:", time(ts_ms)))),
@@ -469,15 +567,9 @@ impl BouncerLink {
                     }
                     self.backlog_at = Some(ts_ms);
                     // Historical backlog may contain telnet negotiations; never send replies back to the live world.
-                    let saved_out = session.telnet.take_output();
-                    session.on_data(&bytes);
-                    let _ = session.telnet.take_output();
-                    if !saved_out.is_empty() {
-                        let max_chunk = crate::bouncer::MAX_FRAME_LEN - 5;
-                        for chunk in saved_out.chunks(max_chunk) {
-                            self.out.extend(Frame::Data { session: self.session, bytes: chunk.to_vec() }.encode());
-                        }
-                    }
+                    let events = self.backlog_telnet.feed(&bytes);
+                    let _ = self.backlog_telnet.take_output();
+                    session.handle(events, false);
                 }
                 Frame::Data { .. } | Frame::Backlog { .. } => {}
                 Frame::Control(json) => {

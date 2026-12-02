@@ -77,7 +77,104 @@ async fn full_session() {
     handle.send_line("quit");
 
     server.await.unwrap();
+    // The partial line was provisional: when the server closes, it's what the line was.
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Prompt("HP> ".into()));
     assert_eq!(next_event(&mut rx).await, SessionEvent::Disconnected { error: None });
+}
+
+/// A stream that stops being zlib can't be read from there on: the session ends, rather than
+/// showing what the server goes on compressing as text.
+#[tokio::test]
+async fn a_broken_compressed_stream_ends_the_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&[IAC, WILL, opt::MCCP2]).await.unwrap();
+        read_until(&mut sock, &[IAC, DO, opt::MCCP2]).await;
+        sock.write_all(b"fine\r\n").await.unwrap();
+        sock.write_all(&[IAC, SB, opt::MCCP2, IAC, SE]).await.unwrap();
+        sock.write_all(b"this is not zlib\r\nnor is this\r\n").await.unwrap();
+        // Until the client hangs up.
+        let mut buf = [0u8; 256];
+        while sock.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+    });
+
+    let (_handle, mut rx) = spawn_session(SessionOptions::new(ConnectOptions::new("127.0.0.1", port)));
+    let mut seen = Vec::new();
+    let error = loop {
+        match next_event(&mut rx).await {
+            SessionEvent::Disconnected { error } => break error,
+            other => seen.push(other),
+        }
+    };
+    assert!(error.is_some_and(|e| e.contains("MCCP")));
+    assert!(seen.contains(&SessionEvent::Line("fine".into())));
+    assert!(!seen.iter().any(|e| matches!(e, SessionEvent::Line(text) if text.contains("zlib") || text.contains("nor"))), "{seen:?}");
+    server.await.unwrap();
+}
+
+/// Output that compresses very well is inflated a part at a time, and all of it arrives.
+#[tokio::test]
+async fn very_compressible_output_all_arrives() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    const LINES: usize = 40_000;
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&[IAC, WILL, opt::MCCP2]).await.unwrap();
+        read_until(&mut sock, &[IAC, DO, opt::MCCP2]).await;
+        let mut text = Vec::new();
+        for _ in 0..LINES {
+            text.extend_from_slice(format!("{:<158}\r\n", "x").as_bytes());
+        }
+        text.extend_from_slice(b"done\r\n");
+        let mut out = vec![IAC, SB, opt::MCCP2, IAC, SE];
+        let mut z = Compress::new(Compression::default(), true);
+        let mut compressed = Vec::with_capacity(text.len());
+        z.compress_vec(&text, &mut compressed, FlushCompress::Sync).unwrap();
+        out.extend_from_slice(&compressed);
+        sock.write_all(&out).await.unwrap();
+        read_until(&mut sock, b"quit\r\n").await;
+    });
+
+    let (handle, mut rx) = spawn_session(SessionOptions::new(ConnectOptions::new("127.0.0.1", port)));
+    let mut lines = 0;
+    loop {
+        match next_event(&mut rx).await {
+            SessionEvent::Line(text) if text == "done" => break,
+            SessionEvent::Line(_) => lines += 1,
+            SessionEvent::Disconnected { error } => panic!("disconnected: {error:?}"),
+            SessionEvent::Notice(text) => panic!("{text}"),
+            _ => {}
+        }
+    }
+    assert_eq!(lines, LINES);
+    handle.send_line("quit");
+    server.await.unwrap();
+}
+
+/// A server that drops the connection may have said why without a newline.
+#[tokio::test]
+async fn text_without_a_newline_is_kept_when_the_connection_is_reset() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(b"Too many connections").await.unwrap();
+        // Wait for the client to have read it, then reset rather than close.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        #[allow(deprecated)]
+        sock.set_linger(Some(Duration::ZERO)).unwrap();
+    });
+
+    let mut opts = SessionOptions::new(ConnectOptions::new("127.0.0.1", port));
+    opts.prompt_timeout = None;
+    let (_handle, mut rx) = spawn_session(opts);
+    assert!(matches!(next_event(&mut rx).await, SessionEvent::Connected { .. }));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Prompt("Too many connections".into()));
+    assert!(matches!(next_event(&mut rx).await, SessionEvent::Disconnected { .. }));
+    server.await.unwrap();
 }
 
 #[tokio::test]
@@ -116,4 +213,29 @@ async fn the_same_prompt_is_shown_again() {
     assert_eq!(next_event(&mut rx).await, SessionEvent::PartialLine("> ".into()));
     handle.send_line("quit");
     server.await.unwrap();
+}
+
+/// A server that has stopped reading holds up what's sent to it, not the rest of the session.
+#[tokio::test]
+async fn a_server_that_is_not_reading_does_not_stall_the_session() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        // Never reads. Says something once the client has more queued than the socket takes.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        sock.write_all(b"still here\r\n").await.unwrap();
+        tokio::time::sleep(Duration::from_secs(3)).await;
+    });
+
+    let (handle, mut rx) = spawn_session(SessionOptions::new(ConnectOptions::new("127.0.0.1", port)));
+    assert!(matches!(next_event(&mut rx).await, SessionEvent::Connected { .. }));
+    let line = "x".repeat(64 * 1024);
+    for _ in 0..512 {
+        handle.send_line(line.clone());
+    }
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Line("still here".into()));
+    handle.disconnect();
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Disconnected { error: None });
+    server.abort();
 }

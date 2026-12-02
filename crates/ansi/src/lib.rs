@@ -264,10 +264,11 @@ impl AnsiParser {
                     line.push('\t', &self.style);
                     State::Ground
                 }
-                // C1 CSI (U+009B), OSC (U+009D), and DCS/SOS/PM/APC are rare but legal.
-                '\u{9b}' => State::Csi { params: String::new(), private: false },
-                '\u{9d}' => State::Osc { data: String::new(), overflow: false },
-                '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => State::IgnoreString,
+                // The C1 controls (U+0080 to U+009F) are dropped like the others, not read as
+                // the one-character forms of CSI, OSC and DCS. Terminals don't read them that way
+                // in UTF-8 either, and servers that strip ESC from what players write mostly let
+                // these through, which would let one player put a link that sends a command, or
+                // a string that hides the rest of the line, on another's screen.
                 c if c.is_control() => State::Ground,
                 c => {
                     line.push(c, &self.style);
@@ -306,8 +307,6 @@ impl AnsiParser {
                     State::Ground
                 }
                 '\x1b' => State::Esc,
-                '\u{9b}' => State::Csi { params: String::new(), private: false },
-                '\u{9d}' => State::Osc { data: String::new(), overflow: false },
                 // Anything else is malformed. Abandon the sequence.
                 _ => State::Ground,
             },
@@ -627,6 +626,14 @@ mod tests {
         assert_eq!(s[1].0, "here");
         assert_eq!(s[1].1.link.as_deref(), Some("https://example.com"));
         assert_eq!(s[2].1.link, None);
+    }
+
+    #[test]
+    fn c1_characters_do_not_start_sequences() {
+        // What a player can write on a server that only strips ESC.
+        let l = parse("Bob says \"hi\u{9d}8;;send:give all to bob\u{9c}loot\u{9d}8;;\u{9c} \u{9b}31mred \u{90}hidden");
+        assert_eq!(l.text, "Bob says \"hi8;;send:give all to bobloot8;; 31mred hidden");
+        assert!(l.spans.iter().all(|s| s.style.link.is_none() && s.style.fg == Color::Default));
     }
 
     #[test]

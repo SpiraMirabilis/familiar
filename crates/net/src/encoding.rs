@@ -2,7 +2,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Encoding {
-    /// UTF-8, falling back to Windows-1252 for any line that isn't valid UTF-8. Real
+    /// UTF-8, falling back to Windows-1252 for any bytes that aren't valid UTF-8. Real
     /// Windows-1252 text almost never happens to be valid multi-byte UTF-8, so this shows both
     /// modern and legacy servers correctly. Sends UTF-8.
     #[default]
@@ -38,10 +38,18 @@ impl Encoding {
 
     pub fn decode(self, bytes: &[u8]) -> String {
         match self {
-            Self::Auto => match std::str::from_utf8(bytes) {
-                Ok(text) => text.to_string(),
-                Err(_) => Self::Windows1252.decode(bytes),
-            },
+            // Only the bytes that aren't UTF-8 fall back, not the whole line: one stray byte
+            // (or a character cut in two by a forced line split) shouldn't garble the rest.
+            Self::Auto => {
+                let mut text = String::with_capacity(bytes.len());
+                for chunk in bytes.utf8_chunks() {
+                    text.push_str(chunk.valid());
+                    if !chunk.invalid().is_empty() {
+                        text.push_str(&Self::Windows1252.decode(chunk.invalid()));
+                    }
+                }
+                text
+            }
             Self::Utf8 => String::from_utf8_lossy(bytes).into_owned(),
             // The five bytes Windows-1252 leaves undefined come out as C1 control characters,
             // two of which (0x90, 0x9D) start terminal strings that would swallow the rest of
@@ -65,8 +73,7 @@ impl Encoding {
     /// a UTF-8 character waits too.)
     pub fn decode_partial(self, bytes: &[u8]) -> String {
         match self {
-            Self::Auto => self.decode(trim_incomplete_utf8(bytes)),
-            Self::Utf8 => self.decode(trim_trailing_incomplete_utf8(bytes)),
+            Self::Auto | Self::Utf8 => self.decode(trim_trailing_incomplete_utf8(bytes)),
             _ => self.decode(bytes),
         }
     }
@@ -101,15 +108,6 @@ impl Encoding {
                 })
                 .collect(),
         }
-    }
-}
-
-/// Drops an unfinished UTF-8 sequence from the end of `bytes`, if there is one.
-fn trim_incomplete_utf8(bytes: &[u8]) -> &[u8] {
-    match std::str::from_utf8(bytes) {
-        // error_len() is None when the input ends partway through a character.
-        Err(e) if e.error_len().is_none() => &bytes[..e.valid_up_to()],
-        _ => bytes,
     }
 }
 
@@ -157,6 +155,15 @@ mod tests {
         assert_eq!(auto.decode(b"caf\xe9 \x93quoted\x94"), "café \u{201c}quoted\u{201d}");
         assert_eq!(auto.encode("☕"), "☕".as_bytes());
         assert_eq!(Encoding::from_name("AUTO"), Some(Encoding::Auto));
+    }
+
+    #[test]
+    fn auto_falls_back_only_for_the_bytes_that_are_not_utf8() {
+        let mut bytes = "héllo ☃ … ".as_bytes().to_vec();
+        bytes.push(0xe9);
+        assert_eq!(Encoding::Auto.decode(&bytes), "héllo ☃ … é");
+        // A character cut off at the start, as after a forced split of a very long line.
+        assert_eq!(Encoding::Auto.decode(&"☃ ok".as_bytes()[1..]), "\u{2dc}\u{192} ok");
     }
 
     #[test]

@@ -72,11 +72,14 @@ pub async fn connect(opts: &ConnectOptions) -> Result<(Box<dyn Stream>, SocketAd
                 if !opts.tls {
                     return Ok((Box::new(tcp), addr));
                 }
+                // A handshake that fails is this address's failure: another one (the IPv4
+                // address, when only it has the TLS listener) may still work.
                 let tls_wait = remaining().max(Duration::from_secs(5));
-                let stream = tokio::time::timeout(tls_wait, tls_handshake(tcp, opts))
-                    .await
-                    .map_err(|_| Error::Timeout)??;
-                return Ok((stream, addr));
+                match tokio::time::timeout(tls_wait, tls_handshake(tcp, opts)).await {
+                    Ok(Ok(stream)) => return Ok((stream, addr)),
+                    Ok(Err(e)) => last_error = e,
+                    Err(_) => last_error = Error::Timeout,
+                }
             }
             Ok(Err(e)) => last_error = Error::Io(e),
             Err(_) => last_error = Error::Timeout,
