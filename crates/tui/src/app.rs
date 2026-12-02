@@ -672,6 +672,7 @@ impl App {
                 crate::theme::set_terminal_colors(self.config.settings.terminal_colors);
                 self.keymap = Keymap::new(&self.config.settings, Platform::Terminal);
                 for idx in 0..self.sessions.len() {
+                    self.sessions[idx].set_history_completion(self.config.settings.terminal_history_completion);
                     let out = self.sessions[idx].engine.reload(&self.config);
                     self.apply(idx, out);
                 }

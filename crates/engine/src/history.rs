@@ -46,6 +46,10 @@ impl History {
         &self.entries
     }
 
+    pub fn max_entries(&self) -> usize {
+        self.max
+    }
+
     pub fn is_browsing(&self) -> bool {
         self.cursor.is_some()
     }

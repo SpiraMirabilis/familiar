@@ -184,7 +184,7 @@ internal sealed class PuppetView : UserControl
         this.session = session;
         var settings = AppState.Settings;
         Output = new OutputView(buffer, session.Font);
-        Input = new InputBox(session.Font, settings.Int("input_history_size"), settings.Bool("spellcheck")) { Margin = new Thickness(0, 8, 0, 0) };
+        Input = new InputBox(session.Font, settings.Int("input_history_size"), settings.Bool("spellcheck"), settings.Bool("history_completion")) { Margin = new Thickness(0, 8, 0, 0) };
         var card = new Border { CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1), BorderBrush = Form.Brush("CardStrokeColorDefaultBrush"), Background = new SolidColorBrush(AppState.Background), Child = Output };
         var root = new Grid { Padding = new Thickness(8) };
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -208,6 +208,7 @@ internal sealed class PuppetView : UserControl
         {
             Output.Font = session.Font;
             Input.Font = session.Font;
+            Input.HistoryCompletion = AppState.Settings.Bool("history_completion");
         };
         session.Changed += onChanged;
     }

@@ -192,7 +192,8 @@ impl AppState {
 pub fn css(palette: &Palette, config: &Config, renames: &[(String, String)]) -> String {
     let mut css = format!(
         "textview.mu-output, textview.mu-output > text {{ background-color: {bg}; color: {fg}; }}\n\
-         textview.mu-output, textview.mu-input {{ {font} }}\n",
+         textview.mu-output, textview.mu-input {{ {font} }}\n\
+         textview.mu-input label.mu-ghost {{ opacity: 0.45; }}\n",
         bg = palette.background.to_hex(),
         fg = palette.foreground.to_hex(),
         font = font_css(&config.settings.font),

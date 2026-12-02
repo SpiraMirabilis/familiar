@@ -101,6 +101,7 @@ pub struct SessionView {
 impl SessionView {
     pub fn new(state: Rc<AppState>, world: World, character: Option<Character>) -> Rc<Self> {
         let font_class = crate::app::world_class(&world.name);
+        let history_key = if world.name.is_empty() { format!("{}:{}", world.host, world.port) } else { world.name.clone() };
         let (mut engine, notices) = Engine::new(&state.config.borrow(), world, character);
         engine.set_webviews_supported(cfg!(feature = "webview"));
         engine.set_agents_supported(cfg!(feature = "agents"));
@@ -108,7 +109,12 @@ impl SessionView {
         let id = state.agents.new_id();
         let settings = state.config.borrow().settings.clone();
         let output = OutputView::new(Palette::default(), settings.scrollback_lines);
-        let input = InputView::new(settings.input_history_size, settings.spellcheck);
+        let input = InputView::new(
+            settings.input_history_size,
+            settings.spellcheck,
+            settings.history_completion,
+            Some(familiar_config::history_path(&history_key)),
+        );
         output.view.add_css_class(&font_class);
         input.view.add_css_class(&font_class);
 
@@ -329,10 +335,18 @@ impl SessionView {
     /// This tab's world has a new name in the config.
     pub fn rename_world(&self, name: &str) {
         self.engine.borrow_mut().rename_world(name);
+        self.input.set_history_path(familiar_config::history_path(name));
     }
 
     pub fn reload(self: &Rc<Self>) {
-        let out = self.engine.borrow_mut().reload(&self.state.config.borrow());
+        let config = self.state.config.borrow();
+        let history_completion = config.settings.history_completion;
+        let out = self.engine.borrow_mut().reload(&config);
+        drop(config);
+        self.input.set_history_completion(history_completion);
+        for (puppet, _) in self.puppets.borrow().values() {
+            puppet.input.set_history_completion(history_completion);
+        }
         self.apply(out);
     }
 

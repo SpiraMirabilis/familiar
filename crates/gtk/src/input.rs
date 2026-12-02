@@ -1,7 +1,8 @@
 //! The command input: a multi-line TextView with history, plus a password entry that replaces
 //! it while the server has echo turned on.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gtk::gdk;
@@ -13,18 +14,26 @@ pub struct InputView {
     pub root: gtk::Stack,
     /// A GtkSourceView (with no source features on) so libspelling can check it.
     pub view: sourceview5::View,
+    /// Inline grey ghost text for history autosuggestions, overlaid on `view`.
+    ghost: gtk::Label,
     /// Keeps spellchecking running for as long as the input exists.
     #[cfg(feature = "spelling")]
     _spelling: Option<libspelling::TextBufferAdapter>,
     password: gtk::PasswordEntry,
     history: RefCell<History>,
+    history_path: RefCell<Option<PathBuf>>,
+    history_completion: Cell<bool>,
+    /// True while the buffer holds a recalled history entry not edited since.
+    recalled: Cell<bool>,
+    /// True while updating the buffer programmatically (Up/Down recall).
+    updating: Cell<bool>,
     on_submit: RefCell<Option<Box<dyn Fn(String, bool)>>>,
     on_page: RefCell<Option<Box<dyn Fn(bool)>>>,
     on_key: RefCell<Option<Box<dyn Fn(&KeyChord) -> bool>>>,
 }
 
 impl InputView {
-    pub fn new(history_size: usize, spellcheck: bool) -> Rc<Self> {
+    pub fn new(history_size: usize, spellcheck: bool, history_completion: bool, history_path: Option<PathBuf>) -> Rc<Self> {
         let buffer = sourceview5::Buffer::new(None);
         crate::code_editor::follow_dark_mode(&buffer);
         // Underline misspellings; right-click a word for suggestions.
@@ -47,6 +56,16 @@ impl InputView {
             .monospace(true)
             .css_classes(["mu-input"])
             .build();
+        let ghost = gtk::Label::builder()
+            .xalign(0.0)
+            .ellipsize(gtk::pango::EllipsizeMode::End)
+            .can_target(false)
+            .focusable(false)
+            .selectable(false)
+            .visible(false)
+            .css_classes(["mu-ghost"])
+            .build();
+        view.add_overlay(&ghost, 0, 0);
         let scrolled = gtk::ScrolledWindow::builder()
             .child(&view)
             .hscrollbar_policy(gtk::PolicyType::Never)
@@ -71,18 +90,28 @@ impl InputView {
         root.add_named(&scrolled, Some("text"));
         root.add_named(&password, Some("password"));
 
+        let history = match (&history_path, history_completion) {
+            (Some(path), true) => History::load(path, history_size),
+            _ => History::new(history_size),
+        };
         let this = Rc::new(Self {
             root,
             view,
+            ghost,
             #[cfg(feature = "spelling")]
             _spelling: spelling,
             password,
-            history: RefCell::new(History::new(history_size)),
+            history: RefCell::new(history),
+            history_path: RefCell::new(history_path),
+            history_completion: Cell::new(history_completion),
+            recalled: Cell::new(false),
+            updating: Cell::new(false),
             on_submit: RefCell::default(),
             on_page: RefCell::default(),
             on_key: RefCell::default(),
         });
         this.setup_keys();
+        this.setup_ghost();
 
         let weak = Rc::downgrade(&this);
         this.password.connect_activate(move |entry| {
@@ -94,6 +123,27 @@ impl InputView {
             }
         });
         this
+    }
+
+    pub fn set_history_completion(self: &Rc<Self>, enabled: bool) {
+        if self.history_completion.get() == enabled {
+            return;
+        }
+        self.history_completion.set(enabled);
+        self.history.borrow_mut().reset();
+        self.recalled.set(false);
+        if enabled
+            && self.history.borrow().entries().is_empty()
+            && let Some(path) = self.history_path.borrow().as_ref()
+        {
+            let max = self.history.borrow().max_entries();
+            *self.history.borrow_mut() = History::load(path, max);
+        }
+        self.update_ghost();
+    }
+
+    pub fn set_history_path(&self, path: PathBuf) {
+        *self.history_path.borrow_mut() = Some(path);
     }
 
     /// `f(text, secret)` is called when the user presses Enter. `secret` is true for password
@@ -151,6 +201,14 @@ impl InputView {
         buffer.place_cursor(&buffer.end_iter());
     }
 
+    fn set_recalled_text(self: &Rc<Self>, text: &str, browsing: bool) {
+        self.updating.set(true);
+        self.set_text(text);
+        self.updating.set(false);
+        self.recalled.set(browsing);
+        self.update_ghost();
+    }
+
     /// What was sent, oldest first.
     pub fn history(&self) -> Vec<String> {
         self.history.borrow().entries().to_vec()
@@ -167,10 +225,104 @@ impl InputView {
         (cursor.line(), buffer.line_count())
     }
 
+    fn history_suggestion(&self) -> Option<String> {
+        if !self.history_completion.get() || self.recalled.get() {
+            return None;
+        }
+        let buffer = self.view.buffer();
+        if buffer.has_selection() {
+            return None;
+        }
+        let end = buffer.end_iter();
+        if buffer.iter_at_mark(&buffer.get_insert()) != end {
+            return None;
+        }
+        let text = self.text();
+        if text.is_empty() || text.ends_with('\n') {
+            return None;
+        }
+        self.history.borrow().suggest(&text).map(str::to_string)
+    }
+
+    fn accept_history_suggestion(self: &Rc<Self>) -> bool {
+        let Some(suffix) = self.history_suggestion() else { return false };
+        let full = format!("{}{}", self.text(), suffix);
+        self.set_text(&full);
+        true
+    }
+
+    fn setup_ghost(self: &Rc<Self>) {
+        let buffer = self.view.buffer();
+        let weak = Rc::downgrade(self);
+        buffer.connect_changed(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            if !this.updating.get() {
+                this.history.borrow_mut().reset();
+                this.recalled.set(false);
+            }
+            this.update_ghost();
+        });
+        let weak = Rc::downgrade(self);
+        buffer.connect_cursor_position_notify(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            this.update_ghost();
+        });
+        let weak = Rc::downgrade(self);
+        buffer.connect_has_selection_notify(move |_| {
+            let Some(this) = weak.upgrade() else { return };
+            this.update_ghost();
+        });
+    }
+
+    fn update_ghost(self: &Rc<Self>) {
+        let Some(suggestion) = self.history_suggestion() else {
+            self.ghost.set_visible(false);
+            return;
+        };
+        let display = match suggestion.split_once('\n') {
+            Some((first, _)) => format!("{first}…"),
+            None => suggestion,
+        };
+        self.ghost.set_text(&display);
+        let weak = Rc::downgrade(self);
+        glib::idle_add_local_once(move || {
+            let Some(this) = weak.upgrade() else { return };
+            this.position_ghost();
+        });
+    }
+
+    fn position_ghost(&self) {
+        if self.history_suggestion().is_none() {
+            self.ghost.set_visible(false);
+            return;
+        }
+        let buffer = self.view.buffer();
+        let end = buffer.end_iter();
+        let loc = self.view.iter_location(&end);
+        let (wx, _) = self.view.buffer_to_window_coords(gtk::TextWindowType::Widget, loc.x(), loc.y());
+        let avail = (self.view.width() - self.view.right_margin() - wx).max(0);
+        if avail <= 0 {
+            self.ghost.set_visible(false);
+            return;
+        }
+        self.ghost.set_size_request(avail, loc.height());
+        self.view.move_overlay(&self.ghost, loc.x(), loc.y());
+        self.ghost.set_visible(true);
+    }
+
     fn submit(&self) {
         let text = self.text();
+        self.ghost.set_visible(false);
         self.view.buffer().set_text("");
-        self.history.borrow_mut().push(&text);
+        {
+            let mut history = self.history.borrow_mut();
+            history.push(&text);
+            if self.history_completion.get()
+                && let Some(path) = self.history_path.borrow().as_ref()
+            {
+                let _ = history.save(path);
+            }
+        }
         if let Some(f) = self.on_submit.borrow().as_ref() {
             f(text, false);
         }
@@ -190,15 +342,24 @@ impl InputView {
             }
             let shift = state.contains(gdk::ModifierType::SHIFT_MASK);
             let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
+            let alt = state.contains(gdk::ModifierType::ALT_MASK);
             match key {
                 gdk::Key::Return | gdk::Key::KP_Enter if !shift => {
                     this.submit();
                     glib::Propagation::Stop
                 }
+                gdk::Key::Tab if !shift && !ctrl && !alt && this.accept_history_suggestion() => {
+                    glib::Propagation::Stop
+                }
                 gdk::Key::Up if ctrl || this.cursor_line().0 == 0 => {
                     let current = this.text();
-                    if let Some(text) = this.history.borrow_mut().older(&current) {
-                        this.set_text(&text);
+                    let next = {
+                        let mut h = this.history.borrow_mut();
+                        if this.history_completion.get() { h.older_matching(&current) } else { h.older(&current) }
+                    };
+                    if let Some(text) = next {
+                        let browsing = this.history.borrow().is_browsing();
+                        this.set_recalled_text(&text, browsing);
                     }
                     glib::Propagation::Stop
                 }
@@ -207,8 +368,13 @@ impl InputView {
                     line == count - 1
                 } =>
                 {
-                    if let Some(text) = this.history.borrow_mut().newer() {
-                        this.set_text(&text);
+                    let next = {
+                        let mut h = this.history.borrow_mut();
+                        if this.history_completion.get() { h.newer_matching() } else { h.newer() }
+                    };
+                    if let Some(text) = next {
+                        let browsing = this.history.borrow().is_browsing();
+                        this.set_recalled_text(&text, browsing);
                     }
                     glib::Propagation::Stop
                 }
@@ -220,6 +386,7 @@ impl InputView {
                 }
                 gdk::Key::Escape => {
                     this.history.borrow_mut().reset();
+                    this.recalled.set(false);
                     this.view.buffer().set_text("");
                     glib::Propagation::Stop
                 }

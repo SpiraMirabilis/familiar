@@ -22,7 +22,7 @@ impl PuppetView {
         on_link: impl Fn(&str) + 'static,
     ) -> Rc<Self> {
         let output = OutputView::new(Palette::default(), settings.scrollback_lines);
-        let input = InputView::new(settings.input_history_size, settings.spellcheck);
+        let input = InputView::new(settings.input_history_size, settings.spellcheck, settings.history_completion, None);
         let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
         root.append(&output.scrolled);
         root.append(&gtk::Separator::new(gtk::Orientation::Horizontal));

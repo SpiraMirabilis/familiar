@@ -450,6 +450,8 @@ struct PreferencesView: View {
                 Toggle("Show what I send in the output", isOn: flag("local_echo"))
                 Toggle("Check spelling as I type", isOn: flag("spellcheck"))
                 TextField("Commands to remember", value: number("input_history_size"), format: .number.grouping(.never))
+                Toggle("History completion", isOn: flag("history_completion"))
+                    .help("Suggest matching commands in grey (Tab to complete), filter Up/Down by what you typed, and remember history across sessions")
             }
             Section("Output") {
                 Toggle("Show pictures under links to images", isOn: flag("inline_images"))

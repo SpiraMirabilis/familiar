@@ -36,6 +36,7 @@ internal sealed class SettingsPage : UserControl
         Card("", "Show what I send in the output", null, Toggle("local_echo"));
         Card("", "Check spelling as I type", null, Toggle("spellcheck"));
         Card("", "Commands to remember", "For going back through what you typed with the Up key.", Number("input_history_size", 1, 100000, 100));
+        Card("\uE945", "History completion", "Suggest matching commands in grey (Tab to complete), filter Up/Down by what you typed, and remember history across sessions.", Toggle("history_completion"));
 
         Section("Output");
         Card("", "Show pictures under links to images", "Fetching a picture someone posted tells that site your IP address.", Toggle("inline_images"));

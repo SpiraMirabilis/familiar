@@ -98,6 +98,12 @@ pub struct Settings {
     pub speak_output: bool,
     /// Underline misspellings in the input.
     pub spellcheck: bool,
+    /// Desktop apps: shell-style history autosuggestions (grey ghost text completed with Tab),
+    /// prefix-filtered Up/Down scrolling, and per-world history kept between runs. Off by default.
+    pub history_completion: bool,
+    /// Terminal client: shell-style history autosuggestions, prefix-filtered Up/Down scrolling,
+    /// and per-world history kept between runs. On by default.
+    pub terminal_history_completion: bool,
     /// Terminal client: draw the 16 basic colours with the terminal's own theme instead of the
     /// standard ones. Themes often change them a lot (a pastel "red"), which misrepresents
     /// what a server meant, so this is off by default.
@@ -290,6 +296,8 @@ impl Default for Settings {
             inline_images: false,
             speak_output: false,
             spellcheck: true,
+            history_completion: false,
+            terminal_history_completion: true,
             terminal_colors: false,
             editor_in_tab: true,
             editor_in_sidebar: false,

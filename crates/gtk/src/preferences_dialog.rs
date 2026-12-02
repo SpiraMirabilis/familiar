@@ -45,6 +45,11 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
     );
     let spellcheck = switch("Check spelling", "Underline misspellings in the input. Applies to tabs opened from now on.", settings.spellcheck);
     let history = spin("Input history", "Commands remembered per tab. Applies to tabs opened from now on.", 10.0, 100_000.0, 100.0, settings.input_history_size as f64);
+    let history_completion = switch(
+        "History completion",
+        "Suggest matching commands in grey (Tab to complete), filter Up/Down by what you typed, and remember history across sessions.",
+        settings.history_completion,
+    );
     let speak = switch("Speak output", "Read every line that arrives aloud", settings.speak_output);
     let timestamps = switch("Timestamps in logs", "Start each logged line with the time", settings.log_timestamps);
 
@@ -57,6 +62,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
         input.add(&spellcheck);
     }
     input.add(&history);
+    input.add(&history_completion);
     let other = adw::PreferencesGroup::builder().title("Speech and Logs").build();
     other.add(&speak);
     other.add(&timestamps);
@@ -74,7 +80,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
 
     let apply: Rc<dyn Fn()> = {
         let dialog = dialog.downgrade();
-        let (font, local_echo, inline_images, scrollback, prompt_timeout, spellcheck, history, speak, timestamps) = (
+        let (font, local_echo, inline_images, scrollback, prompt_timeout, spellcheck, history, history_completion, speak, timestamps) = (
             font.clone(),
             local_echo.clone(),
             inline_images.clone(),
@@ -82,6 +88,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
             prompt_timeout.clone(),
             spellcheck.clone(),
             history.clone(),
+            history_completion.clone(),
             speak.clone(),
             timestamps.clone(),
         );
@@ -97,6 +104,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
                 inline_images: inline_images.is_active(),
                 speak_output: speak.is_active(),
                 spellcheck: spellcheck.is_active(),
+                history_completion: history_completion.is_active(),
                 // The shortcuts are on their own page; the rest only concerns the terminal client.
                 ..state.config.borrow().settings.clone()
             };
@@ -118,7 +126,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
         let apply = apply.clone();
         font.connect_changed(move || apply());
     }
-    for row in [&local_echo, &inline_images, &spellcheck, &speak, &timestamps] {
+    for row in [&local_echo, &inline_images, &spellcheck, &history_completion, &speak, &timestamps] {
         let apply = apply.clone();
         row.connect_active_notify(move |_| apply());
     }

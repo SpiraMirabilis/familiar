@@ -67,11 +67,29 @@ struct History {
 
     init(limit: Int) { self.limit = max(limit, 1) }
 
+    var isBrowsing: Bool { position != nil }
+
+    mutating func load(_ lines: [String]) {
+        for line in lines { push(line) }
+    }
+
     mutating func push(_ line: String) {
         position = nil
-        guard !line.isEmpty, entries.last != line else { return }
+        draft = ""
+        guard !line.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, entries.last != line else { return }
         entries.append(line)
         if entries.count > limit { entries.removeFirst(entries.count - limit) }
+    }
+
+    /// The rest of the most recent entry starting with `prefix` (ASCII case-insensitive).
+    func suggest(prefix: String) -> String? {
+        guard !prefix.isEmpty, position == nil else { return nil }
+        for entry in entries.reversed() {
+            if let rest = Self.stripPrefixCI(entry, prefix), !rest.isEmpty {
+                return rest
+            }
+        }
+        return nil
     }
 
     mutating func older(current: String) -> String? {
@@ -98,14 +116,72 @@ struct History {
         return draft
     }
 
+    mutating func olderMatching(current: String) -> String? {
+        let start = position ?? entries.count
+        let prefix = position == nil ? current : draft
+        let shown = position.map { entries[$0] } ?? current
+        for i in stride(from: start - 1, through: 0, by: -1) {
+            let entry = entries[i]
+            if Self.stripPrefixCI(entry, prefix) != nil, entry != shown, entry != prefix {
+                if position == nil { draft = current }
+                position = i
+                return entry
+            }
+        }
+        return nil
+    }
+
+    mutating func newerMatching() -> String? {
+        guard let p = position else { return nil }
+        let prefix = draft
+        let shown = entries[p]
+        if p + 1 < entries.count {
+            for i in (p + 1)..<entries.count {
+                let entry = entries[i]
+                if Self.stripPrefixCI(entry, prefix) != nil, entry != shown, entry != prefix {
+                    position = i
+                    return entry
+                }
+            }
+        }
+        position = nil
+        return draft
+    }
+
     mutating func reset() { position = nil }
 
     /// Everything remembered, oldest first.
     var all: [String] { entries }
+
+    private static func stripPrefixCI(_ entry: String, _ prefix: String) -> String? {
+        if entry.hasPrefix(prefix) {
+            return String(entry.dropFirst(prefix.count))
+        }
+        let eScalars = entry.unicodeScalars
+        let pScalars = prefix.unicodeScalars
+        var ei = eScalars.startIndex
+        var pi = pScalars.startIndex
+        while pi < pScalars.endIndex {
+            guard ei < eScalars.endIndex else { return nil }
+            let a = eScalars[ei].value
+            let b = pScalars[pi].value
+            let aLow = (a >= 65 && a <= 90) ? a + 32 : a
+            let bLow = (b >= 65 && b <= 90) ? b + 32 : b
+            if aLow != bLow { return nil }
+            ei = eScalars.index(after: ei)
+            pi = pScalars.index(after: pi)
+        }
+        return String(entry[ei...])
+    }
 }
 
 final class InputTextView: NSTextView {
     weak var owner: InputBox?
+    var ghostText: String? {
+        didSet {
+            if oldValue != ghostText { needsDisplay = true }
+        }
+    }
 
     override func keyDown(with event: NSEvent) {
         if owner?.handleKey(event) == true { return }
@@ -114,6 +190,24 @@ final class InputTextView: NSTextView {
 
     // Plain text only, whatever is pasted.
     override func paste(_ sender: Any?) { pasteAsPlainText(sender) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        guard let ghost = ghostText, !ghost.isEmpty,
+              let font = font, let window = window else { return }
+        let len = (string as NSString).length
+        guard len > 0, !string.hasSuffix("\n") else { return }
+        let screenRect = firstRect(forCharacterRange: NSRange(location: len, length: 0), actualRange: nil)
+        let localRect = convert(window.convertFromScreen(screenRect), from: nil)
+        let availWidth = bounds.width - localRect.minX - textContainerInset.width
+        guard availWidth > 0 else { return }
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.placeholderTextColor,
+        ]
+        let rect = NSRect(x: localRect.minX, y: localRect.minY, width: availWidth, height: localRect.height)
+        (ghost as NSString).draw(with: rect, options: [.usesLineFragmentOrigin, .truncatesLastVisibleLine], attributes: attrs)
+    }
 }
 
 /// The input box under an output area: several lines, history, spell checking, and a password
@@ -123,6 +217,10 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     private let scroll = NSScrollView()
     private let password = NSSecureTextField()
     private var history: History
+    private var historyWorld: String?
+    private var _historyCompletion: Bool
+    private var recalled = false
+    private var updating = false
     private var height: NSLayoutConstraint!
 
     /// (text, secret). Secret text is a password: never echoed, logged or kept in history.
@@ -140,9 +238,15 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         }
     }
 
-    init(font: NSFont, historySize: Int, spellcheck: Bool) {
+    init(font: NSFont, historySize: Int, spellcheck: Bool, historyCompletion: Bool = false, historyWorld: String? = nil) {
         self.font = font
+        self.historyWorld = historyWorld
+        self._historyCompletion = historyCompletion
         history = History(limit: historySize)
+        if historyCompletion, let world = historyWorld {
+            let loaded = Core.send("history.load", ["world": .of(world), "limit": .int(historySize)])
+            history.load(loaded["entries"].array.map(\.string))
+        }
         textView = InputTextView(frame: .zero)
         super.init(frame: .zero)
 
@@ -212,6 +316,26 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         set { history.limit = max(newValue, 1) }
     }
 
+    var historyCompletion: Bool {
+        get { _historyCompletion }
+        set {
+            guard newValue != _historyCompletion else { return }
+            _historyCompletion = newValue
+            history.reset()
+            recalled = false
+            if newValue, history.all.isEmpty, let world = historyWorld {
+                let loaded = Core.send("history.load", ["world": .of(world), "limit": .int(history.limit)])
+                history.load(loaded["entries"].array.map(\.string))
+            }
+            updateGhost()
+        }
+    }
+
+    var historyWorldName: String? {
+        get { historyWorld }
+        set { historyWorld = newValue }
+    }
+
     /// What was typed before, oldest first.
     var historyEntries: [String] { history.all }
 
@@ -238,8 +362,50 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         set {
             textView.string = newValue
             textView.setSelectedRange(NSRange(location: (newValue as NSString).length, length: 0))
+            if !updating {
+                history.reset()
+                recalled = false
+            }
             resize()
+            updateGhost()
         }
+    }
+
+    private func setRecalledText(_ value: String, browsing: Bool) {
+        updating = true
+        textView.string = value
+        textView.setSelectedRange(NSRange(location: (value as NSString).length, length: 0))
+        updating = false
+        recalled = browsing
+        resize()
+        updateGhost()
+    }
+
+    private func currentHistorySuggestion() -> String? {
+        guard _historyCompletion, !recalled, !isPassword, !textView.hasMarkedText() else { return nil }
+        let s = textView.string
+        let len = (s as NSString).length
+        let sel = textView.selectedRange()
+        guard len > 0, !s.hasSuffix("\n"), sel.length == 0, sel.location == len else { return nil }
+        return history.suggest(prefix: s)
+    }
+
+    private func updateGhost() {
+        guard let suffix = currentHistorySuggestion() else {
+            textView.ghostText = nil
+            return
+        }
+        if let nl = suffix.firstIndex(of: "\n") {
+            textView.ghostText = String(suffix[..<nl]) + "…"
+        } else {
+            textView.ghostText = suffix
+        }
+    }
+
+    private func acceptHistorySuggestion() -> Bool {
+        guard let suffix = currentHistorySuggestion() else { return false }
+        text = textView.string + suffix
+        return true
     }
 
     /// Types text at the cursor (the user started typing with the output focused).
@@ -262,7 +428,18 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         height.constant = min(used, line * 8) + textView.textContainerInset.height * 2
     }
 
-    func textDidChange(_ notification: Notification) { resize() }
+    func textDidChange(_ notification: Notification) {
+        if !updating {
+            history.reset()
+            recalled = false
+        }
+        resize()
+        updateGhost()
+    }
+
+    func textViewDidChangeSelection(_ notification: Notification) {
+        updateGhost()
+    }
 
     override func layout() {
         super.layout()
@@ -279,6 +456,9 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         let entered = textView.string
         text = ""
         history.push(entered)
+        if _historyCompletion, let world = historyWorld {
+            Core.send("history.save", ["world": .of(world), "entries": .array(history.all.map { .string($0) })])
+        }
         onSubmit?(entered, false)
     }
 
@@ -304,17 +484,22 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             if shift || flags.contains(.option) { return false }
             submit()
             return true
+        case kVK_Tab where !shift && !control && !flags.contains(.option):
+            return acceptHistorySuggestion()
         case kVK_UpArrow where control || cursorLine.0 == 0:
-            if let older = history.older(current: textView.string) { text = older }
+            let next = _historyCompletion ? history.olderMatching(current: textView.string) : history.older(current: textView.string)
+            if let older = next { setRecalledText(older, browsing: history.isBrowsing) }
             return true
         case kVK_DownArrow where control || cursorLine.0 == cursorLine.1 - 1:
-            if let newer = history.newer() { text = newer }
+            let next = _historyCompletion ? history.newerMatching() : history.newer()
+            if let newer = next { setRecalledText(newer, browsing: history.isBrowsing) }
             return true
         case kVK_PageUp, kVK_PageDown:
             onPage?(Int(event.keyCode) == kVK_PageUp)
             return true
         case kVK_Escape:
             history.reset()
+            recalled = false
             text = ""
             return true
         default:

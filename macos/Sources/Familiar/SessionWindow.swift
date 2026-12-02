@@ -276,7 +276,7 @@ final class PuppetWindowController: NSWindowController, NSWindowDelegate {
         self.name = name
         let settings = AppState.shared.settings
         buffer = OutputBuffer(font: session.font, maxLines: settings["scrollback_lines"].int)
-        input = InputBox(font: session.font, historySize: 200, spellcheck: settings["spellcheck"].bool)
+        input = InputBox(font: session.font, historySize: 200, spellcheck: settings["spellcheck"].bool, historyCompletion: settings["history_completion"].bool)
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 960, height: 660), styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
         window.tabbingMode = .preferred
@@ -322,6 +322,10 @@ final class PuppetWindowController: NSWindowController, NSWindowDelegate {
     func setFont(_ font: NSFont) {
         buffer.font = font
         input.font = font
+    }
+
+    func setHistoryCompletion(_ on: Bool) {
+        input.historyCompletion = on
     }
 
     func focus() {

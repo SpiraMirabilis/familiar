@@ -81,9 +81,19 @@ final class Session: ObservableObject {
     /// Opens a window as a tab beside this session's.
     var onOpenTab: ((NSWindow) -> Void)?
 
+    private var historyKey: String {
+        worldName.isEmpty ? "\(info["world"]["host"].string):\(info["world"]["port"].int)" : worldName
+    }
+
     lazy var input: InputBox = {
         let settings = AppState.shared.settings
-        let box = InputBox(font: font, historySize: settings["input_history_size"].int, spellcheck: settings["spellcheck"].bool)
+        let box = InputBox(
+            font: font,
+            historySize: settings["input_history_size"].int,
+            spellcheck: settings["spellcheck"].bool,
+            historyCompletion: settings["history_completion"].bool,
+            historyWorld: historyKey
+        )
         box.onSubmit = { [weak self] text, secret in self?.submit(text, secret: secret) }
         box.onKey = { [weak self] event in self?.runMacro(event) ?? false }
         box.onPage = { [weak self] up in self?.outputView?.scrollPage(up: up) }
@@ -196,8 +206,13 @@ final class Session: ObservableObject {
         input.font = font
         input.spellcheck = settings["spellcheck"].bool
         input.historySize = settings["input_history_size"].int
+        input.historyWorldName = historyKey
+        input.historyCompletion = settings["history_completion"].bool
         outputView?.fontChanged()
-        puppets.values.forEach { $0.setFont(font) }
+        puppets.values.forEach {
+            $0.setFont(font)
+            $0.setHistoryCompletion(settings["history_completion"].bool)
+        }
         onTitleChange?()
     }
 

@@ -758,6 +758,24 @@ impl State {
                 session.engine.set_puppet_open(text(args, "name")?, flag(args, "open"));
                 Ok(Value::Null)
             }
+            "history.load" => {
+                let world = text(args, "world")?;
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(500).max(1) as usize;
+                let history = familiar_engine::History::load(&familiar_config::history_path(world), limit);
+                Ok(json!({ "entries": history.entries() }))
+            }
+            "history.save" => {
+                let world = text(args, "world")?;
+                let entries = args.get("entries").and_then(Value::as_array).ok_or("missing \"entries\"")?;
+                let mut history = familiar_engine::History::new(entries.len().max(1));
+                for entry in entries {
+                    if let Some(s) = entry.as_str() {
+                        history.push(s);
+                    }
+                }
+                history.save(&familiar_config::history_path(world)).map_err(|e| e.to_string())?;
+                Ok(Value::Null)
+            }
             // Typing into the agent we run ("pty"): "data" is the text.
             "agent.write" => {
                 let (_, session) = self.session(args)?;

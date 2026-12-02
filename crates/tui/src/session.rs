@@ -88,6 +88,7 @@ pub struct Session {
     /// Which sidebar panel is showing.
     pub panel: usize,
     pub scrollback: usize,
+    pub history_completion: bool,
     /// The last program sent from the editor, and the first error line reported for it, so
     /// Alt+E can reopen it there.
     pub last_edit: Option<(EditRequest, Option<u32>)>,
@@ -106,7 +107,7 @@ impl Session {
                 engine,
                 generation: 0,
                 output: Buffer::new(s.scrollback_lines),
-                input: Input::with_history_file(s.input_history_size, familiar_config::history_path(&history_key)),
+                input: Input::with_history_file(s.input_history_size, familiar_config::history_path(&history_key), s.terminal_history_completion),
                 prompt: None,
                 status: Status::Disconnected(None),
                 status_text: String::new(),
@@ -119,6 +120,7 @@ impl Session {
                 puppets: Vec::new(),
                 panel: 0,
                 scrollback: s.scrollback_lines,
+                history_completion: s.terminal_history_completion,
                 last_edit: None,
             },
             out,
@@ -148,9 +150,18 @@ impl Session {
         (self.spawns.iter_mut().find(|p| p.name == name).unwrap(), !existed)
     }
 
+    pub fn set_history_completion(&mut self, enabled: bool) {
+        self.history_completion = enabled;
+        self.input.set_history_completion(enabled);
+        for puppet in &mut self.puppets {
+            puppet.input.set_history_completion(enabled);
+        }
+    }
+
     pub fn puppet_mut(&mut self, name: &str) -> &mut Puppet {
         if !self.puppets.iter().any(|p| p.name == name) {
-            let input = Input::new(200);
+            let mut input = Input::new(200);
+            input.set_history_completion(self.history_completion);
             self.puppets.push(Puppet { name: name.to_string(), buffer: Buffer::new(self.scrollback), input, unread: 0 });
         }
         self.puppets.iter_mut().find(|p| p.name == name).unwrap()

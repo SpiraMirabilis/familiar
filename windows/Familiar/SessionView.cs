@@ -38,12 +38,16 @@ internal sealed class SessionView : UserControl
     public event Action<string, UIElement, bool>? TabRequested;
     public event Action<UIElement>? TabFocusRequested;
 
+    private string HistoryKey => string.IsNullOrEmpty(Session.WorldName)
+        ? $"{Session.Info.Get("world").Str("host")}:{Session.Info.Get("world").Int("port")}"
+        : Session.WorldName;
+
     public SessionView(Session session)
     {
         Session = session;
         var settings = AppState.Settings;
         Output = new OutputView(session.Output, session.Font);
-        Input = new InputBox(session.Font, settings.Int("input_history_size"), settings.Bool("spellcheck"));
+        Input = new InputBox(session.Font, settings.Int("input_history_size"), settings.Bool("spellcheck"), settings.Bool("history_completion"), HistoryKey);
         status.Style = Form.Style("CaptionTextBlockStyle");
         status.Foreground = Form.Brush("TextFillColorSecondaryBrush");
 
@@ -145,6 +149,8 @@ internal sealed class SessionView : UserControl
         Input.Font = font;
         Input.Spellcheck = settings.Bool("spellcheck");
         Input.HistorySize = settings.Int("input_history_size");
+        Input.HistoryWorldName = HistoryKey;
+        Input.HistoryCompletion = settings.Bool("history_completion");
     }
 
     /// <summary>Closes the windows that belong to this session. The session itself is the caller's to close.</summary>

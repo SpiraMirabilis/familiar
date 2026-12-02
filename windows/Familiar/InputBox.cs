@@ -1,3 +1,4 @@
+using System.Text.Json.Nodes;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -17,8 +18,22 @@ internal sealed class InputBox : UserControl
         IsTextPredictionEnabled = false,
         PlaceholderText = "Type a command",
     };
+    private readonly TextBlock ghost = new()
+    {
+        IsHitTestVisible = false,
+        Visibility = Visibility.Collapsed,
+        HorizontalAlignment = HorizontalAlignment.Left,
+        VerticalAlignment = VerticalAlignment.Top,
+        TextWrapping = TextWrapping.NoWrap,
+        TextTrimming = TextTrimming.CharacterEllipsis,
+        Foreground = Form.Brush("TextFillColorTertiaryBrush"),
+    };
     private readonly PasswordBox password = new() { PlaceholderText = "Password", Visibility = Visibility.Collapsed };
     private readonly History history;
+    private string? historyWorld;
+    private bool historyCompletion;
+    private bool recalled;
+    private bool updating;
     /// <summary>Composing an accented or CJK character: the keys belong to the input method.</summary>
     private bool composing;
 
@@ -31,25 +46,40 @@ internal sealed class InputBox : UserControl
     /// <summary>Ctrl+C with nothing selected here: copy what's selected in the output. True if it did.</summary>
     public Func<bool>? CopyOutput;
 
-    public InputBox(FontSpec font, int historySize, bool spellcheck)
+    public InputBox(FontSpec font, int historySize, bool spellcheck, bool historyCompletion = false, string? historyWorld = null)
     {
+        this.historyCompletion = historyCompletion;
+        this.historyWorld = historyWorld;
         history = new History(historySize);
+        if (historyCompletion && historyWorld is not null) LoadHistory();
         box.IsSpellCheckEnabled = spellcheck;
         ScrollViewer.SetVerticalScrollBarVisibility(box, ScrollBarVisibility.Auto);
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(box, "Input");
         Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(password, "Password");
         var root = new Grid();
         root.Children.Add(box);
+        root.Children.Add(ghost);
         root.Children.Add(password);
         Content = root;
         Font = font;
 
         box.PreviewKeyDown += OnKeyDown;
+        box.TextChanged += (_, _) =>
+        {
+            if (!updating)
+            {
+                history.Reset();
+                recalled = false;
+            }
+            UpdateGhost();
+        };
+        box.SelectionChanged += (_, _) => UpdateGhost();
+        box.SizeChanged += (_, _) => UpdateGhost();
         box.Loaded += (_, _) => FocusIfWanted();
         password.Loaded += (_, _) => FocusIfWanted();
         LayoutUpdated += (_, _) => FocusIfWanted();
-        box.TextCompositionStarted += (_, _) => composing = true;
-        box.TextCompositionEnded += (_, _) => composing = false;
+        box.TextCompositionStarted += (_, _) => { composing = true; ghost.Visibility = Visibility.Collapsed; };
+        box.TextCompositionEnded += (_, _) => { composing = false; UpdateGhost(); };
         // Plain text only, with Unix line ends, whatever is pasted.
         box.Paste += async (_, e) =>
         {
@@ -78,9 +108,12 @@ internal sealed class InputBox : UserControl
             var family = new FontFamily(value.Family);
             box.FontFamily = family;
             box.FontSize = value.Size;
+            ghost.FontFamily = family;
+            ghost.FontSize = value.Size;
             password.FontSize = value.Size;
             // As tall as its text, from one line up to eight.
             box.MaxHeight = value.Size * 1.35 * 8 + 16;
+            UpdateGhost();
         }
     }
 
@@ -92,6 +125,40 @@ internal sealed class InputBox : UserControl
     public int HistorySize
     {
         set => history.Limit = Math.Max(value, 1);
+    }
+
+    public string? HistoryWorldName
+    {
+        set => historyWorld = value;
+    }
+
+    public bool HistoryCompletion
+    {
+        get => historyCompletion;
+        set
+        {
+            if (historyCompletion == value) return;
+            historyCompletion = value;
+            history.Reset();
+            recalled = false;
+            if (value && history.Entries.Count == 0 && historyWorld is not null) LoadHistory();
+            UpdateGhost();
+        }
+    }
+
+    private void LoadHistory()
+    {
+        if (historyWorld is null) return;
+        var reply = Core.Send("history.load", Json.Args(("world", historyWorld), ("limit", history.Limit)));
+        history.Load(reply.Arr("entries").Select(e => e is JsonValue v && v.TryGetValue<string>(out var s) ? s : "").Where(s => s.Length > 0));
+    }
+
+    private void SaveHistory()
+    {
+        if (!historyCompletion || historyWorld is null) return;
+        var arr = new JsonArray();
+        foreach (var entry in history.Entries) arr.Add(entry);
+        Core.Send("history.save", Json.Args(("world", historyWorld), ("entries", arr)));
     }
 
     /// <summary>What was typed before, oldest first, for searching the history.</summary>
@@ -106,6 +173,8 @@ internal sealed class InputBox : UserControl
         password.Password = "";
         password.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
         box.Visibility = on ? Visibility.Collapsed : Visibility.Visible;
+        if (on) ghost.Visibility = Visibility.Collapsed;
+        else UpdateGhost();
         if (focused) FocusInput();
     }
 
@@ -154,11 +223,66 @@ internal sealed class InputBox : UserControl
         box.Select(at + text.Length, 0);
     }
 
+    private void SetRecalledText(string value, bool browsing)
+    {
+        updating = true;
+        Text = value;
+        updating = false;
+        recalled = browsing;
+        UpdateGhost();
+    }
+
+    private string? CurrentHistorySuggestion()
+    {
+        if (!historyCompletion || recalled || IsPassword || composing) return null;
+        var raw = box.Text;
+        if (raw.Length == 0 || raw.EndsWith('\r') || box.SelectionLength > 0 || box.SelectionStart != raw.Length) return null;
+        return history.Suggest(Text);
+    }
+
+    private bool AcceptHistorySuggestion()
+    {
+        if (CurrentHistorySuggestion() is not { } suffix) return false;
+        Text = Text + suffix;
+        return true;
+    }
+
+    private void UpdateGhost()
+    {
+        if (CurrentHistorySuggestion() is not { } suffix)
+        {
+            ghost.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var nl = suffix.IndexOf('\n');
+        var display = nl >= 0 ? suffix[..nl] + "…" : suffix;
+        var raw = box.Text;
+        if (raw.Length == 0 || box.ActualWidth <= 0)
+        {
+            ghost.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var rect = box.GetRectFromCharacterIndex(raw.Length - 1, trailingEdge: true);
+        var x = rect.X + rect.Width;
+        var avail = box.ActualWidth - x - 10;
+        if (avail <= 0 || double.IsNaN(x) || double.IsNaN(rect.Y))
+        {
+            ghost.Visibility = Visibility.Collapsed;
+            return;
+        }
+        ghost.Text = display;
+        ghost.Margin = new Thickness(x, rect.Y, 10, 0);
+        ghost.MaxWidth = avail;
+        ghost.Visibility = Visibility.Visible;
+    }
+
     private void Submit()
     {
         var entered = Text;
+        ghost.Visibility = Visibility.Collapsed;
         Text = "";
         history.Push(entered);
+        SaveHistory();
         Submitted?.Invoke(entered, false);
     }
 
@@ -194,20 +318,30 @@ internal sealed class InputBox : UserControl
                 Submit();
                 e.Handled = true;
                 break;
+            case VirtualKey.Tab when !Keys.Shift && !Keys.Alt && !control && AcceptHistorySuggestion():
+                e.Handled = true;
+                break;
             case VirtualKey.Up when control || CursorLine.Line == 0:
-                if (history.Older(Text) is { } older) Text = older;
+            {
+                var next = historyCompletion ? history.OlderMatching(Text) : history.Older(Text);
+                if (next is not null) SetRecalledText(next, history.IsBrowsing);
                 e.Handled = true;
                 break;
+            }
             case VirtualKey.Down when control || CursorLine.Line == CursorLine.Count - 1:
-                if (history.Newer() is { } newer) Text = newer;
+            {
+                var next = historyCompletion ? history.NewerMatching() : history.Newer();
+                if (next is not null) SetRecalledText(next, history.IsBrowsing);
                 e.Handled = true;
                 break;
+            }
             case VirtualKey.PageUp or VirtualKey.PageDown:
                 Page?.Invoke(e.Key == VirtualKey.PageUp);
                 e.Handled = true;
                 break;
             case VirtualKey.Escape:
                 history.Reset();
+                recalled = false;
                 Text = "";
                 e.Handled = true;
                 break;

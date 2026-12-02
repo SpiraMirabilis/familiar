@@ -85,15 +85,34 @@ internal sealed class History(int limit)
 
     public int Limit { get; set; } = Math.Max(limit, 1);
 
+    public bool IsBrowsing => position is not null;
+
     /// <summary>Oldest first.</summary>
     public IReadOnlyList<string> Entries => entries;
+
+    public void Load(IEnumerable<string> lines)
+    {
+        foreach (var line in lines) Push(line);
+    }
 
     public void Push(string line)
     {
         position = null;
-        if (line.Length == 0 || (entries.Count > 0 && entries[^1] == line)) return;
+        draft = "";
+        if (string.IsNullOrWhiteSpace(line) || (entries.Count > 0 && entries[^1] == line)) return;
         entries.Add(line);
         if (entries.Count > Limit) entries.RemoveRange(0, entries.Count - Limit);
+    }
+
+    /// <summary>The rest of the most recent entry starting with <paramref name="prefix"/> (ASCII case-insensitive).</summary>
+    public string? Suggest(string prefix)
+    {
+        if (prefix.Length == 0 || position is not null) return null;
+        for (var i = entries.Count - 1; i >= 0; i--)
+        {
+            if (StripPrefixCI(entries[i], prefix) is { Length: > 0 } rest) return rest;
+        }
+        return null;
     }
 
     public string? Older(string current)
@@ -121,5 +140,57 @@ internal sealed class History(int limit)
         return draft;
     }
 
+    public string? OlderMatching(string current)
+    {
+        var start = position ?? entries.Count;
+        var prefix = position is null ? current : draft;
+        var shown = position is { } p ? entries[p] : current;
+        for (var i = start - 1; i >= 0; i--)
+        {
+            var entry = entries[i];
+            if (StripPrefixCI(entry, prefix) is not null && entry != shown && entry != prefix)
+            {
+                if (position is null) draft = current;
+                position = i;
+                return entry;
+            }
+        }
+        return null;
+    }
+
+    public string? NewerMatching()
+    {
+        if (position is not { } p) return null;
+        var prefix = draft;
+        var shown = entries[p];
+        for (var i = p + 1; i < entries.Count; i++)
+        {
+            var entry = entries[i];
+            if (StripPrefixCI(entry, prefix) is not null && entry != shown && entry != prefix)
+            {
+                position = i;
+                return entry;
+            }
+        }
+        position = null;
+        return draft;
+    }
+
     public void Reset() => position = null;
+
+    private static string? StripPrefixCI(string entry, string prefix)
+    {
+        if (entry.StartsWith(prefix, StringComparison.Ordinal)) return entry[prefix.Length..];
+        if (entry.Length < prefix.Length) return null;
+        for (var i = 0; i < prefix.Length; i++)
+        {
+            var a = entry[i];
+            var b = prefix[i];
+            if (a == b) continue;
+            var aLow = a is >= 'A' and <= 'Z' ? (char)(a + 32) : a;
+            var bLow = b is >= 'A' and <= 'Z' ? (char)(b + 32) : b;
+            if (aLow != bLow) return null;
+        }
+        return entry[prefix.Length..];
+    }
 }

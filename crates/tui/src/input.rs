@@ -13,6 +13,8 @@ pub struct Input {
     history: History,
     /// Where command history is persisted, if anywhere.
     history_path: Option<PathBuf>,
+    /// Whether shell-style ghost suggestions, prefix-filtered ↑/↓, and persistence are active.
+    history_completion: bool,
     /// The last killed text, for Ctrl+Y.
     kill: String,
     /// Tab completion in progress: (start of the word, candidates, which one is shown).
@@ -30,6 +32,7 @@ impl Input {
             cursor: 0,
             history: History::new(history_size),
             history_path: None,
+            history_completion: true,
             kill: String::new(),
             completion: None,
             anchor: None,
@@ -37,17 +40,32 @@ impl Input {
         }
     }
 
-    pub fn with_history_file(history_size: usize, path: PathBuf) -> Self {
-        let history = History::load(&path, history_size);
+    pub fn with_history_file(history_size: usize, path: PathBuf, enabled: bool) -> Self {
+        let history = if enabled { History::load(&path, history_size) } else { History::new(history_size) };
         Self {
             text: String::new(),
             cursor: 0,
             history,
             history_path: Some(path),
+            history_completion: enabled,
             kill: String::new(),
             completion: None,
             anchor: None,
             recalled: false,
+        }
+    }
+
+    pub fn set_history_completion(&mut self, enabled: bool) {
+        if self.history_completion == enabled {
+            return;
+        }
+        self.history_completion = enabled;
+        self.history.reset();
+        if enabled
+            && self.history.entries().is_empty()
+            && let Some(path) = &self.history_path
+        {
+            self.history = History::load(path, self.history.max_entries());
         }
     }
 
@@ -111,7 +129,9 @@ impl Input {
         self.edited();
         if remember {
             self.history.push(&text);
-            if let Some(path) = &self.history_path {
+            if self.history_completion
+                && let Some(path) = &self.history_path
+            {
                 let _ = self.history.save(path);
             }
         }
@@ -279,7 +299,8 @@ impl Input {
     }
 
     pub fn history_older(&mut self) {
-        if let Some(text) = self.history.older_matching(&self.text) {
+        let next = if self.history_completion { self.history.older_matching(&self.text) } else { self.history.older(&self.text) };
+        if let Some(text) = next {
             self.text = text;
             self.cursor = self.text.len();
             self.completion = None;
@@ -289,7 +310,8 @@ impl Input {
     }
 
     pub fn history_newer(&mut self) {
-        if let Some(text) = self.history.newer_matching() {
+        let next = if self.history_completion { self.history.newer_matching() } else { self.history.newer() };
+        if let Some(text) = next {
             self.text = text;
             self.cursor = self.text.len();
             self.completion = None;
@@ -299,10 +321,10 @@ impl Input {
     }
 
     /// The rest of the most recent history entry starting with what's typed, for inline grey
-    /// ghost text. Hidden while browsing history, editing mid-line, selecting, or cycling Tab
-    /// word completions.
+    /// ghost text. Hidden when disabled, while browsing history, editing mid-line, selecting, or
+    /// cycling Tab word completions.
     pub fn history_suggestion(&self) -> Option<&str> {
-        if self.recalled || self.text.is_empty() || self.cursor != self.text.len() || self.selection().is_some() || self.completion.is_some() {
+        if !self.history_completion || self.recalled || self.text.is_empty() || self.cursor != self.text.len() || self.selection().is_some() || self.completion.is_some() {
             return None;
         }
         self.history.suggest(&self.text)
@@ -541,6 +563,21 @@ mod tests {
         assert_eq!(i.history_suggestion(), Some("atana"));
         i.history_older();
         assert_eq!(i.text, "get katana");
+
+        // Turning history completion off disables ghost text and restores unfiltered ↑/↓.
+        i.set_history_completion(false);
+        i.take(false);
+        i.insert("get ");
+        assert_eq!(i.history_suggestion(), None);
+        assert!(!i.accept_history_suggestion());
+        i.history_older();
+        assert_eq!(i.text, "get sword");
+        i.history_older();
+        assert_eq!(i.text, "look north");
+        i.history_newer();
+        assert_eq!(i.text, "get sword");
+        i.history_newer();
+        assert_eq!(i.text, "get ");
     }
 
     #[test]
