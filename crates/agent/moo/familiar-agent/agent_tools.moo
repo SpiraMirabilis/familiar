@@ -58,6 +58,7 @@ return {
   ["name" -> "list_verbs", "description" -> "Lists the verbs defined on an object: index, names, owner, permissions and argument specifiers. With inherited, also those on its ancestors, nearest first.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "inherited" -> ["type" -> "boolean"]], "required" -> {"obj"}], "show" -> "none"],
   ["name" -> "list_verb", "description" -> "The code of a verb, one line per line, after a header line with where it is defined, its names, owner, permissions and arguments. Inherited verbs are found on the ancestor that defines them.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "verb" -> verb], "required" -> {"obj", "verb"}], "show" -> "none"],
   ["name" -> "grep", "description" -> "Finds verbs whose code contains text, or matches a regular expression (MOO match() syntax, % escapes). Searches root and its descendants, or every object. Returns obj:verb, line number and the line.", "input_schema" -> ["type" -> "object", "properties" -> ["pattern" -> ["type" -> "string"], "regex" -> ["type" -> "boolean"], "root" -> obj, "limit" -> ["type" -> "integer", "description" -> "Most matches to return (default 200)"]], "required" -> {"pattern"}], "show" -> "summary", "timeout" -> 300],
+  ["name" -> "find_verb", "description" -> "Finds objects that define a verb by name (like @vsearch). By default uses exact MOO verb-name matching (including aliases and * abbreviations); set substring or regex (MOO match() syntax, % escapes) to search verb name strings instead. Searches root and its descendants, or every object.", "input_schema" -> ["type" -> "object", "properties" -> ["name" -> ["type" -> "string", "description" -> "Verb name to find (or substring / regex pattern)"], "root" -> obj, "substring" -> ["type" -> "boolean", "description" -> "Match verb names containing name (case-insensitive substring)"], "regex" -> ["type" -> "boolean", "description" -> "Match verb names as a MOO regular expression (match() syntax, % escapes)"], "limit" -> ["type" -> "integer", "description" -> "Most matches to return (default 200)"]], "required" -> {"name"}], "show" -> "none", "timeout" -> 120],
   ["name" -> "add_verb", "description" -> "Adds a verb to an object, owned by the player. The verb is empty until program_verb sets its code.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "names" -> ["type" -> "string", "description" -> "Space-separated names, e.g. \"l*ook examine\""], "perms" -> ["type" -> "string", "description" -> "Some of r, w, x, d (default rxd)"], "args" -> ["type" -> "string", "description" -> "dobj prep iobj, e.g. \"this none this\" (the default) or \"any at this\""]], "required" -> {"obj", "names"}]],
   ["name" -> "program_verb", "description" -> "Replaces a verb's code. Fails with the compiler's errors if it doesn't compile, leaving the old code in place.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "verb" -> verb, "code" -> lines], "required" -> {"obj", "verb", "code"}]],
   ["name" -> "delete_verb", "description" -> "Deletes a verb from an object.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "verb" -> verb], "required" -> {"obj", "verb"}], "show" -> "full"],
@@ -67,6 +68,7 @@ return {
   ["name" -> "recycle", "description" -> "Destroys an object. This cannot be undone.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj], "required" -> {"obj"}], "show" -> "full"],
   ["name" -> "object_info", "description" -> "An object's name, parent, ancestors, owner, location, flags, children count, and the properties defined on it.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj], "required" -> {"obj"}], "show" -> "none"],
   ["name" -> "match_descendants", "description" -> "Finds descendants of root whose name or aliases contain pattern (case-insensitive), or match a regular expression (MOO match() syntax, % escapes). Leave pattern empty to list descendants. By default, only returns objects that define at least one property or verb of their own (has_props_or_verbs, default true). With has_children, matches objects that have children; when both has_props_or_verbs and has_children are true, either condition matches (OR). Set both to false to include all instances. With fertile, only returns fertile (.f) objects.", "input_schema" -> ["type" -> "object", "properties" -> ["root" -> obj, "pattern" -> ["type" -> "string", "description" -> "Substring (or regex) to match in each object's name or aliases; omit or empty for all descendants"], "regex" -> ["type" -> "boolean"], "fertile" -> ["type" -> "boolean", "description" -> "Only match fertile (.f) objects"], "has_props_or_verbs" -> ["type" -> "boolean", "description" -> "Match objects that define at least one property or verb of their own (default true; combines with has_children using OR)"], "has_children" -> ["type" -> "boolean", "description" -> "Match objects that have at least one child (default false; combines with has_props_or_verbs using OR)"], "limit" -> ["type" -> "integer", "description" -> "Most matches to return (default 200)"]], "required" -> {"root"}], "show" -> "none", "timeout" -> 120],
+  ["name" -> "find_property", "description" -> "Finds objects that define a property by name (like @psearch), not objects that only inherit it. By default matches exact property names (case-insensitive); set substring or regex (MOO match() syntax, % escapes) to search property names instead. Searches root and its descendants, or every object.", "input_schema" -> ["type" -> "object", "properties" -> ["name" -> ["type" -> "string", "description" -> "Property name to find (or substring / regex pattern)"], "root" -> obj, "substring" -> ["type" -> "boolean", "description" -> "Match property names containing name (case-insensitive substring)"], "regex" -> ["type" -> "boolean", "description" -> "Match property names as a MOO regular expression (match() syntax, % escapes)"], "limit" -> ["type" -> "integer", "description" -> "Most matches to return (default 200)"]], "required" -> {"name"}], "show" -> "none", "timeout" -> 120],
   ["name" -> "get_property", "description" -> "A property's value, as a MOO literal, with its owner and permissions.", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "name" -> ["type" -> "string"]], "required" -> {"obj", "name"}], "show" -> "none"],
   ["name" -> "set_property", "description" -> "Sets a property to a value written as a MOO literal (e.g. \"hello\", 3, {#1, \"a\"}). With add, adds it to the object first, owned by the player, with perms (default rc).", "input_schema" -> ["type" -> "object", "properties" -> ["obj" -> obj, "name" -> ["type" -> "string"], "value" -> ["type" -> "string"], "add" -> ["type" -> "boolean"], "perms" -> ["type" -> "string"]], "required" -> {"obj", "name", "value"}]],
   ["name" -> "eval", "description" -> "Runs MOO code as the player (like ;) and returns the value as a literal. Statements need an explicit return.", "input_schema" -> ["type" -> "object", "properties" -> ["code" -> ["type" -> "string"]], "required" -> {"code"}], "show" -> "full"]
@@ -348,6 +350,74 @@ endfor
 return found || {"No matches"};
 .
 
+@verb $agent_tools:tool_find_verb this none this rxd
+@program $agent_tools:tool_find_verb
+set_task_perms(caller_perms());
+{a} = args;
+name = this:arg(a, "name");
+if (typeof(name) != STR || !name)
+  raise(E_INVARG, "name must be a non-empty string");
+endif
+substring = this:arg(a, "substring", 0);
+regex = this:arg(a, "regex", 0);
+if (substring && regex)
+  raise(E_INVARG, "Specify at most one of substring or regex");
+endif
+if (regex)
+  match("", name);
+endif
+limit = this:arg(a, "limit", 200);
+if (typeof(limit) != INT || limit < 1)
+  raise(E_INVARG, "limit must be a positive integer");
+endif
+if (maphaskey(a, "root") && a["root"] != "")
+  r = this:obj(a["root"]);
+  objects = {r, @descendants(r)};
+else
+  objects = 0;
+endif
+found = {};
+for i in [1..objects ? length(objects) | toint(max_object()) + 1]
+  o = objects ? objects[i] | toobj(i - 1);
+  if (valid(o))
+    if (substring || regex)
+      vs = `verbs(o) ! ANY => {}';
+      for v in [1..length(vs)]
+        if (regex ? match(vs[v], name) | index(vs[v], name))
+          oname = `o.name ! ANY => ""';
+          info = `verb_info(o, v) ! ANY => 0';
+          vargs = info ? `verb_args(o, v) ! ANY => 0' | 0;
+          if (info && vargs)
+            found = {@found, tostr(o, ":\"", info[3], "\" (\"", oname, "\") owner ", info[1], " perms ", info[2], " args ", vargs[1], " ", vargs[2], " ", vargs[3])};
+          else
+            found = {@found, tostr(o, ":\"", vs[v], "\" (\"", oname, "\") (unreadable)")};
+          endif
+          if (length(found) >= limit)
+            return {@found, tostr("(stopped at ", limit, " matches)")};
+          endif
+        endif
+      endfor
+    else
+      info = `verb_info(o, name) ! ANY => 0';
+      if (info)
+        oname = `o.name ! ANY => ""';
+        vargs = `verb_args(o, name) ! ANY => 0';
+        if (vargs)
+          found = {@found, tostr(o, ":\"", info[3], "\" (\"", oname, "\") owner ", info[1], " perms ", info[2], " args ", vargs[1], " ", vargs[2], " ", vargs[3])};
+        else
+          found = {@found, tostr(o, ":\"", info[3], "\" (\"", oname, "\") owner ", info[1], " perms ", info[2])};
+        endif
+        if (length(found) >= limit)
+          return {@found, tostr("(stopped at ", limit, " matches)")};
+        endif
+      endif
+    endif
+  endif
+  this:pause();
+endfor
+return found || {"No matches"};
+.
+
 @verb $agent_tools:tool_add_verb this none this rxd
 @program $agent_tools:tool_add_verb
 set_task_perms(caller_perms());
@@ -543,6 +613,70 @@ for x in (descendants(root))
         found = {@found, tostr(x, " \"", name, "\"", x.f ? " [f]" | "", " (", details, ")")};
         if (length(found) >= limit)
           return {@found, tostr("(stopped at ", limit, " matches)")};
+        endif
+      endif
+    endif
+  endif
+  this:pause();
+endfor
+return found || {"No matches"};
+.
+
+@verb $agent_tools:tool_find_property this none this rxd
+@program $agent_tools:tool_find_property
+set_task_perms(caller_perms());
+{a} = args;
+name = this:arg(a, "name");
+if (typeof(name) != STR || !name)
+  raise(E_INVARG, "name must be a non-empty string");
+endif
+substring = this:arg(a, "substring", 0);
+regex = this:arg(a, "regex", 0);
+if (substring && regex)
+  raise(E_INVARG, "Specify at most one of substring or regex");
+endif
+if (regex)
+  match("", name);
+endif
+limit = this:arg(a, "limit", 200);
+if (typeof(limit) != INT || limit < 1)
+  raise(E_INVARG, "limit must be a positive integer");
+endif
+if (maphaskey(a, "root") && a["root"] != "")
+  r = this:obj(a["root"]);
+  objects = {r, @descendants(r)};
+else
+  objects = 0;
+endif
+found = {};
+for i in [1..objects ? length(objects) | toint(max_object()) + 1]
+  o = objects ? objects[i] | toobj(i - 1);
+  if (valid(o))
+    props = `properties(o) ! ANY => {}';
+    if (props)
+      if (substring || regex)
+        for p in (props)
+          if (regex ? match(p, name) | index(p, name))
+            oname = `o.name ! ANY => ""';
+            info = `property_info(o, p) ! ANY => 0';
+            about = info ? tostr(" owner ", info[1], " perms ", info[2]) | " (unreadable)";
+            found = {@found, tostr(o, ".", p, " (\"", oname, "\")", about)};
+            if (length(found) >= limit)
+              return {@found, tostr("(stopped at ", limit, " matches)")};
+            endif
+          endif
+        endfor
+      else
+        idx = name in props;
+        if (idx)
+          p = props[idx];
+          oname = `o.name ! ANY => ""';
+          info = `property_info(o, p) ! ANY => 0';
+          about = info ? tostr(" owner ", info[1], " perms ", info[2]) | " (unreadable)";
+          found = {@found, tostr(o, ".", p, " (\"", oname, "\")", about)};
+          if (length(found) >= limit)
+            return {@found, tostr("(stopped at ", limit, " matches)")};
+          endif
         endif
       endif
     endif
