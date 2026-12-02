@@ -25,8 +25,13 @@ pub struct MediaPlayer {
     /// The latest play request per name. A download that finishes after a newer request (or a
     /// stop) is dropped.
     requests: RefCell<HashMap<String, u64>>,
+    /// Names with a download under way.
+    downloading: RefCell<std::collections::HashSet<String>>,
     next_request: Cell<u64>,
 }
+
+/// The most sounds playing at once: each is a decoder and an audio stream.
+const MAX_PLAYING: usize = 32;
 
 impl MediaPlayer {
     /// Runs a command. `notice` reports problems to the user.
@@ -42,12 +47,14 @@ impl MediaPlayer {
             }
             MediaCommand::Stop { name: Some(name) } => {
                 self.requests.borrow_mut().remove(&name);
+                self.downloading.borrow_mut().remove(&name);
                 if let Some(clip) = self.playing.borrow_mut().remove(&name) {
                     clip.stop();
                 }
             }
             MediaCommand::Stop { name: None } => {
                 self.requests.borrow_mut().clear();
+                self.downloading.borrow_mut().clear();
                 for (_, clip) in self.playing.borrow_mut().drain() {
                     clip.stop();
                 }
@@ -59,18 +66,26 @@ impl MediaPlayer {
                 let id = self.next_request.get() + 1;
                 self.next_request.set(id);
                 self.requests.borrow_mut().insert(name.clone(), id);
+                self.downloading.borrow_mut().insert(name.clone());
                 let job = crate::runtime().spawn_blocking(move || fetch(&url));
                 let this = Rc::downgrade(self);
                 glib::spawn_future_local(async move {
-                    let path = match job.await {
-                        Ok(Ok(path)) => path,
-                        Ok(Err(e)) => return notice(format!("Couldn't play a sound: {e}")),
-                        Err(e) => return notice(format!("Couldn't play a sound: {e}")),
+                    let result = match job.await {
+                        Ok(result) => result,
+                        Err(e) => Err(e.to_string()),
                     };
                     let Some(this) = this.upgrade() else { return };
                     if this.requests.borrow().get(&name) != Some(&id) {
                         return; // Stopped or replaced while downloading.
                     }
+                    let path = match result {
+                        Ok(path) => path,
+                        Err(e) => {
+                            this.downloading.borrow_mut().remove(&name);
+                            this.requests.borrow_mut().remove(&name);
+                            return notice(format!("Couldn't play a sound: {e}"));
+                        }
+                    };
                     this.start(&name, &path, volume, loops, notice);
                 });
             }
@@ -80,6 +95,14 @@ impl MediaPlayer {
     fn start(&self, name: &str, path: &std::path::Path, volume: f64, loops: i32, notice: Rc<dyn Fn(String)>) {
         if let Some(old) = self.playing.borrow_mut().remove(name) {
             old.stop();
+        }
+        // Clips that have played out would otherwise stay (each with its pipeline) for as long
+        // as the tab does.
+        self.playing.borrow_mut().retain(|_, clip| !clip.is_finished());
+        self.requests.borrow_mut().retain(|other, _| other == name || self.playing.borrow().contains_key(other) || self.downloading.borrow().contains(other));
+        self.downloading.borrow_mut().remove(name);
+        if self.playing.borrow().len() >= MAX_PLAYING {
+            return notice(format!("Not playing {name}: {MAX_PLAYING} sounds are playing already"));
         }
         if let Some(clip) = Clip::play(name, path, volume, loops, notice) {
             self.playing.borrow_mut().insert(name.to_string(), clip);

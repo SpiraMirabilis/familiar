@@ -294,8 +294,15 @@ impl CodeEditor {
 
     /// Marks a compile error. `line` counts from 1.
     pub fn add_error(self: &Rc<Self>, line: u32, message: &str) {
-        let Some(iter) = self.buffer.iter_at_line(line.saturating_sub(1) as i32) else { return };
-        self.buffer.create_source_mark(Some(&format!("Line {line}: {message}")), "error", &iter);
+        // An error past the end of the text (the server's copy is longer) is marked on the last
+        // line, and still listed with its own number.
+        let iter = self.buffer.iter_at_line(line.saturating_sub(1) as i32).unwrap_or_else(|| self.buffer.end_iter());
+        // Marks are told apart by name, and a buffer can't have two of one name: the same
+        // error reported twice is marked once.
+        let name = format!("Line {line}: {message}");
+        if self.buffer.mark(&name).is_none() {
+            self.buffer.create_source_mark(Some(&name), "error", &iter);
+        }
         let row = adw::ActionRow::builder()
             .title(format!("Line {line}"))
             .subtitle(message)
@@ -499,6 +506,11 @@ impl CodeEditor {
     }
 
     fn setup_keys(self: &Rc<Self>) {
+        let composing = Rc::new(std::cell::Cell::new(false));
+        {
+            let composing = composing.clone();
+            self.view.connect_preedit_changed(move |_, preedit| composing.set(!preedit.is_empty()));
+        }
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
@@ -516,7 +528,9 @@ impl CodeEditor {
                 (Some("editor-find-next"), _) => this.find(false),
                 (Some("editor-find-previous"), _) => this.find(true),
                 (Some("editor-reindent"), _) => this.reindent(),
-                (_, gdk::Key::Return | gdk::Key::KP_Enter) if this.view.has_focus() && !ctrl => {
+                // Not while an input method is composing: this runs before it, and Enter then
+                // is its key (to commit what's being composed).
+                (_, gdk::Key::Return | gdk::Key::KP_Enter) if this.view.has_focus() && !ctrl && !composing.get() => {
                     let Some(lang) = this.lang() else { return glib::Propagation::Proceed };
                     this.smart_enter(lang);
                 }

@@ -63,6 +63,15 @@ impl ConnectDialog {
         (self.on_connect)(world, character);
     }
 
+    /// The world at `index` and its character as the config has them now: the list's rows were
+    /// built earlier, and variables (which are saved with a world) change while it's open.
+    fn live(&self, index: usize, world: &World, character: Option<&Character>) -> (World, Option<Character>) {
+        let config = self.state.config.borrow();
+        let world = config.worlds.get(index).filter(|w| w.name == world.name).unwrap_or(world).clone();
+        let character = character.map(|c| world.characters.iter().find(|now| now.name == c.name).unwrap_or(c).clone());
+        (world, character)
+    }
+
     /// Saves the worlds, and has the open tabs take up the changes. `renamed` is (old name, new
     /// name) for a world whose name changed.
     fn save(&self, renamed: Option<(&str, &str)>) {
@@ -120,11 +129,15 @@ impl ConnectDialog {
                 button,
                 None,
                 &default_font,
-                move |world| {
-                    let Some(this) = weak.upgrade() else { return };
-                    this.state.config.borrow_mut().worlds.push(world);
+                move |edited: world_dialog::Edited| {
+                    let Some(this) = weak.upgrade() else { return Ok(()) };
+                    if world_dialog::name_taken(&this.state.config.borrow().worlds, edited.name(), None) {
+                        return Err(world_dialog::name_taken_message(edited.name()));
+                    }
+                    this.state.config.borrow_mut().worlds.push(edited.onto(None));
                     this.save(None);
                     this.rebuild_worlds();
+                    Ok(())
                 },
                 None,
             );
@@ -156,20 +169,28 @@ impl ConnectDialog {
             .css_classes(["flat"])
             .build();
         let weak = Rc::downgrade(self);
-        let edited = world.clone();
         edit.connect_clicked(move |button| {
             let Some(this) = weak.upgrade() else { return };
+            // As the config has it now, not as it was when the list was built.
+            let Some(edited) = this.state.config.borrow().worlds.get(index).cloned() else { return };
             let on_save = {
                 let weak = Rc::downgrade(&this);
-                move |world: World| {
-                    let Some(this) = weak.upgrade() else { return };
+                move |world: world_dialog::Edited| {
+                    let Some(this) = weak.upgrade() else { return Ok(()) };
                     let mut renamed = None;
-                    if let Some(slot) = this.state.config.borrow_mut().worlds.get_mut(index) {
-                        renamed = Some((slot.name.clone(), world.name.clone()));
-                        *slot = world;
+                    {
+                        let mut config = this.state.config.borrow_mut();
+                        if world_dialog::name_taken(&config.worlds, world.name(), Some(index)) {
+                            return Err(world_dialog::name_taken_message(world.name()));
+                        }
+                        if let Some(slot) = config.worlds.get_mut(index) {
+                            renamed = Some((slot.name.clone(), world.name().to_string()));
+                            *slot = world.onto(Some(&slot.clone()));
+                        }
                     }
                     this.save(renamed.as_ref().map(|(from, to)| (from.as_str(), to.as_str())));
                     this.rebuild_worlds();
+                    Ok(())
                 }
             };
             let on_delete = {
@@ -202,7 +223,8 @@ impl ConnectDialog {
             let weak = Rc::downgrade(self);
             row.connect_activated(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.connect(world.clone(), None);
+                    let (world, _) = this.live(index, &world, None);
+                    this.connect(world, None);
                 }
             });
             return row.upcast();
@@ -221,7 +243,8 @@ impl ConnectDialog {
             let world = world.clone();
             row.connect_activated(move |_| {
                 if let Some(this) = weak.upgrade() {
-                    this.connect(world.clone(), character.clone());
+                    let (world, character) = this.live(index, &world, character.as_ref());
+                    this.connect(world, character);
                 }
             });
             expander.add_row(&row);
@@ -269,6 +292,10 @@ impl ConnectDialog {
             let world = entry.to_world();
             add.connect_clicked(move |_| {
                 let Some(this) = weak.upgrade() else { return };
+                if world_dialog::name_taken(&this.state.config.borrow().worlds, &world.name, None) {
+                    this.toasts.add_toast(adw::Toast::new(&format!("{} is already in your worlds", world.name)));
+                    return;
+                }
                 this.state.config.borrow_mut().worlds.push(world.clone());
                 this.save(None);
                 this.rebuild_worlds();

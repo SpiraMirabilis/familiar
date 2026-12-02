@@ -56,32 +56,42 @@ fn main() -> glib::ExitCode {
     for message in familiar_config::migrate_old_dirs() {
         eprintln!("{message}");
     }
-    let mut flags = gtk::gio::ApplicationFlags::empty();
+    // So that `familiar WORLD` reaches the copy that's already running, if one is.
+    let mut flags = gtk::gio::ApplicationFlags::HANDLES_COMMAND_LINE;
     // Test runs must not hand off to (or take over) a copy the user has open.
     if std::env::var_os("FAMILIAR_SEPARATE_INSTANCE").is_some() {
         flags |= gtk::gio::ApplicationFlags::NON_UNIQUE;
     }
     let app = adw::Application::builder().application_id(APP_ID).flags(flags).build();
     let windows: Rc<RefCell<Vec<Rc<window::MainWindow>>>> = Rc::default();
-    // familiar [WORLD [CHARACTER]] connects to a saved world on startup.
-    let mut args = std::env::args();
-    let program = args.next().unwrap_or_else(|| "familiar".into());
-    let connect_to: Vec<String> = args.collect();
-
-    app.connect_activate(move |app| {
+    // The window, made the first time it's wanted.
+    let window = move |app: &adw::Application| -> Rc<window::MainWindow> {
         if let Some(window) = windows.borrow().first() {
             window.window.present();
-            return;
+            return window.clone();
         }
         let state = Rc::new(app::AppState::load());
         let window = window::MainWindow::new(app, state);
         window.window.present();
-        if let Some(world) = connect_to.first() {
-            window.open_world(world, connect_to.get(1).map(String::as_str));
+        windows.borrow_mut().push(window.clone());
+        window
+    };
+    {
+        let window = window.clone();
+        app.connect_activate(move |app| {
+            window(app);
+        });
+    }
+    // familiar [WORLD [CHARACTER]] connects to a saved world: in this copy, or (the arguments
+    // are passed on) in the one that was running already.
+    app.connect_command_line(move |app, command_line| {
+        let args: Vec<String> = command_line.arguments().iter().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+        let window = window(app);
+        if let Some(world) = args.first() {
+            window.open_world(world, args.get(1).map(String::as_str));
         }
-        windows.borrow_mut().push(window);
+        glib::ExitCode::SUCCESS
     });
 
-    // GTK doesn't need to see our arguments.
-    app.run_with_args(&[program])
+    app.run()
 }

@@ -35,7 +35,7 @@ fn import(path: &Path, state: &AppState) -> (String, String, Vec<String>) {
         Err(e) => return ("Couldn't Read the File".into(), format!("{}: {e}", path.display()), Vec::new()),
     };
     // BeipMU writes UTF-8; very old configs may be Windows-1252.
-    let text = String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
+    let text = String::from_utf8(bytes).unwrap_or_else(|e| familiar_net::Encoding::Windows1252.decode(e.as_bytes()));
     let imported = familiar_import::config::import(&text);
     let summary = familiar_import::config::merge(&mut state.config.borrow_mut(), &imported);
     let mut body = summary.describe();

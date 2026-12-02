@@ -115,6 +115,13 @@ impl AppState {
         saved
     }
 
+    /// A command changed a setting: has every open tab read the settings again.
+    pub fn settings_changed(&self) {
+        if let Some(f) = self.on_worlds_edited.borrow().as_ref() {
+            f(None);
+        }
+    }
+
     /// Rebuilds the keymap if the config's shortcuts changed, and tells whoever shows them.
     fn update_keymap(&self) {
         let keymap = Keymap::new(&self.config.borrow().settings, Platform::Linux);

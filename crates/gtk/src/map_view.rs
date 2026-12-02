@@ -26,6 +26,8 @@ pub struct MapView {
     dragging: Cell<Option<(RoomId, f64, f64)>>,
     pan_start: Cell<(f64, f64)>,
     shown_current: Cell<Option<RoomId>>,
+    /// A room to centre on once the view has a size.
+    center_pending: Cell<Option<RoomId>>,
 }
 
 fn rgb(hex: &str) -> Option<(f64, f64, f64)> {
@@ -80,8 +82,23 @@ impl MapView {
             dragging: Cell::new(None),
             pan_start: Cell::new((0.0, 0.0)),
             shown_current: Cell::new(None),
+            center_pending: Cell::new(None),
         });
 
+        let weak = Rc::downgrade(&this);
+        this.area.connect_resize(move |_, _, _| {
+            if let Some(this) = weak.upgrade()
+                && let Some(room) = this.center_pending.take()
+            {
+                // Once the new size is the area's own.
+                let weak = Rc::downgrade(&this);
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = weak.upgrade() {
+                        this.center_on(room);
+                    }
+                });
+            }
+        });
         let weak = Rc::downgrade(&this);
         this.area.set_draw_func(move |_, cr, w, h| {
             if let Some(this) = weak.upgrade() {
@@ -177,8 +194,13 @@ impl MapView {
         if let Some(i) = self.area_names.borrow().iter().position(|a| *a == area) {
             self.areas.set_selected(i as u32);
         }
+        if self.area.width() <= 1 || self.area.height() <= 1 {
+            // Not laid out yet (the tab was just made): centred once it has a size.
+            self.center_pending.set(Some(room));
+            return;
+        }
         let z = self.zoom.get();
-        let (w, h) = (self.area.width().max(200) as f64, self.area.height().max(200) as f64);
+        let (w, h) = (self.area.width() as f64, self.area.height() as f64);
         self.origin.set((cx - w / 2.0 / z, cy - h / 2.0 / z));
         self.area.queue_draw();
     }
@@ -307,7 +329,9 @@ impl MapView {
             let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
             let (px, py) = motion_pos.get();
             let before = this.to_map(px, py);
-            let zoom = (this.zoom.get() * if dy < 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(0.2, 4.0);
+            // By how far it scrolled: a wheel's click is 1, a touchpad sends many small steps
+            // (which would each have been a whole click's zoom).
+            let zoom = (this.zoom.get() * 1.15f64.powf(-dy.clamp(-3.0, 3.0))).clamp(0.2, 4.0);
             this.zoom.set(zoom);
             this.origin.set((before.0 - px / zoom, before.1 - py / zoom));
             this.area.queue_draw();

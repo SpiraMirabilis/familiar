@@ -39,16 +39,21 @@ impl FontRow {
                 .sensitive(chosen.get())
                 .build();
             row.add_suffix(&reset);
+            // Weak references: the row holds these buttons, so handlers of theirs that held the
+            // row (or each other) would keep all three alive after the dialog had gone.
             {
-                let (chosen, row, reset) = (chosen.clone(), row.clone(), reset.clone());
+                let (chosen, row, reset) = (chosen.clone(), row.downgrade(), reset.downgrade());
                 button.connect_font_desc_notify(move |_| {
                     chosen.set(true);
-                    row.set_subtitle(subtitle(true));
-                    reset.set_sensitive(true);
+                    if let (Some(row), Some(reset)) = (row.upgrade(), reset.upgrade()) {
+                        row.set_subtitle(subtitle(true));
+                        reset.set_sensitive(true);
+                    }
                 });
             }
-            let (chosen, row, button) = (chosen.clone(), row.clone(), button.clone());
+            let (chosen, row, button) = (chosen.clone(), row.downgrade(), button.downgrade());
             reset.connect_clicked(move |reset| {
+                let (Some(row), Some(button)) = (row.upgrade(), button.upgrade()) else { return };
                 button.set_font_desc(&pango::FontDescription::from_string(&default));
                 // Setting the font above counts as choosing one; undo that.
                 chosen.set(false);

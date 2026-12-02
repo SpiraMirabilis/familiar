@@ -30,8 +30,8 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
     };
     let local_echo = switch("Show what you send", "Echo commands in the output", settings.local_echo);
     let inline_images = switch(
-        "Show linked images",
-        "A thumbnail under lines that link to an image. Fetching it tells that site your IP address.",
+        "Show linked images and avatars",
+        "A thumbnail under lines that link to an image, and the pictures a world puts beside lines. Fetching them tells those sites your IP address.",
         settings.inline_images,
     );
     let scrollback = spin("Scrollback lines", "Applies to tabs opened from now on", 100.0, 1_000_000.0, 1000.0, settings.scrollback_lines as f64);
@@ -80,19 +80,31 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
 
     let apply: Rc<dyn Fn()> = {
         let dialog = dialog.downgrade();
+        // Weak references to the rows: their handlers hold this, so holding them back would
+        // keep every row alive after the dialog had gone.
         let (font, local_echo, inline_images, scrollback, prompt_timeout, spellcheck, history, history_completion, speak, timestamps) = (
-            font.clone(),
-            local_echo.clone(),
-            inline_images.clone(),
-            scrollback.clone(),
-            prompt_timeout.clone(),
-            spellcheck.clone(),
-            history.clone(),
-            history_completion.clone(),
-            speak.clone(),
-            timestamps.clone(),
+            Rc::downgrade(&font),
+            local_echo.downgrade(),
+            inline_images.downgrade(),
+            scrollback.downgrade(),
+            prompt_timeout.downgrade(),
+            spellcheck.downgrade(),
+            history.downgrade(),
+            history_completion.downgrade(),
+            speak.downgrade(),
+            timestamps.downgrade(),
         );
         Rc::new(move || {
+            let (Some(font), Some(local_echo), Some(inline_images), Some(scrollback), Some(prompt_timeout)) =
+                (font.upgrade(), local_echo.upgrade(), inline_images.upgrade(), scrollback.upgrade(), prompt_timeout.upgrade())
+            else {
+                return;
+            };
+            let (Some(spellcheck), Some(history), Some(history_completion), Some(speak), Some(timestamps)) =
+                (spellcheck.upgrade(), history.upgrade(), history_completion.upgrade(), speak.upgrade(), timestamps.upgrade())
+            else {
+                return;
+            };
             let chosen = font.font();
             let new = Settings {
                 font: if chosen.is_empty() { Settings::default().font } else { chosen },
@@ -134,5 +146,9 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
         let apply = apply.clone();
         row.connect_value_notify(move |_| apply());
     }
+    // The font row's own state lives as long as the dialog does.
+    dialog.connect_closed(move |_| {
+        let _ = &font;
+    });
     dialog.present(Some(parent));
 }

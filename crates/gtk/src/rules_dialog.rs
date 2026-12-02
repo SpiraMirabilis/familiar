@@ -560,10 +560,11 @@ impl RulesDialog {
         let browse = icon_button("document-open-symbolic", "Choose a sound file");
         sound.add_suffix(&browse);
         {
-            let sound = sound.clone();
+            // Weak: the row holds the button.
+            let sound = sound.downgrade();
             browse.connect_clicked(move |button| {
                 let window = button.root().and_downcast::<gtk::Window>();
-                let sound = sound.clone();
+                let Some(sound) = sound.upgrade() else { return };
                 gtk::FileDialog::builder().title("Choose a Sound").build().open(
                     window.as_ref(),
                     None::<&gio::Cancellable>,
@@ -650,15 +651,23 @@ impl RulesDialog {
                 test_result.set_subtitle(&text);
             })
         };
+        // The widgets' handlers hold it weakly: it holds the widgets (through `build`), so the
+        // other way round none of them would ever be freed. The page's Save keeps it alive.
+        let test: std::rc::Weak<dyn Fn()> = Rc::downgrade(&(run_test.clone() as Rc<dyn Fn()>));
+        let run = move |test: &std::rc::Weak<dyn Fn()>| {
+            if let Some(test) = test.upgrade() {
+                test();
+            }
+        };
         for entry in &watched_entries {
-            let run_test = run_test.clone();
-            entry.connect_changed(move |_| run_test());
+            let test = test.clone();
+            entry.connect_changed(move |_| run(&test));
         }
         for switch in &watched_switches {
-            let run_test = run_test.clone();
-            switch.connect_active_notify(move |_| run_test());
+            let test = test.clone();
+            switch.connect_active_notify(move |_| run(&test));
         }
-        send_buffer.connect_changed(move |_| run_test());
+        send_buffer.connect_changed(move |_| run(&test));
 
         let on_delete: Option<Box<dyn Fn(&Rc<Self>)>> = index.map(|i| {
             Box::new(move |this: &Rc<Self>| {
@@ -673,6 +682,7 @@ impl RulesDialog {
             if index.is_some() { "Edit Trigger" } else { "New Trigger" },
             &content,
             move |this| {
+                let _keep = &run_test;
                 let trigger = build();
                 familiar_engine::rules::compile_pattern(&trigger.matcher).map_err(|e| format!("Invalid pattern: {e}"))?;
                 this.update(|r| match index {

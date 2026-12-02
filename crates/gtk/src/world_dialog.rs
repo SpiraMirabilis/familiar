@@ -82,8 +82,10 @@ fn add_puppet(parent: &adw::ExpanderRow, list: &Rc<RefCell<Vec<PuppetRows>>>, p:
         .build();
     parent.add_row(&expander);
     let weak_list = Rc::downgrade(list);
-    let (parent_row, row) = (parent.clone(), expander.clone());
+    // Weak: the rows hold the button.
+    let (parent_row, row) = (parent.downgrade(), expander.downgrade());
     remove.connect_clicked(move |_| {
+        let (Some(parent_row), Some(row)) = (parent_row.upgrade(), row.upgrade()) else { return };
         parent_row.remove(&row);
         if let Some(list) = weak_list.upgrade() {
             list.borrow_mut().retain(|p| p.expander != row);
@@ -111,13 +113,54 @@ pub struct WorldDialog {
     save: gtk::Button,
 }
 
-/// Opens the dialog. `on_save` gets the edited world. `on_delete` is only offered when editing an
-/// existing world.
+/// What the dialog made of a world.
+pub struct Edited {
+    world: World,
+    /// For each of the world's characters, the name it had when the dialog opened ("" if new).
+    was: Vec<String>,
+}
+
+impl Edited {
+    pub fn name(&self) -> &str {
+        &self.world.name
+    }
+
+    /// The world to save in place of `live`, which is the world as the config has it now. What
+    /// the dialog doesn't edit (rules with their variables, the web view answer) is taken from
+    /// there, not from when the dialog opened: triggers and scripts set variables meanwhile.
+    pub fn onto(self, live: Option<&World>) -> World {
+        let mut world = self.world;
+        let Some(live) = live else { return world };
+        world.rules = live.rules.clone();
+        world.allow_webviews = live.allow_webviews;
+        world.mcp = live.mcp;
+        for (character, was) in world.characters.iter_mut().zip(&self.was) {
+            if let Some(now) = live.characters.iter().find(|c| !was.is_empty() && c.name == *was) {
+                character.rules = now.rules.clone();
+            }
+        }
+        world
+    }
+}
+
+/// Whether a world other than the one at `except` has this name. Names are what rules, maps,
+/// history and logs go by (and `familiar WORLD` ignores case), so two worlds can't share one.
+pub fn name_taken(worlds: &[World], name: &str, except: Option<usize>) -> bool {
+    worlds.iter().enumerate().any(|(i, w)| Some(i) != except && w.name.eq_ignore_ascii_case(name))
+}
+
+/// What to tell the user when [`name_taken`].
+pub fn name_taken_message(name: &str) -> String {
+    format!("There's already a world called {name}. Give this one another name.")
+}
+
+/// Opens the dialog. `on_save` gets the edited world, and says why if it can't be saved (the
+/// dialog then stays open). `on_delete` is only offered when editing an existing world.
 pub fn show(
     parent: &impl IsA<gtk::Widget>,
     world: Option<&World>,
     default_font: &str,
-    on_save: impl Fn(World) + 'static,
+    on_save: impl Fn(Edited) -> Result<(), String> + 'static,
     on_delete: Option<Box<dyn Fn()>>,
 ) {
     let editing = world.is_some();
@@ -167,10 +210,11 @@ pub fn show(
         .build();
     script.add_suffix(&browse);
     {
-        let script = script.clone();
+        // Weak: the row holds the button.
+        let script = script.downgrade();
         browse.connect_clicked(move |button| {
             let window = button.root().and_downcast::<gtk::Window>();
-            let script = script.clone();
+            let Some(script) = script.upgrade() else { return };
             gtk::FileDialog::builder().title("Choose a Script").build().open(
                 window.as_ref(),
                 None::<&gtk::gio::Cancellable>,
@@ -283,8 +327,16 @@ pub fn show(
     let weak = Rc::downgrade(&this);
     this.save.connect_clicked(move |_| {
         let Some(this) = weak.upgrade() else { return };
-        on_save(this.world());
-        this.dialog.close();
+        match on_save(this.edited()) {
+            Ok(()) => {
+                this.dialog.close();
+            }
+            Err(e) => {
+                let alert = adw::AlertDialog::new(Some("Can’t Save the World"), Some(&e));
+                alert.add_response("ok", "OK");
+                alert.present(Some(&this.dialog));
+            }
+        }
     });
 
     // The closures only hold weak references, so keep `this` alive until the dialog closes.
@@ -324,10 +376,11 @@ impl WorldDialog {
             .build();
         log_file.add_suffix(&browse);
         {
-            let log_file = log_file.clone();
+            // Weak: the row holds the button.
+            let log_file = log_file.downgrade();
             browse.connect_clicked(move |button| {
                 let window = button.root().and_downcast::<gtk::Window>();
-                let log_file = log_file.clone();
+                let Some(log_file) = log_file.upgrade() else { return };
                 let initial = familiar_config::log_path(&log_file.text());
                 let dialog = gtk::FileDialog::builder().title("Log File").build();
                 if log_file.text().trim().is_empty() {
@@ -366,8 +419,13 @@ impl WorldDialog {
             add_puppet(&expander, &puppets, p);
         }
         {
-            let (expander, puppets) = (expander.clone(), puppets.clone());
-            add_puppet_row.connect_activated(move |_| add_puppet(&expander, &puppets, &Puppet::default()));
+            // Weak: the expander holds this row.
+            let (expander, puppets) = (expander.downgrade(), puppets.clone());
+            add_puppet_row.connect_activated(move |_| {
+                if let Some(expander) = expander.upgrade() {
+                    add_puppet(&expander, &puppets, &Puppet::default());
+                }
+            });
         }
         name.bind_property("text", &expander, "title")
             .transform_to(|_, text: String| Some(if text.is_empty() { "New character".to_string() } else { text }))
@@ -375,19 +433,38 @@ impl WorldDialog {
         self.characters_group.add(&expander);
 
         let weak = Rc::downgrade(self);
-        let row = expander.clone();
+        // Weak: the expander holds the button.
+        let row = expander.downgrade();
         remove.connect_clicked(move |_| {
-            let Some(this) = weak.upgrade() else { return };
+            let (Some(this), Some(row)) = (weak.upgrade(), row.upgrade()) else { return };
             this.characters_group.remove(&row);
             this.characters.borrow_mut().retain(|c| c.expander != row);
         });
         self.characters.borrow_mut().push(CharacterRows { original: character.clone(), expander, name, login, log_file, log_date, restore_log, puppets });
     }
 
-    fn world(&self) -> World {
+    fn edited(&self) -> Edited {
         let host = self.host.text().trim().to_string();
         let name = self.name.text().trim().to_string();
-        World {
+        let (characters, was): (Vec<Character>, Vec<String>) = self
+            .characters
+            .borrow()
+            .iter()
+            .map(|c| {
+                let character = Character {
+                    name: c.name.text().trim().to_string(),
+                    login: c.login.text().to_string(),
+                    log_file: c.log_file.text().trim().to_string(),
+                    log_date: c.log_date.is_active(),
+                    restore_log: c.restore_log.is_active(),
+                    puppets: c.puppets.borrow().iter().map(PuppetRows::puppet).filter(|p| !p.name.is_empty()).collect(),
+                    ..c.original.clone()
+                };
+                (character, c.original.name.clone())
+            })
+            .filter(|(c, _)| !c.name.is_empty() || !c.login.is_empty())
+            .unzip();
+        let world = World {
             name: if name.is_empty() { host.clone() } else { name },
             host,
             port: self.port.value() as u16,
@@ -398,22 +475,9 @@ impl WorldDialog {
             script: self.script.text().trim().to_string(),
             font: self.font.font(),
             program_language: PROGRAM_LANGUAGES[(self.program_language.selected() as usize).min(PROGRAM_LANGUAGES.len() - 1)].0.to_string(),
-            characters: self
-                .characters
-                .borrow()
-                .iter()
-                .map(|c| Character {
-                    name: c.name.text().trim().to_string(),
-                    login: c.login.text().to_string(),
-                    log_file: c.log_file.text().trim().to_string(),
-                    log_date: c.log_date.is_active(),
-                    restore_log: c.restore_log.is_active(),
-                    puppets: c.puppets.borrow().iter().map(PuppetRows::puppet).filter(|p| !p.name.is_empty()).collect(),
-                    ..c.original.clone()
-                })
-                .filter(|c| !c.name.is_empty() || !c.login.is_empty())
-                .collect(),
+            characters,
             ..self.original.clone()
-        }
+        };
+        Edited { world, was }
     }
 }

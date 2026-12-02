@@ -137,6 +137,12 @@ impl MainWindow {
         self.sessions.borrow().iter().find(|(p, _)| *p == page).map(|(_, s)| s.clone())
     }
 
+    /// The puppet whose tab is showing, with the session it belongs to.
+    fn current_puppet(&self) -> Option<(Rc<SessionView>, Rc<crate::puppet_view::PuppetView>)> {
+        let page = self.tab_view.selected_page()?;
+        self.sessions.borrow().iter().find_map(|(_, s)| s.puppet_for_page(&page).map(|p| (s.clone(), p)))
+    }
+
     fn setup_tabs(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         self.tab_view.connect_close_page(move |view, page| {
@@ -187,6 +193,11 @@ impl MainWindow {
             if let Some(session) = this.current() {
                 session.seen();
                 session.input.grab_focus();
+            } else if let Some((_, puppet)) = this.current_puppet() {
+                if let Some(page) = this.tab_view.selected_page() {
+                    page.set_needs_attention(false);
+                }
+                puppet.input.grab_focus();
             }
         });
     }
@@ -351,8 +362,21 @@ impl MainWindow {
 
     /// Runs a command from the keymap, by its id.
     fn run(self: &Rc<Self>, id: &str) {
-        let current = self.current();
+        // In a puppet's tab, what works on a tab's own text works on the puppet's, and the rest
+        // on the character's session.
+        let puppet = self.current_puppet();
+        let current = self.current().or_else(|| puppet.as_ref().map(|(s, _)| s.clone()));
         let session = current.as_ref();
+        if let Some((_, puppet)) = &puppet {
+            match id {
+                "find" => return puppet.find(),
+                "find-next" => return puppet.find_again(false),
+                "find-previous" => return puppet.find_again(true),
+                "clear" => return puppet.output.clear(),
+                "history-search" => return self.show_history(&puppet.input),
+                _ => {}
+            }
+        }
         match id {
             "connect" => {
                 let weak = Rc::downgrade(self);
@@ -401,7 +425,7 @@ impl MainWindow {
             "palette" => self.show_palette(),
             "history-search" => {
                 if let Some(s) = session {
-                    self.show_history(s);
+                    self.show_history(&s.input);
                 }
             }
             "rules" => {
@@ -494,12 +518,16 @@ impl MainWindow {
     fn new_world(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         let default_font = self.state.config.borrow().settings.font.clone();
-        let on_save = move |world: World| {
-            let Some(this) = weak.upgrade() else { return };
-            let name = world.name.clone();
-            this.state.config.borrow_mut().worlds.push(world);
+        let on_save = move |edited: world_dialog::Edited| {
+            let Some(this) = weak.upgrade() else { return Ok(()) };
+            let name = edited.name().to_string();
+            if world_dialog::name_taken(&this.state.config.borrow().worlds, &name, None) {
+                return Err(world_dialog::name_taken_message(&name));
+            }
+            this.state.config.borrow_mut().worlds.push(edited.onto(None));
             this.save_worlds(None);
             this.toast(&format!("Saved {name}"));
+            Ok(())
         };
         world_dialog::show(&self.window, None, &default_font, on_save, None);
     }
@@ -513,17 +541,22 @@ impl MainWindow {
         let on_save = {
             let weak = Rc::downgrade(self);
             let original = original.clone();
-            move |edited: World| {
-                let Some(this) = weak.upgrade() else { return };
-                let name = edited.name.clone();
+            move |edited: world_dialog::Edited| {
+                let Some(this) = weak.upgrade() else { return Ok(()) };
+                let name = edited.name().to_string();
                 {
                     let mut config = this.state.config.borrow_mut();
-                    match config.worlds.iter_mut().find(|w| w.name == original) {
-                        Some(slot) => *slot = edited,
-                        None => config.worlds.push(edited),
+                    let at = config.worlds.iter().position(|w| w.name == original);
+                    if world_dialog::name_taken(&config.worlds, &name, at) {
+                        return Err(world_dialog::name_taken_message(&name));
+                    }
+                    match at {
+                        Some(at) => config.worlds[at] = edited.onto(Some(&config.worlds[at].clone())),
+                        None => config.worlds.push(edited.onto(None)),
                     }
                 }
                 this.save_worlds(Some((&original, &name)));
+                Ok(())
             }
         };
         let on_delete = saved.is_some().then(|| {
@@ -627,16 +660,15 @@ impl MainWindow {
     }
 
     /// Searches the tab's input history, newest first. The chosen line goes in the input box.
-    fn show_history(&self, session: &Rc<SessionView>) {
+    fn show_history(&self, input: &Rc<crate::input::InputView>) {
         let mut seen = std::collections::HashSet::new();
-        let items: Vec<Item> = session
-            .input
+        let items: Vec<Item> = input
             .history()
             .into_iter()
             .rev()
             .filter(|line| seen.insert(line.clone()))
             .map(|line| {
-                let input = Rc::downgrade(&session.input);
+                let input = Rc::downgrade(input);
                 Item {
                     group: "History",
                     label: line.replace('\n', " ⏎ "),

@@ -27,6 +27,8 @@ pub struct InputView {
     recalled: Cell<bool>,
     /// True while updating the buffer programmatically (Up/Down recall).
     updating: Cell<bool>,
+    /// True while an input method is composing text (its preedit is shown in the view).
+    composing: Rc<Cell<bool>>,
     on_submit: RefCell<Option<Box<dyn Fn(String, bool)>>>,
     on_page: RefCell<Option<Box<dyn Fn(bool)>>>,
     on_key: RefCell<Option<Box<dyn Fn(&KeyChord) -> bool>>>,
@@ -106,6 +108,7 @@ impl InputView {
             history_completion: Cell::new(history_completion),
             recalled: Cell::new(false),
             updating: Cell::new(false),
+            composing: Rc::default(),
             on_submit: RefCell::default(),
             on_page: RefCell::default(),
             on_key: RefCell::default(),
@@ -314,7 +317,9 @@ impl InputView {
         let text = self.text();
         self.ghost.set_visible(false);
         self.view.buffer().set_text("");
-        {
+        // A login typed by hand has a password in it: it isn't kept, so it's neither written to
+        // the history file nor offered back as a suggestion.
+        if !looks_like_login(&text) {
             let mut history = self.history.borrow_mut();
             history.push(&text);
             if self.history_completion.get()
@@ -329,11 +334,18 @@ impl InputView {
     }
 
     fn setup_keys(self: &Rc<Self>) {
+        let composing = self.composing.clone();
+        self.view.connect_preedit_changed(move |_, preedit| composing.set(!preedit.is_empty()));
         let keys = gtk::EventControllerKey::new();
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |controller, key, keycode, state| {
             let Some(this) = weak.upgrade() else { return glib::Propagation::Proceed };
+            // This runs before the view's input method, which needs Enter, the arrows, Tab and
+            // Escape for itself while it's composing (choosing a CJK candidate, say).
+            if this.composing.get() {
+                return glib::Propagation::Proceed;
+            }
             let chord = crate::keys::chord(controller, key, keycode, state);
             if let Some(chord) = chord
                 && this.on_key.borrow().as_ref().is_some_and(|f| f(&chord))
@@ -394,5 +406,31 @@ impl InputView {
             }
         });
         self.view.add_controller(keys);
+    }
+}
+
+/// Whether a typed line is a MOO/MUSH-style login with a password: `connect <name> <password>`
+/// or `create <name> <password>`, or a short form of either.
+pub fn looks_like_login(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let Some(verb) = words.next() else { return false };
+    let verb = verb.to_ascii_lowercase();
+    let is_login = verb.len() >= 2 && ["connect", "create"].iter().any(|full| full.starts_with(&verb));
+    is_login && !text.contains('\n') && words.count() >= 2
+}
+
+#[cfg(test)]
+mod tests {
+    use super::looks_like_login;
+
+    #[test]
+    fn logins_are_recognised() {
+        assert!(looks_like_login("connect Bob hunter2"));
+        assert!(looks_like_login("  CO bob hunter2"));
+        assert!(looks_like_login("create Bob hunter2"));
+        assert!(!looks_like_login("connect guest"));
+        assert!(!looks_like_login("c bob hunter2"));
+        assert!(!looks_like_login("say connect the red wire"));
+        assert!(!looks_like_login(""));
     }
 }

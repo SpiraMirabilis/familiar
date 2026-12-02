@@ -86,6 +86,13 @@ pub struct SessionView {
     timer: RefCell<Option<(glib::SourceId, Instant)>>,
     #[cfg(feature = "webview")]
     webviews: RefCell<Vec<crate::webview::WebPane>>,
+    /// While the user is being asked about a web view the server wants: the requests that came
+    /// meanwhile, to ask about one at a time afterwards.
+    #[cfg(feature = "webview")]
+    webview_asking: RefCell<Option<Vec<familiar_engine::WebViewOpen>>>,
+    /// When the user last said no to one, so the server can't ask again and again.
+    #[cfg(feature = "webview")]
+    webview_blocked: Cell<Option<Instant>>,
     /// The CSS class for this world's font (see `app::world_class`), for every view it opens.
     font_class: String,
     on_open_uri: RefCell<Option<Box<dyn Fn(&str)>>>,
@@ -175,6 +182,10 @@ impl SessionView {
             avatars: RefCell::default(),
             #[cfg(feature = "webview")]
             webviews: RefCell::default(),
+            #[cfg(feature = "webview")]
+            webview_asking: RefCell::default(),
+            #[cfg(feature = "webview")]
+            webview_blocked: Cell::new(None),
             font_class,
             on_open_uri: RefCell::default(),
             on_logging_changed: RefCell::default(),
@@ -409,16 +420,36 @@ impl SessionView {
         });
         self.output.view.add_controller(keys);
 
-        // Send NAWS when the output area changes size. A tick callback is the simplest way to
-        // notice size changes on a GTK4 widget, and it only runs while the tab is visible.
+        // Send NAWS when the output area changes size. A GTK4 widget has no signal for that,
+        // but the scrolled window's adjustments are given the new size as their page size.
+        // (Not a tick callback: that would keep the frame clock running while nothing moves.)
+        for adjustment in [self.output.scrolled.hadjustment(), self.output.scrolled.vadjustment()] {
+            let weak: Weak<Self> = Rc::downgrade(self);
+            adjustment.connect_page_size_notify(move |_| {
+                // Later: the engine may be in the middle of something that changed the size.
+                let weak = weak.clone();
+                glib::idle_add_local_once(move || {
+                    if let Some(this) = weak.upgrade() {
+                        this.update_window_size();
+                    }
+                });
+            });
+        }
+        // A change of font changes the size in characters too, with no signal of its own.
         let weak: Weak<Self> = Rc::downgrade(self);
-        self.output.view.add_tick_callback(move |_, _| {
+        glib::timeout_add_seconds_local(2, move || {
             let Some(this) = weak.upgrade() else { return glib::ControlFlow::Break };
-            if let Some((w, h)) = this.output.grid_size() {
-                this.engine.borrow_mut().set_window_size(w, h);
-            }
+            this.update_window_size();
             glib::ControlFlow::Continue
         });
+    }
+
+    fn update_window_size(&self) {
+        if let Some((w, h)) = self.output.grid_size()
+            && let Ok(mut engine) = self.engine.try_borrow_mut()
+        {
+            engine.set_window_size(w, h);
+        }
     }
 
     fn run_macro(self: &Rc<Self>, chord: &KeyChord) -> bool {
@@ -608,9 +639,13 @@ impl SessionView {
                     self.report_speech_error();
                 }
                 Output::SpeechStop => self.state.speaker.stop(),
+                // Avatars are pictures from addresses the world (or another player) chooses,
+                // so they're fetched only if pictures are (the "inline images" setting).
                 Output::LineAvatar(avatar) => {
-                    let picture = self.avatar_picture(&avatar);
-                    self.output.set_next_prefix(&picture);
+                    if self.state.config.borrow().settings.inline_images {
+                        let picture = self.avatar_picture(&avatar);
+                        self.output.set_next_prefix(&picture);
+                    }
                 }
                 Output::AvatarUpdated(avatar) => {
                     let id = avatar.id.clone().unwrap_or_default();
@@ -626,10 +661,19 @@ impl SessionView {
                 }
                 Output::InlineImage { url } => self.inline_image(&url),
                 Output::SettingsChanged(settings) => {
-                    self.state.config.borrow_mut().settings = settings;
+                    // Only what a command in this tab can have changed (/images, /speech): the
+                    // rest of this engine's copy may be older than what another tab has set.
+                    {
+                        let mut config = self.state.config.borrow_mut();
+                        config.settings.inline_images = settings.inline_images;
+                        config.settings.speak_output = settings.speak_output;
+                    }
                     if let Err(e) = self.state.save() {
                         self.output.notice(&e);
                     }
+                    // The other tabs take it up too (and this one the rest), once this is done.
+                    let state = self.state.clone();
+                    glib::idle_add_local_once(move || state.settings_changed());
                 }
                 Output::Tilemap { name, map } => {
                     let existing = self.tilemaps.borrow().get(&name).cloned();
@@ -809,6 +853,9 @@ impl SessionView {
                     }
                 };
                 let view = crate::puppet_view::PuppetView::new(&settings, submit, link);
+                // Keyboard macros work in a puppet's tab as in the character's.
+                let weak = Rc::downgrade(self);
+                view.input.connect_key(move |chord| weak.upgrade().is_some_and(|this| this.run_macro(chord)));
                 view.output.view.add_css_class(&self.font_class);
                 view.input.view.add_css_class(&self.font_class);
                 let title = format!("{name} ({})", self.title());
@@ -833,6 +880,11 @@ impl SessionView {
         self.puppets.borrow_mut().remove(&name);
         self.engine.borrow_mut().set_puppet_open(&name, false);
         true
+    }
+
+    /// The puppet whose tab `page` is, if it's one of this session's.
+    pub fn puppet_for_page(&self, page: &adw::TabPage) -> Option<Rc<crate::puppet_view::PuppetView>> {
+        self.puppets.borrow().values().find(|(_, p)| p == page).map(|(view, _)| view.clone())
     }
 
     /// Pages of open puppet tabs, so the window can close them with the session.
@@ -874,7 +926,7 @@ impl SessionView {
     fn show_avatar(&self, picture: &gtk::Picture, link: &AvatarLink, avatar: &familiar_engine::Avatar) {
         picture.set_tooltip_text(avatar.hover.as_deref());
         *link.borrow_mut() = avatar.click_url.clone().or(avatar.url.clone());
-        if let Some(url) = &avatar.url {
+        if let Some(url) = avatar.url.as_ref().filter(|_| self.state.config.borrow().settings.inline_images) {
             let picture = picture.downgrade();
             self.images.get(url, move |texture| {
                 if let Some(picture) = picture.upgrade() {
@@ -1013,6 +1065,22 @@ impl SessionView {
 
     #[cfg(feature = "webview")]
     fn ask_webview(self: &Rc<Self>, open: familiar_engine::WebViewOpen, world: &str, can_remember: bool) {
+        /// Requests kept while one is being asked about; a server can send any number.
+        const MAX_WAITING: usize = 4;
+        /// How long a "Block" stands for the server's further requests.
+        const BLOCKED_FOR: std::time::Duration = std::time::Duration::from_secs(60);
+        // One question at a time, not a dialog for each request.
+        if let Some(waiting) = self.webview_asking.borrow_mut().as_mut() {
+            if waiting.len() < MAX_WAITING && !waiting.iter().any(|w| w.id == open.id) {
+                waiting.push(open);
+            }
+            return;
+        }
+        if self.webview_blocked.get().is_some_and(|at| at.elapsed() < BLOCKED_FOR) {
+            // Said once, by the notice when it was blocked.
+            return;
+        }
+        *self.webview_asking.borrow_mut() = Some(Vec::new());
         let target = open.url.clone().unwrap_or_else(|| "a page it sent".into());
         let dialog = adw::AlertDialog::new(
             Some("Open a Web View?"),
@@ -1032,6 +1100,7 @@ impl SessionView {
         let world = world.to_string();
         dialog.connect_response(None, move |_, response| {
             let Some(this) = weak.upgrade() else { return };
+            let waiting = this.webview_asking.borrow_mut().take().unwrap_or_default();
             match response {
                 "once" => this.open_webview(open.clone()),
                 "always" => {
@@ -1043,7 +1112,16 @@ impl SessionView {
                     }
                     this.open_webview(open.clone());
                 }
-                _ => this.output.notice("Blocked a web view from the server."),
+                _ => {
+                    this.webview_blocked.set(Some(Instant::now()));
+                    this.output.notice("Blocked a web view from the server. (More it asks for in the next minute are blocked too.)");
+                    return;
+                }
+            }
+            // The ones that came while this was open: asked about in turn, or opened if the
+            // answer was "always".
+            for open in waiting {
+                this.webview(WebViewCommand::Open(open));
             }
         });
         dialog.present(Some(&self.root));

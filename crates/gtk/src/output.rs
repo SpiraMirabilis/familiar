@@ -30,6 +30,9 @@ enum Prompt {
     Partial,
 }
 
+/// Style tags kept before unused ones are dropped (see `drop_unused_tags`).
+const MIN_TAG_LIMIT: usize = 512;
+
 fn rgba(c: Rgb) -> gdk::RGBA {
     gdk::RGBA::new(c.0 as f32 / 255.0, c.1 as f32 / 255.0, c.2 as f32 / 255.0, 1.0)
 }
@@ -42,6 +45,8 @@ pub struct OutputView {
     max_lines: usize,
     tags: RefCell<HashMap<TagKey, gtk::TextTag>>,
     links: RefCell<HashMap<gtk::TextTag, Arc<str>>>,
+    /// How many style tags there may be before the ones no text uses are looked for.
+    tag_limit: Cell<usize>,
     notice_tag: gtk::TextTag,
     echo_tag: gtk::TextTag,
     /// Start of the current prompt, including the newline before it.
@@ -94,6 +99,7 @@ impl OutputView {
             max_lines: max_lines.max(100),
             tags: RefCell::default(),
             links: RefCell::default(),
+            tag_limit: Cell::new(MIN_TAG_LIMIT),
             notice_tag,
             echo_tag,
             prompt_mark,
@@ -122,6 +128,8 @@ impl OutputView {
         let adj = self.scrolled.vadjustment();
         let follow = self.follow.clone();
         let pointer_down = Rc::new(Cell::new(false));
+        // A key that scrolls (Page Up, the arrows) is being handled.
+        let key_scroll = Rc::new(Cell::new(false));
 
         let at_bottom = |adj: &gtk::Adjustment| adj.value() >= adj.upper() - adj.page_size() - 4.0;
         // Not before the view has a size: scrolling a view with no height makes GtkTextView put
@@ -136,8 +144,9 @@ impl OutputView {
         {
             let follow = follow.clone();
             let pointer_down = pointer_down.clone();
+            let key_scroll = key_scroll.clone();
             adj.connect_value_changed(move |adj| {
-                if pointer_down.get() {
+                if pointer_down.get() || key_scroll.get() {
                     // Dragging the scrollbar, or a selection that auto-scrolls.
                     follow.set(at_bottom(adj));
                 } else if follow.get() && !at_bottom(adj) {
@@ -163,7 +172,11 @@ impl OutputView {
             let adj = adj.clone();
             scroll.connect_scroll(move |_, _, dy| {
                 if dy < 0.0 {
-                    follow.set(false);
+                    // Only if there's somewhere to scroll to: otherwise nothing moves, and
+                    // nothing would show that later output isn't being followed.
+                    if adj.upper() - adj.page_size() > adj.lower() + 1.0 {
+                        follow.set(false);
+                    }
                 } else {
                     let follow = follow.clone();
                     let adj = adj.clone();
@@ -180,12 +193,39 @@ impl OutputView {
         legacy.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let adj = adj.clone();
+            let follow = follow.clone();
             legacy.connect_event(move |_, event| {
                 match event.event_type() {
-                    gdk::EventType::ButtonPress => pointer_down.set(true),
-                    gdk::EventType::ButtonRelease => {
+                    // Not the button that opens the context menu: the menu takes its release,
+                    // which would leave this set.
+                    gdk::EventType::ButtonPress => {
+                        let secondary = event.downcast_ref::<gdk::ButtonEvent>().is_some_and(|e| e.button() == gdk::BUTTON_SECONDARY);
+                        pointer_down.set(!secondary);
+                    }
+                    // Dragging on a touchscreen scrolls too.
+                    gdk::EventType::TouchBegin => pointer_down.set(true),
+                    gdk::EventType::ButtonRelease | gdk::EventType::TouchEnd | gdk::EventType::TouchCancel => {
                         pointer_down.set(false);
                         follow.set(at_bottom(&adj));
+                    }
+                    // Keys that scroll the output when it has the focus. Follow again afterwards
+                    // only if they left the view at the bottom.
+                    gdk::EventType::KeyPress => {
+                        let key = event.downcast_ref::<gdk::KeyEvent>().map(|e| e.keyval());
+                        use gdk::Key;
+                        let up = key.is_some_and(|key| [Key::Page_Up, Key::Up, Key::Home, Key::KP_Page_Up, Key::KP_Up, Key::KP_Home].contains(&key));
+                        let down = key.is_some_and(|key| [Key::Page_Down, Key::Down, Key::End, Key::KP_Page_Down, Key::KP_Down, Key::KP_End].contains(&key));
+                        // As for the wheel: only if there's somewhere to scroll up to.
+                        if up && adj.upper() - adj.page_size() > adj.lower() + 1.0 {
+                            follow.set(false);
+                        }
+                        if (up || down) && !key_scroll.replace(true) {
+                            let (follow, adj, key_scroll) = (follow.clone(), adj.clone(), key_scroll.clone());
+                            glib::timeout_add_local_once(std::time::Duration::from_millis(250), move || {
+                                key_scroll.set(false);
+                                follow.set(at_bottom(&adj));
+                            });
+                        }
                     }
                     _ => {}
                 }
@@ -193,11 +233,25 @@ impl OutputView {
             });
         }
         self.scrolled.add_controller(legacy);
+
+        // A flick on a touchscreen keeps scrolling after the finger lifts; follow again when it
+        // comes to rest at the bottom.
+        self.scrolled.connect_edge_reached(move |_, edge| {
+            if edge == gtk::PositionType::Bottom {
+                follow.set(true);
+            }
+        });
     }
 
     fn link_at(&self, x: f64, y: f64) -> Option<Arc<str>> {
         let (bx, by) = self.view.window_to_buffer_coords(gtk::TextWindowType::Widget, x as i32, y as i32);
         let iter = self.view.iter_at_location(bx, by)?;
+        // The nearest character is given for a place with no text (below the last line, past a
+        // line's end, in the margin), so check that this one is under the pointer.
+        let at = self.view.iter_location(&iter);
+        if bx < at.x() || bx >= at.x() + at.width() || by < at.y() || by >= at.y() + at.height() {
+            return None;
+        }
         let links = self.links.borrow();
         iter.tags().iter().find_map(|tag| links.get(tag).cloned())
     }
@@ -376,7 +430,8 @@ impl OutputView {
         let start = self.buffer.iter_at_line(first).unwrap_or_else(|| self.buffer.start_iter());
         let text = self.buffer.text(&start, &self.buffer.end_iter(), false);
         let lines: Vec<&str> = text.trim_end_matches('\n').lines().collect();
-        lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
+        // Without the placeholders that stand for pictures (avatars, inline images).
+        lines[lines.len().saturating_sub(n)..].iter().map(|l| l.replace("\u{fffc} ", "").replace('\u{fffc}', "")).collect()
     }
 
     pub fn clear(&self) {
@@ -403,6 +458,29 @@ impl OutputView {
         if !dead.is_empty() {
             self.tags.borrow_mut().retain(|_, tag| !dead.contains(tag));
         }
+        self.drop_unused_tags();
+    }
+
+    /// Every colour and attribute combination has a tag too, and truecolor gradients make
+    /// thousands. Once there are many, drops the ones whose text has scrolled out.
+    fn drop_unused_tags(&self) {
+        let mut tags = self.tags.borrow_mut();
+        if tags.len() <= self.tag_limit.get() {
+            return;
+        }
+        let start = self.buffer.start_iter();
+        let table = self.buffer.tag_table();
+        tags.retain(|_, tag| {
+            let mut iter = start;
+            let used = iter.has_tag(tag) || iter.forward_to_tag_toggle(Some(tag));
+            if !used {
+                table.remove(tag);
+            }
+            used
+        });
+        // Not again until there are as many more, so a buffer that really uses this many isn't
+        // searched on every trim.
+        self.tag_limit.set((tags.len() * 2).max(MIN_TAG_LIMIT));
     }
 
     fn trim(&self) {
