@@ -154,8 +154,13 @@ return 1;
 "The text is checked before it is evaluated, since evaluating is running code: outside its";
 "strings it may hold only what literals are made of, which leaves no way to write a call or";
 "an assignment.";
+"A programmer's literal is evaluated as the programmer. A player who isn't one can't call";
+"eval(), so theirs is evaluated as this verb's owner, which the check makes safe.";
 {text} = args;
-set_task_perms(caller_perms());
+who = caller_perms();
+if (!valid(who) || who.programmer)
+  set_task_perms(who);
+endif
 if (typeof(text) != STR)
   raise(E_INVARG, "The value isn't a MOO literal");
 endif

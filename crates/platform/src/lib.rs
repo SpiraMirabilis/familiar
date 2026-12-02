@@ -31,7 +31,9 @@ pub fn which(program: &str) -> Option<PathBuf> {
     let paths = std::env::var_os("PATH")?;
     let extensions: Vec<String> = if cfg!(windows) {
         let list = std::env::var("PATHEXT").unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".into());
-        std::iter::once(String::new()).chain(list.split(';').filter(|e| !e.is_empty()).map(str::to_string)).collect()
+        // The name as it is comes last: beside `code.cmd` there can be a `code` that is a
+        // shell script for other systems, which Windows can't run.
+        list.split(';').filter(|e| !e.is_empty()).map(str::to_string).chain(std::iter::once(String::new())).collect()
     } else {
         vec![String::new()]
     };
@@ -120,8 +122,12 @@ pub fn notify(app: &str, title: &str, body: &str) {
     }
     #[cfg(not(any(windows, target_os = "macos")))]
     {
+        // The body is markup to a notification service, and this one is a line from a world:
+        // `<Public> Bob: hi` would lose its channel, and a server could put a link or a
+        // picture in it. The title is plain text.
+        let body = body.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let mut command = Command::new("notify-send");
-        command.args(["-a", app, "--", title, body]);
+        command.args(["-a", app, "--", title, &body]);
         let _ = spawn_reaped(&mut command);
     }
 }

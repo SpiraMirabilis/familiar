@@ -224,6 +224,20 @@ fn templates_and_keys() {
     assert_eq!(key_chord("F11").as_deref(), Some("F11"));
     assert_eq!(key_chord("PageUp").as_deref(), Some("Page_Up"));
     assert_eq!(key_chord("Gizmo"), None);
+    // Punctuation keys go by their names, as the clients match macros.
+    assert_eq!(key_chord(";").as_deref(), Some("semicolon"));
+    assert_eq!(key_chord("Control+/").as_deref(), Some("Ctrl+slash"));
+    assert_eq!(key_chord("5").as_deref(), Some("5"));
+}
+
+#[test]
+fn old_macros_can_be_on_the_comma_key() {
+    let m = old_macro(r#"F2,"look""#).unwrap();
+    assert_eq!((m.key.as_str(), m.command.as_str(), m.insert), ("F2", "look", false));
+    let m = old_macro(r#",,"say, hi",T"#).unwrap();
+    assert_eq!((m.key.as_str(), m.command.as_str(), m.insert), ("comma", "say, hi", true));
+    let m = old_macro(r#"Control+,,"x""#).unwrap();
+    assert_eq!(m.key, "Ctrl+comma");
 }
 
 #[test]

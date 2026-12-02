@@ -607,6 +607,8 @@ pub fn key_chord(raw: &str) -> Option<String> {
         name.to_string()
     } else if lower.len() > 1 && lower.starts_with('f') && lower[1..].parse::<u8>().is_ok_and(|n| (1..=24).contains(&n)) {
         format!("F{}", &lower[1..])
+    } else if let Some(name) = punctuation_name(rest) {
+        name.to_string()
     } else if rest.chars().count() == 1 {
         rest.to_uppercase()
     } else {
@@ -615,9 +617,30 @@ pub fn key_chord(raw: &str) -> Option<String> {
     Some(format!("{mods}{key}"))
 }
 
+/// The name of a punctuation key: macros are matched by key name ("semicolon"), not by the
+/// character the key types.
+fn punctuation_name(key: &str) -> Option<&'static str> {
+    Some(match key {
+        ";" => "semicolon",
+        "'" => "apostrophe",
+        "," => "comma",
+        "." => "period",
+        "/" => "slash",
+        "\\" => "backslash",
+        "[" => "bracketleft",
+        "]" => "bracketright",
+        "-" => "minus",
+        "=" => "equal",
+        "`" => "grave",
+        _ => return None,
+    })
+}
+
 /// The old one-line macro form: `KEY,"text"` with an optional `,T` (type into the input).
 fn old_macro(raw: &str) -> Option<Macro> {
-    let (key, rest) = raw.split_once(',')?;
+    // At the comma before the text's quote, since the key can be the comma key itself.
+    let comma = raw.find(",\"").or_else(|| raw.find(','))?;
+    let (key, rest) = (&raw[..comma], &raw[comma + 1..]);
     let rest = rest.trim();
     let insert = rest.ends_with("\",T");
     let text = if insert { &rest[..rest.len() - 2] } else { rest };

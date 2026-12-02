@@ -5,6 +5,7 @@ pub mod directory;
 pub mod examples;
 pub mod paths;
 mod rules;
+mod sync;
 
 pub use address::Address;
 pub use rules::{Alias, Highlight, Macro, Pattern, Rules, Scope, Trigger};
@@ -22,30 +23,83 @@ const OLD_APP_DIR: &str = "mu-client";
 /// The client's name, for the UI and for servers that ask (telnet TTYPE, MCP, GMCP).
 pub const APP_NAME: &str = "Familiar";
 
+/// What [`Config::load`] migrated on its own, for the next [`migrate_old_dirs`] to report.
+static MIGRATED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Copies settings and data from the pre-release folder name (`mu-client`) the first time the
 /// new folders are missing. Copies rather than moves, so an older build still finds its files.
-/// Returns what was copied, to tell the user.
+/// Returns what was copied and what couldn't be, to tell the user.
+///
+/// [`Config::load`] does this itself when the default config isn't there yet, so a frontend
+/// that loads before it migrates still gets the old settings; what that did is returned here.
 pub fn migrate_old_dirs() -> Vec<String> {
+    let mut done = MIGRATED.lock().map(|mut m| std::mem::take(&mut *m)).unwrap_or_default();
+    done.extend(migrate());
+    done
+}
+
+fn migrate() -> Vec<String> {
     let mut done = Vec::new();
     let pairs = [(dirs::config_dir(), config_dir()), (dirs::data_local_dir(), data_dir())];
     for (base, new) in pairs {
         let Some(old) = base.map(|b| b.join(OLD_APP_DIR)) else { continue };
-        if old.is_dir() && !new.exists() && copy_dir(&old, &new).is_ok() {
-            done.push(format!("Copied {} to {}", old.display(), new.display()));
+        if old.is_dir() && !new.exists() {
+            done.push(migrate_dir(&old, &new));
         }
     }
     done
 }
 
-fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
+/// Copies `old` to `new`, which doesn't exist: into a folder beside `new` first, renamed into
+/// place when it's complete, so that a copy that was interrupted is made again next time
+/// instead of leaving half the settings behind for good. Returns what to tell the user.
+fn migrate_dir(old: &Path, new: &Path) -> String {
+    let mut name = new.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".migrating-{}", std::process::id()));
+    let tmp = new.with_file_name(name);
+    let _ = std::fs::remove_dir_all(&tmp);
+    let mut failed = Vec::new();
+    let result = copy_dir(old, &tmp, 0, &mut failed).and_then(|()| std::fs::rename(&tmp, new));
+    match result {
+        Ok(()) if failed.is_empty() => format!("Copied {} to {}", old.display(), new.display()),
+        Ok(()) => format!("Copied {} to {}, except for {} (the first: {})", old.display(), new.display(), plural(failed.len(), "file"), failed[0]),
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&tmp);
+            // Another client may have got there first.
+            if new.exists() {
+                return format!("Copied {} to {}", old.display(), new.display());
+            }
+            format!("Couldn't copy {} to {}: {e}", old.display(), new.display())
+        }
+    }
+}
+
+fn plural(n: usize, what: &str) -> String {
+    if n == 1 { format!("1 {what}") } else { format!("{n} {what}s") }
+}
+
+/// Copies a folder. A file or folder that can't be read is left out and named in `failed`,
+/// rather than stopping the rest. Files are private to the user, as the config (which holds
+/// logins) and what's written beside it are.
+fn copy_dir(from: &Path, to: &Path, depth: usize, failed: &mut Vec<String>) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
-        let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
-            copy_dir(&entry.path(), &target)?;
-        } else {
-            std::fs::copy(entry.path(), &target)?;
+        let (source, target) = (entry.path(), to.join(entry.file_name()));
+        // Following links, so a linked folder or file is copied as what it points to.
+        let copied = match std::fs::metadata(&source) {
+            // A link back up the tree would otherwise never end.
+            Ok(meta) if meta.is_dir() && depth >= 32 => Err(std::io::Error::other("too deeply nested")),
+            Ok(meta) if meta.is_dir() => copy_dir(&source, &target, depth + 1, failed),
+            Ok(_) => std::fs::copy(&source, &target).map(|_| paths::make_private(&target)),
+            Err(e) => Err(e),
+        };
+        if let Err(e) = copied {
+            // Running out of room fails every file after this one too.
+            if e.kind() == std::io::ErrorKind::StorageFull {
+                return Err(e);
+            }
+            failed.push(format!("{}: {e}", source.display()));
         }
     }
     Ok(())
@@ -55,10 +109,28 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
 pub enum Error {
     #[error("{path}: {source}")]
     Io { path: PathBuf, source: std::io::Error },
-    #[error("{path}: {source}")]
-    Parse { path: PathBuf, source: toml::de::Error },
+    /// Shown without the line of the file the mistake is on, which toml's own message quotes:
+    /// that line can be a character's login, password and all.
+    #[error("{}: {}", .path.display(), parse_summary(.source, *.line))]
+    Parse { path: PathBuf, source: Box<toml::de::Error>, line: Option<usize> },
     #[error(transparent)]
     Serialize(#[from] toml::ser::Error),
+}
+
+fn parse_summary(source: &toml::de::Error, line: Option<usize>) -> String {
+    match line {
+        Some(line) => format!("line {line}: {}", source.message()),
+        None => source.message().to_string(),
+    }
+}
+
+impl Error {
+    fn parse(path: &Path, text: &str, mut source: toml::de::Error) -> Self {
+        let line = source.span().map(|span| text[..span.start.min(text.len())].matches('\n').count() + 1);
+        // So that nothing that prints the source quotes the file either.
+        source.set_input(None);
+        Self::Parse { path: path.into(), source: Box::new(source), line }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -467,14 +539,22 @@ pub fn startup_script_path() -> PathBuf {
     config_dir().join("startup.js")
 }
 
+/// Where something kept under a world's name is: `dir/<name><ext>`, with a name that only
+/// this world has. A file from before names were made that way is moved to it.
+fn world_path(dir: &str, world: &str, fallback: &str, ext: &str) -> PathBuf {
+    let dir = data_dir().join(dir);
+    let (name, old) = paths::unique_file_name(world, fallback);
+    paths::claim(dir.join(format!("{name}{ext}")), dir.join(format!("{old}{ext}")))
+}
+
 /// Where a world's map is saved.
 pub fn map_path(world: &str) -> PathBuf {
-    data_dir().join("maps").join(format!("{}.json", paths::file_name(world, "map")))
+    world_path("maps", world, "map", ".json")
 }
 
 /// Where a world's input command history is saved.
 pub fn history_path(world: &str) -> PathBuf {
-    data_dir().join("history").join(format!("{}.txt", paths::file_name(world, "world")))
+    world_path("history", world, "world", ".txt")
 }
 
 /// Moves what's kept under a world's name (its map, history, agent folder) when the world is
@@ -489,7 +569,7 @@ pub fn rename_world_files(from: &str, to: &str) {
 
 /// Where an agent working on a world runs, so it can keep notes about the world there.
 pub fn agent_dir(world: &str) -> PathBuf {
-    data_dir().join("agents").join(paths::file_name(world, "world"))
+    world_path("agents", world, "world", "")
 }
 
 pub fn log_dir() -> PathBuf {
@@ -505,7 +585,14 @@ pub fn log_path(name: &str) -> PathBuf {
 
 /// Where a character's restore log (the end of its last session's output) is kept.
 pub fn restore_log_path(world: &str, character: &str) -> PathBuf {
-    data_dir().join("restore").join(format!("{}-{}.txt", paths::file_name(world, "world"), paths::file_name(character, "character")))
+    let dir = data_dir().join("restore");
+    let (world_name, character_name) = (paths::file_name(world, "world"), paths::file_name(character, "character"));
+    let old = format!("{world_name}-{character_name}");
+    // The two names joined say which is which only if neither was changed to make it safe and
+    // the world's has no `-` of its own ("a-b" and "c" would be "a" and "b-c" too).
+    let plain = world_name == world && character_name == character && !world.contains('-');
+    let name = if plain { old.clone() } else { format!("{old}-{}", paths::tag(format!("{world}\0{character}").as_bytes())) };
+    paths::claim(dir.join(format!("{name}.txt")), dir.join(format!("{old}.txt")))
 }
 
 impl Config {
@@ -569,21 +656,49 @@ impl Config {
     }
 
     /// Loads the config, or returns the default if the file doesn't exist yet.
+    ///
+    /// If it's the default config that doesn't exist yet, settings from the pre-release folder
+    /// are copied first ([`migrate_old_dirs`]), whether or not the frontend has done that.
     pub fn load(path: &Path) -> Result<Self, Error> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => toml::from_str(&text).map_err(|source| Error::Parse { path: path.into(), source }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(source) => Err(Error::Io { path: path.into(), source }),
+        let mut text = std::fs::read_to_string(path);
+        if matches!(&text, Err(e) if e.kind() == std::io::ErrorKind::NotFound) && path == default_config_path() {
+            let done = migrate();
+            if !done.is_empty() {
+                if let Ok(mut migrated) = MIGRATED.lock() {
+                    migrated.extend(done);
+                }
+                text = std::fs::read_to_string(path);
+            }
         }
+        let config = match text {
+            Ok(text) => {
+                // A config from before saves were private, or one copied from somewhere.
+                paths::make_private(path);
+                match toml::from_str(&text) {
+                    Ok(config) => config,
+                    Err(source) => {
+                        sync::forget(path);
+                        return Err(Error::parse(path, &text, source));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Err(source) => return Err(Error::Io { path: path.into(), source }),
+        };
+        sync::loaded(path, &config);
+        Ok(config)
     }
 
     /// Saves by writing a temporary file and renaming it over the old one, so a crash can't leave
     /// a half-written config. Uses owner-only permissions on Unix because config.toml may hold
     /// bouncer passwords and character logins.
+    ///
+    /// What is written is the file as it is on disk now with this config's changes since it
+    /// was loaded (or last saved) made to it, rather than this config alone. So what another
+    /// running client saved meanwhile, or what was added to the file by hand, stays, and so do
+    /// keys this version doesn't know (a newer version's settings). See [`sync`].
     pub fn save(&self, path: &Path) -> Result<(), Error> {
-        let text = toml::to_string_pretty(self)?;
-        let io_err = |source| Error::Io { path: path.into(), source };
-        paths::write_atomic_private(path, text.as_bytes()).map_err(io_err)
+        sync::save(self, path)
     }
 }
 

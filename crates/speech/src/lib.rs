@@ -5,6 +5,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
+use std::time::{Duration, Instant};
+
+/// How long after the speech service couldn't be reached before it's tried again.
+const RETRY_AFTER: Duration = Duration::from_secs(10);
 
 #[cfg(all(unix, not(target_os = "macos")))]
 #[path = "ssip.rs"]
@@ -36,6 +40,10 @@ fn run(app: String, commands: mpsc::Receiver<Command>, errors: mpsc::Sender<Stri
     let mut backend: Option<Backend> = None;
     // Report a failure once, not for every line.
     let mut reported = false;
+    // When connecting last failed. It isn't tried again for a while: each try can take a
+    // moment (it may start the speech service), and with every line of a busy world waiting
+    // for one, the lines would pile up faster than they were given up on.
+    let mut failed: Option<Instant> = None;
     for command in commands {
         match &command {
             Command::Say(seq, _) if *seq != stops.load(Ordering::SeqCst) => continue,
@@ -43,12 +51,17 @@ fn run(app: String, commands: mpsc::Receiver<Command>, errors: mpsc::Sender<Stri
             _ => {}
         }
         if backend.is_none() {
+            if failed.is_some_and(|at| at.elapsed() < RETRY_AFTER) {
+                continue;
+            }
             match Backend::connect(&app) {
                 Ok(b) => {
                     backend = Some(b);
                     reported = false;
+                    failed = None;
                 }
                 Err(e) => {
+                    failed = Some(Instant::now());
                     if !reported {
                         let _ = errors.send(format!("Speech isn't available ({e}).{}", backend::HINT));
                         reported = true;

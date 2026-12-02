@@ -53,10 +53,25 @@ impl Lang {
 enum Carry {
     #[default]
     Code,
-    /// Inside a block comment: MOO `/* */`, MUF `( )` or Lua `--[[ ]]`.
-    Comment,
-    /// Inside a Lua `[[ ]]` string.
-    LongString,
+    /// Inside a block comment: MOO `/* */`, MUF `( )` or Lua `--[[ ]]`. For Lua, with the
+    /// number of `=` between its brackets (`--[==[ ]==]` is 2), which its end has to match.
+    Comment(usize),
+    /// Inside a Lua `[[ ]]` string, with its number of `=` likewise.
+    LongString(usize),
+}
+
+/// If a Lua long bracket (`[[`, `[=[`, ...) opens at `chars[i]`: its number of `=`.
+fn long_bracket(chars: &[char], i: usize) -> Option<usize> {
+    if chars.get(i) != Some(&'[') {
+        return None;
+    }
+    let level = chars[i + 1..].iter().take_while(|c| **c == '=').count();
+    (chars.get(i + 1 + level) == Some(&'[')).then_some(level)
+}
+
+/// Whether the Lua long bracket of `level` closes at `chars[i]`.
+fn long_bracket_ends(chars: &[char], i: usize, level: usize) -> bool {
+    chars.get(i) == Some(&']') && chars[i + 1..].iter().take(level).filter(|c| **c == '=').count() == level && chars.get(i + 1 + level) == Some(&']')
 }
 
 /// The block words on one line, lowercased, outside strings and comments.
@@ -67,24 +82,24 @@ fn line_words(line: &str, lang: Lang, carry: &mut Carry) -> Vec<String> {
     while i < chars.len() {
         let c = chars[i];
         match *carry {
-            Carry::Comment => {
+            Carry::Comment(level) => {
                 let end = match lang {
                     Lang::Moo => c == '*' && chars.get(i + 1) == Some(&'/'),
                     Lang::Muf => c == ')',
-                    Lang::Lua => c == ']' && chars.get(i + 1) == Some(&']'),
+                    Lang::Lua => long_bracket_ends(&chars, i, level),
                 };
                 if end {
                     *carry = Carry::Code;
-                    i += if lang == Lang::Muf { 1 } else { 2 };
+                    i += if lang == Lang::Muf { 1 } else { 2 + level };
                 } else {
                     i += 1;
                 }
                 continue;
             }
-            Carry::LongString => {
-                if c == ']' && chars.get(i + 1) == Some(&']') {
+            Carry::LongString(level) => {
+                if long_bracket_ends(&chars, i, level) {
                     *carry = Carry::Code;
-                    i += 2;
+                    i += 2 + level;
                 } else {
                     i += 1;
                 }
@@ -103,26 +118,27 @@ fn line_words(line: &str, lang: Lang, carry: &mut Carry) -> Vec<String> {
         }
         match lang {
             Lang::Moo if c == '/' && chars.get(i + 1) == Some(&'*') => {
-                *carry = Carry::Comment;
+                *carry = Carry::Comment(0);
                 i += 2;
                 continue;
             }
             Lang::Muf if c == '(' => {
-                *carry = Carry::Comment;
+                *carry = Carry::Comment(0);
                 i += 1;
                 continue;
             }
             Lang::Lua if c == '-' && chars.get(i + 1) == Some(&'-') => {
-                if chars.get(i + 2) == Some(&'[') && chars.get(i + 3) == Some(&'[') {
-                    *carry = Carry::Comment;
-                    i += 4;
+                if let Some(level) = long_bracket(&chars, i + 2) {
+                    *carry = Carry::Comment(level);
+                    i += 4 + level;
                     continue;
                 }
                 break; // A line comment.
             }
-            Lang::Lua if c == '[' && chars.get(i + 1) == Some(&'[') => {
-                *carry = Carry::LongString;
-                i += 2;
+            Lang::Lua if long_bracket(&chars, i).is_some() => {
+                let level = long_bracket(&chars, i).unwrap_or(0);
+                *carry = Carry::LongString(level);
+                i += 2 + level;
                 continue;
             }
             _ => {}
@@ -134,7 +150,9 @@ fn line_words(line: &str, lang: Lang, carry: &mut Carry) -> Vec<String> {
                 continue;
             }
             let start = i;
-            while i < chars.len() && !chars[i].is_whitespace() && chars[i] != '"' && chars[i] != '(' {
+            // To the next space: a `(` or `"` inside a word (`foo(bar`) is part of it, and
+            // starts a comment or a string only at the start of one.
+            while i < chars.len() && !chars[i].is_whitespace() {
                 i += 1;
             }
             words.push(chars[start..i].iter().collect::<String>().to_lowercase());
@@ -375,6 +393,35 @@ function f(x)
   end
 end";
         assert_eq!(reindent(code, Lang::Lua, "  "), expected);
+    }
+
+    #[test]
+    fn lua_long_brackets_have_levels() {
+        let code = "\
+if x then
+local s = [==[ end ]] if
+end ]==]
+--[=[ a comment
+end ]] still it
+]=]
+y()
+end";
+        let expected = "\
+if x then
+  local s = [==[ end ]] if
+end ]==]
+  --[=[ a comment
+end ]] still it
+]=]
+  y()
+end";
+        assert_eq!(reindent(code, Lang::Lua, "  "), expected);
+    }
+
+    #[test]
+    fn muf_words_can_hold_brackets_and_quotes() {
+        let code = ": main\nfoo(if bar\"if\nbaz\n;";
+        assert_eq!(reindent(code, Lang::Muf, "  "), ": main\n  foo(if bar\"if\n  baz\n;");
     }
 
     #[test]

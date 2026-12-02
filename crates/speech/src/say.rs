@@ -44,7 +44,9 @@ fn run(queue: mpsc::Receiver<(u64, String)>, stops: Arc<AtomicU64>, speaking: Ar
         };
         // Write stdin outside the lock so `stop()` can kill `say` even if text exceeds the pipe buffer.
         if let Some(mut stdin) = stdin {
-            let _ = stdin.write_all(text.as_bytes());
+            // `say` takes `[[` as the start of a command to it ([[volm 0]], [[slnc 600000]]),
+            // and this is text from a world.
+            let _ = stdin.write_all(text.replace("[[", "[ [").as_bytes());
         }
         // Polling rather than wait(): the lock has to be free for stop() to kill the process.
         loop {

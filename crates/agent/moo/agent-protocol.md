@@ -33,7 +33,7 @@ Each tool object has these fields:
 
 | Field | |
 |---|---|
-| `name` | Required. Letters, digits, `_`, `-` and `.`. |
+| `name` | Required. Letters, digits, `_`, `-` and `.`, 64 at most. The client leaves out a tool with any other name, and one whose name another tool before it has. It offers a `.` to agents as `_` (their models don't take dots), so `verb.code` and `verb_code` are the same name. |
 | `description` | What the tool does, for the agent. Write it for a model: say what the arguments mean and what comes back. |
 | `input_schema` | A JSON Schema object for the arguments. `"type": "object"` is added if missing. |
 | `show` | Optional. What the player's world window shows when the tool is called: `"none"`, `"summary"` (the default; one line naming the tool, its arguments and whether it worked) or `"full"` (the summary and everything the tool returned). |

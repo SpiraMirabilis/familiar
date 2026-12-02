@@ -58,7 +58,8 @@ if (index(body, "mcp ") == 1)
   "The client's answer to our #$#mcp line, carrying its authentication key.";
   parsed = this:parse_keyvals(body[5..$]);
   key = typeof(parsed) == LIST ? `parsed[1]["authentication-key"] ! E_RANGE => ""' | "";
-  if (!key)
+  if (!key || session["key"])
+    "No key, or one already: the key is given once, and a later line can't replace it.";
     return 0;
   endif
   session["key"] = key;
@@ -85,7 +86,12 @@ if (index(body, "* ") == 1)
   endif
   key = rest[space + 1..colon - 1];
   {name, vals} = pending[tag];
-  vals[key] = {@`vals[key] ! E_RANGE => {}', rest[colon + 2..$]};
+  sofar = `vals[key] ! E_RANGE => {}';
+  if (length(sofar) >= 100000)
+    "More lines than any program has: stop keeping them.";
+    return 0;
+  endif
+  vals[key] = {@sofar, rest[colon + 2..$]};
   pending[tag] = {name, vals};
 elseif (index(body, ": ") == 1)
   "The end of a multiline message: #$#: <tag>";
@@ -124,6 +130,10 @@ else
   endif
   tag = `vals["_data-tag"] ! E_RANGE => ""';
   if (!tag)
+    return 0;
+  endif
+  if (!(tag in mapkeys(pending)) && length(mapkeys(pending)) >= 16)
+    "Too many messages begun and never finished.";
     return 0;
   endif
   pending[tag] = {name, vals};

@@ -16,4 +16,5 @@ dirs = "7.0.0"
 quick-xml = "0.37"
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
-toml = "1.2.2"
+# preserve_order: a saved config keeps its keys in the order they were written.
+toml = { version = "1.2.2", features = ["preserve_order"] }
