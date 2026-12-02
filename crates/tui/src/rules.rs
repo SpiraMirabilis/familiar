@@ -206,8 +206,8 @@ impl RulesView {
             let field = &mut form.fields[form.focus];
             match field.kind {
                 FieldKind::Toggle => {}
-                FieldKind::Multi => field.input.insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
-                _ => field.input.insert(&text.replace(['\r', '\n'], " ")),
+                FieldKind::Multi => field.input.insert(&crate::input::clean_paste(text, true)),
+                _ => field.input.insert(&crate::input::clean_paste(text, false)),
             }
         }
     }

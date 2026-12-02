@@ -144,14 +144,59 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// A panic on the main thread put the terminal back. If the app is still running after it (the
+/// panic was in a task, which tokio survives), the main loop takes the terminal again.
+static LEFT_ON_PANIC: AtomicBool = AtomicBool::new(false);
+/// What a panic on another thread said, for the main loop to show: printing it from there would
+/// land in the middle of the screen.
+static BACKGROUND_PANIC: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// The signals that end the app from outside: `kill`, and the terminal's window closing.
+struct Terminated {
+    #[cfg(unix)]
+    signals: Option<(tokio::signal::unix::Signal, tokio::signal::unix::Signal)>,
+}
+
+impl Terminated {
+    fn new() -> Self {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            Self { signals: signal(SignalKind::terminate()).ok().zip(signal(SignalKind::hangup()).ok()) }
+        }
+        #[cfg(not(unix))]
+        Self {}
+    }
+
+    /// Returns when one of them arrives.
+    async fn wait(&mut self) {
+        #[cfg(unix)]
+        if let Some((terminate, hangup)) = &mut self.signals {
+            tokio::select! {
+                _ = terminate.recv() => {}
+                _ = hangup.recv() => {}
+            }
+            return;
+        }
+        std::future::pending::<()>().await
+    }
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> std::io::Result<()> {
     let args = Args::parse();
-    // Restore the terminal if anything panics, so the shell stays usable.
+    // Restore the terminal if the main thread panics, so the shell stays usable. A panic on
+    // another thread (reading input, a download) doesn't end the app, so the screen stays.
     let default_hook = std::panic::take_hook();
+    let main_thread = std::thread::current().id();
     std::panic::set_hook(Box::new(move |info| {
-        leave(&mut std::io::stdout());
-        default_hook(info);
+        if std::thread::current().id() == main_thread {
+            leave(&mut std::io::stdout());
+            LEFT_ON_PANIC.store(true, Ordering::SeqCst);
+            default_hook(info);
+        } else if let Ok(mut said) = BACKGROUND_PANIC.lock() {
+            *said = Some(info.to_string());
+        }
     }));
 
     enter(&mut std::io::stdout())?;
@@ -179,16 +224,37 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
         }
     }
 
+    let mut terminated = Terminated::new();
     loop {
-        terminal.draw(|f| ui::draw(f, &mut app))?;
+        if LEFT_ON_PANIC.swap(false, Ordering::SeqCst) {
+            // A task panicked and the app went on: take the terminal back.
+            input.pause();
+            enter(&mut std::io::stdout())?;
+            input.resume();
+            terminal.clear()?;
+            app.toast("Something went wrong in the background (a bug): its report is on the terminal's main screen");
+        }
+        if let Some(said) = BACKGROUND_PANIC.lock().ok().and_then(|mut said| said.take()) {
+            app.toast(&format!("Something went wrong in the background (a bug): {said}"));
+        }
+        app.housekeeping();
+        // Not for the mouse only moving: nothing on screen follows it.
+        if !std::mem::take(&mut app.unchanged) {
+            terminal.draw(|f| ui::draw(f, &mut app))?;
+        }
         let wake = app.next_wake();
         tokio::select! {
+            _ = terminated.wait() => app.quit = true,
             Some(ev) = key_rx.recv() => {
+                let moved = |ev: &Event| matches!(ev, Event::Mouse(m) if m.kind == event::MouseEventKind::Moved);
+                let mut idle = moved(&ev);
                 app.on_event(ev);
                 // Take everything already typed (e.g. a paste without bracketed paste) at once.
                 while let Ok(ev) = key_rx.try_recv() {
+                    idle &= moved(&ev);
                     app.on_event(ev);
                 }
+                app.unchanged = idle && !app.animating();
             }
             Some(ev) = net_rx.recv() => {
                 app.on_net(ev);
@@ -218,7 +284,7 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
         if let Some(job) = app.external.take() {
             input.pause();
             leave(&mut std::io::stdout());
-            run_external(&mut app, job);
+            run_external(&mut app, job, &mut net_rx, &mut pty_rx, &mut agent_rx).await;
             enter(&mut std::io::stdout())?;
             input.resume();
             terminal.clear()?;
@@ -231,22 +297,45 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Runs an edit with the terminal handed over to the editor.
-fn run_external(app: &mut App, job: External) {
-    let result = app.document(&job).and_then(|(document, _, line)| {
-        let (mut command, name) = editor::command(&document.path, line);
-        let ran = match command.status() {
-            Ok(status) if status.success() => Ok(()),
-            Ok(status) => Err(format!("{name} exited with {status}")),
-            Err(e) => Err(format!("couldn't run {name}: {e}")),
-        };
-        match ran {
-            Ok(()) => document.finish(),
-            Err(e) => {
-                document.discard();
-                Err(e)
+/// Runs an edit with the terminal handed over to the editor. The worlds stay connected and
+/// their triggers keep working meanwhile; what arrives is on screen when the editor closes.
+async fn run_external(
+    app: &mut App,
+    job: External,
+    net_rx: &mut mpsc::UnboundedReceiver<app::NetEvent>,
+    pty_rx: &mut mpsc::UnboundedReceiver<(u64, term::PtyEvent)>,
+    agent_rx: &mut mpsc::UnboundedReceiver<familiar_agent::AgentRequest>,
+) {
+    let result = match app.document(&job) {
+        Ok((document, _, line)) => {
+            let (mut command, name) = editor::command(&document.path, line);
+            // On a thread of its own: waiting for it here would stop everything else.
+            let mut running = tokio::task::spawn_blocking(move || command.status());
+            let status = loop {
+                let wake = app.next_wake();
+                tokio::select! {
+                    status = &mut running => break status,
+                    Some(ev) = net_rx.recv() => app.on_net(ev),
+                    Some(ev) = pty_rx.recv() => app.on_pty(ev),
+                    Some(request) = agent_rx.recv() => app.on_agent(request),
+                    _ = tokio::time::sleep_until(wake.into()) => app.on_tick(),
+                }
+            };
+            let ran = match status {
+                Ok(Ok(status)) if status.success() => Ok(()),
+                Ok(Ok(status)) => Err(format!("{name} exited with {status}")),
+                Ok(Err(e)) => Err(format!("couldn't run {name}: {e}")),
+                Err(e) => Err(format!("couldn't run {name}: {e}")),
+            };
+            match ran {
+                Ok(()) => document.finish(),
+                Err(e) => {
+                    document.discard();
+                    Err(e)
+                }
             }
         }
-    });
+        Err(e) => Err(e),
+    };
     app.finish_edit(job, result);
 }

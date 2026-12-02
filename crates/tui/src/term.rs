@@ -59,6 +59,10 @@ struct Replies {
     evicted: usize,
     /// A cursor movement the emulator doesn't know, as one it does: see [`process`].
     moved: Vec<u8>,
+    /// The kitty keyboard protocol's flags, as the program pushed them (the last is current).
+    kitty: Vec<u16>,
+    /// xterm's modifyOtherKeys level, if the program set one.
+    modify_other_keys: u16,
 }
 
 /// Feeds a program's output to the emulator, with the tab movements it leaves out (`CSI n Z`
@@ -88,6 +92,31 @@ impl vt100::Callbacks for Replies {
                     col = if c == 'Z' { col.saturating_sub(1) / 8 * 8 } else { (col / 8 * 8 + 8).min(last) };
                 }
                 self.moved = format!("\x1b[{}G", col + 1).into_bytes();
+                return;
+            }
+            // How the program wants modified keys sent: the kitty protocol's flags (pushed, set
+            // and popped) and xterm's modifyOtherKeys. Only Enter with a modifier is sent that
+            // way here, which is what tells Shift+Enter from Enter.
+            (Some(b'>'), 'u', flags) => {
+                if self.kitty.len() < 32 {
+                    self.kitty.push(flags);
+                }
+                return;
+            }
+            (Some(b'='), 'u', flags) => {
+                match self.kitty.last_mut() {
+                    Some(top) => *top = flags,
+                    None => self.kitty.push(flags),
+                }
+                return;
+            }
+            (Some(b'<'), 'u', count) => {
+                let keep = self.kitty.len().saturating_sub(usize::from(count.max(1)));
+                self.kitty.truncate(keep);
+                return;
+            }
+            (Some(b'>'), 'm', 4) => {
+                self.modify_other_keys = params.get(1).and_then(|p| p.first()).copied().unwrap_or(0);
                 return;
             }
             // Device status: fine, and where the cursor is.
@@ -123,7 +152,9 @@ impl vt100::Callbacks for Replies {
 
 pub struct Term {
     parser: vt100::Parser<Replies>,
-    writer: Box<dyn Write + Send>,
+    /// What's typed goes to a thread that writes it, so a program that isn't reading (a big
+    /// paste into one that's busy) can't stop the client.
+    writer: std::sync::mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
     /// Columns and rows.
@@ -176,13 +207,21 @@ impl Term {
                 return Err(e.to_string());
             }
         };
-        let writer = match pair.master.take_writer() {
+        let mut pty_writer = match pair.master.take_writer() {
             Ok(w) => w,
             Err(e) => {
                 let _ = killer.kill();
                 return Err(e.to_string());
             }
         };
+        let (writer, to_write) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            for bytes in to_write {
+                if pty_writer.write_all(&bytes).and_then(|()| pty_writer.flush()).is_err() {
+                    return;
+                }
+            }
+        });
 
         let output = tx.clone();
         std::thread::spawn(move || {
@@ -334,8 +373,28 @@ impl Term {
     }
 
     fn send(&mut self, bytes: &[u8]) {
-        let _ = self.writer.write_all(bytes);
-        let _ = self.writer.flush();
+        let _ = self.writer.send(bytes.to_vec());
+    }
+
+    /// Enter with Shift or Ctrl held, which is a new line rather than "send" in the programs
+    /// that tell them apart: in the form the program asked for, or else as a line feed (Ctrl+J),
+    /// which is a new line to those and Enter to everything else.
+    fn modified_enter(&self, key: KeyEvent) -> Option<Vec<u8>> {
+        let mods = key.modifiers;
+        if key.code != KeyCode::Enter || !mods.intersects(KeyModifiers::SHIFT | KeyModifiers::CONTROL) {
+            return None;
+        }
+        let modifier = 1 + u8::from(mods.contains(KeyModifiers::SHIFT)) + 2 * u8::from(mods.contains(KeyModifiers::ALT)) + 4 * u8::from(mods.contains(KeyModifiers::CONTROL));
+        let callbacks = self.parser.callbacks();
+        Some(if callbacks.kitty.last().is_some_and(|flags| flags & 1 != 0) {
+            format!("\x1b[13;{modifier}u").into_bytes()
+        } else if callbacks.modify_other_keys > 0 {
+            format!("\x1b[27;{modifier};13~").into_bytes()
+        } else if mods.contains(KeyModifiers::ALT) {
+            b"\x1b\n".to_vec()
+        } else {
+            b"\n".to_vec()
+        })
     }
 
     pub fn key(&mut self, key: KeyEvent) {
@@ -359,7 +418,7 @@ impl Term {
                 }
             }
         }
-        let bytes = encode_key(key, self.screen().application_cursor());
+        let bytes = self.modified_enter(key).unwrap_or_else(|| encode_key(key, self.screen().application_cursor()));
         if !bytes.is_empty() {
             self.scroll_to_bottom();
             self.send(&bytes);
@@ -524,6 +583,25 @@ mod tests {
         assert_eq!(enc(KeyCode::F(1), none), "\x1bOP");
         assert_eq!(enc(KeyCode::F(5), none), "\x1b[15~");
         assert_eq!(encode_key(KeyEvent::new(KeyCode::Up, none), true), b"\x1bOA", "application cursor keys");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn modified_enter_is_sent_as_the_program_asked() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "sleep 5"]);
+        let mut term = Term::spawn(&command, (40, 5), 1, tx).unwrap();
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        assert_eq!(term.modified_enter(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)), None);
+        assert_eq!(term.modified_enter(shift_enter).unwrap(), b"\n", "a line feed until it asks for more");
+        term.feed(b"\x1b[>4;2m");
+        assert_eq!(term.modified_enter(shift_enter).unwrap(), b"\x1b[27;2;13~");
+        term.feed(b"\x1b[>5u");
+        assert_eq!(term.modified_enter(shift_enter).unwrap(), b"\x1b[13;2u");
+        assert_eq!(term.modified_enter(KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL)).unwrap(), b"\x1b[13;5u");
+        term.feed(b"\x1b[<1u\x1b[>4m");
+        assert_eq!(term.modified_enter(shift_enter).unwrap(), b"\n");
     }
 
     #[test]

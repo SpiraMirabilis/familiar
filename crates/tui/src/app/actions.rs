@@ -128,7 +128,7 @@ impl App {
             }
             "paste" => match crate::clipboard::paste() {
                 Some(text) => match self.current_input() {
-                    Some(input) => input.insert(&text.replace("\r\n", "\n").replace('\r', "\n")),
+                    Some(input) => input.insert(&clean_paste(&text, true)),
                     None => self.toast("Paste in a world's tab"),
                 },
                 None => self.toast("Can't read the clipboard here: use your terminal's paste key"),
@@ -294,7 +294,7 @@ impl App {
             Err(e) => return self.notice(&format!("Couldn't read {}: {e}", path.display())),
         };
         // BeipMU writes UTF-8; very old configs may be Windows-1252.
-        let text = String::from_utf8(bytes).unwrap_or_else(|e| e.into_bytes().iter().map(|&b| b as char).collect());
+        let text = String::from_utf8(bytes).unwrap_or_else(|e| encoding_rs::WINDOWS_1252.decode(e.as_bytes()).0.into_owned());
         let imported = familiar_import::config::import(&text);
         let summary = familiar_import::config::merge(&mut self.config, &imported);
         let mut report = summary.describe();

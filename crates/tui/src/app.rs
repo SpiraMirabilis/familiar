@@ -22,7 +22,7 @@ use crate::term::{PtyEvent, PtySender, Term, TermPos, TermSelection};
 use crate::form::{FieldKind, WorldForm};
 use familiar_engine::fuzzy;
 use crate::keyboard::KeysView;
-use crate::input::Input;
+use crate::input::{Input, clean_paste};
 use crate::session::{Effect, Panel, Session};
 
 /// An event from a connection: (session id, connection generation, event).
@@ -52,6 +52,10 @@ pub enum Tab {
     /// An `$EDITOR` running in the tab (an `EditorTab::id`).
     Editor(u64),
 }
+
+/// How long a toast stays, and how long a first Ctrl+C waits for the second.
+const TOAST_TIME: Duration = Duration::from_secs(4);
+const QUIT_TIME: Duration = Duration::from_secs(2);
 
 /// How often the output scrolls while a selection is held at its top or bottom edge.
 const AUTOSCROLL: Duration = Duration::from_millis(40);
@@ -239,6 +243,8 @@ pub struct Hits {
     pub map: Option<MapHit>,
     /// Where an editor tab's screen is.
     pub editor: Rect,
+    /// Where the sidebar's panel is drawn, under its tabs.
+    pub panel_body: Rect,
 }
 
 pub struct App {
@@ -293,6 +299,16 @@ pub struct App {
     pub keymap: Keymap,
     /// What was last searched for in the output, for Find Next with the search bar closed.
     last_find: Option<Box<Find>>,
+    /// The last event changed nothing on screen, so the next frame needn't be drawn.
+    pub unchanged: bool,
+    /// How far the keys window is scrolled.
+    pub help_scroll: u16,
+    /// The editor or agent whose program was sent a mouse press, and so gets what follows it
+    /// (the drag and the release) wherever the mouse goes.
+    pub(crate) term_mouse: Option<u64>,
+    /// The height of the output pane with a one-row input: what servers are told (NAWS), so
+    /// that typing a long line doesn't resize the world.
+    pub naws_height: u16,
 }
 
 impl App {
@@ -342,6 +358,10 @@ impl App {
             sounds: familiar_platform::SoundPlayer::new(),
             keymap,
             last_find: None,
+            unchanged: false,
+            help_scroll: 0,
+            term_mouse: None,
+            naws_height: 0,
         };
         if let Some(e) = config_error {
             app.toast(&format!("Couldn't read the config ({e}); changes won't be saved"));
@@ -607,8 +627,7 @@ impl App {
                 wake = wake.min(d);
             }
         }
-        let animating = self.sessions.iter().any(|s| s.status == Status::Connecting) || !self.toasts.is_empty() || self.quit_armed.is_some();
-        if animating {
+        if self.animating() {
             wake = wake.min(now + Duration::from_millis(120));
         }
         // A selection held at the edge of the output keeps scrolling without the mouse moving.
@@ -616,6 +635,11 @@ impl App {
             wake = wake.min(now + AUTOSCROLL);
         }
         wake
+    }
+
+    /// Something on screen changes with time alone.
+    pub fn animating(&self) -> bool {
+        self.sessions.iter().any(|s| s.status == Status::Connecting) || !self.toasts.is_empty() || self.quit_armed.is_some()
     }
 
     pub fn on_tick(&mut self) {
@@ -629,9 +653,20 @@ impl App {
                 self.apply(idx, out);
             }
         }
-        self.toasts.retain(|(_, at)| at.elapsed() < Duration::from_secs(4));
-        if self.quit_armed.is_some_and(|at| at.elapsed() > Duration::from_secs(2)) {
+        self.housekeeping();
+    }
+
+    /// What runs out with time. Before every frame, not only when nothing else is happening:
+    /// with output streaming in (or the mouse moving), the timer may never get its turn.
+    pub fn housekeeping(&mut self) {
+        let toasts = self.toasts.len();
+        self.toasts.retain(|(_, at)| at.elapsed() < TOAST_TIME);
+        if self.quit_armed.is_some_and(|at| at.elapsed() > QUIT_TIME) {
             self.quit_armed = None;
+            self.unchanged = false;
+        }
+        if self.toasts.len() != toasts {
+            self.unchanged = false;
         }
         self.sounds.tidy();
     }
@@ -639,11 +674,15 @@ impl App {
     /// The output pane was drawn at this size. Tells servers (NAWS) when it changes.
     pub fn set_view(&mut self, width: u16, height: u16) {
         self.view = (width, height);
-        if self.naws != (width, height) && width > 0 {
-            self.naws = (width, height);
-            for s in &mut self.sessions {
-                s.engine.set_window_size(width, height);
-            }
+        if width == 0 {
+            return;
+        }
+        // The height with a one-row input, so the size doesn't change with every long line
+        // typed; and only for the world on screen, whose pane this is (another tab's may have
+        // a sidebar this one doesn't).
+        self.naws = (width, if self.naws_height > 0 { self.naws_height } else { height });
+        if let Some((i, _)) = self.current() {
+            self.sessions[i].engine.set_window_size(self.naws.0, self.naws.1);
         }
     }
 

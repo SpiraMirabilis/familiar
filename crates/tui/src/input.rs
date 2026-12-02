@@ -341,11 +341,16 @@ impl Input {
 
     /// The word before the cursor and where it starts, for completion.
     pub fn current_word(&self) -> (usize, &str) {
+        // What the output's words are made of (`Buffer::words_starting`), so that a name can be
+        // completed straight after a quote or a bracket: `"Gan` completes `Gan`.
         let start = self.text[..self.cursor]
             .char_indices()
             .rev()
-            .find(|&(_, c)| c.is_whitespace())
+            .find(|&(_, c)| !(c.is_alphanumeric() || c == '_' || c == '-' || c == '\''))
             .map_or(0, |(i, c)| i + c.len_utf8());
+        let word = &self.text[start..self.cursor];
+        // Not the quote or dash a word can't start with.
+        let start = start + (word.len() - word.trim_start_matches(['\'', '-']).len());
         (start, &self.text[start..self.cursor])
     }
 
@@ -423,6 +428,29 @@ impl Input {
     }
 }
 
+/// Pasted text as an input box can hold and show it: line ends as `\n` (or as spaces where
+/// there's one line), tabs as spaces, and no other control characters. A terminal draws a tab
+/// or an escape character as nothing at all, so left in, the cursor would be somewhere other
+/// than where it's shown and an escape would go to the world unseen.
+pub fn clean_paste(text: &str, multiline: bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(if multiline { '\n' } else { ' ' });
+            }
+            '\t' => out.push_str("    "),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn column_to_byte(line: &str, col: usize) -> usize {
     let mut used = 0;
     for (i, g) in line.grapheme_indices(true) {
@@ -442,6 +470,26 @@ mod tests {
         let mut i = Input::new(50);
         i.insert(text);
         i
+    }
+
+    #[test]
+    fn pasted_text_is_made_showable() {
+        assert_eq!(clean_paste("a\r\nb\rc\nd", true), "a\nb\nc\nd");
+        assert_eq!(clean_paste("a\r\nb", false), "a b");
+        assert_eq!(clean_paste("\tif (x)\x1b[31m\x07", true), "    if (x)[31m", "tabs as spaces, no escapes or bells");
+        // What's laid out is then what's drawn: a column for every character.
+        let i = typed(&clean_paste("\ta", true));
+        assert_eq!(i.layout(20), (vec!["    a".to_string()], (5, 0)));
+    }
+
+    #[test]
+    fn the_word_to_complete_starts_after_punctuation() {
+        assert_eq!(typed("\"Gan").current_word(), (1, "Gan"));
+        assert_eq!(typed("say (to Gan").current_word(), (8, "Gan"));
+        assert_eq!(typed("give sword to 'Gan").current_word(), (15, "Gan"));
+        assert_eq!(typed("look at half-elf").current_word(), (8, "half-elf"));
+        assert_eq!(typed("page O'Br").current_word(), (5, "O'Br"));
+        assert_eq!(typed("hello ").current_word(), (6, ""));
     }
 
     #[test]

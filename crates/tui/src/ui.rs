@@ -51,6 +51,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         return;
     }
     let input_height = input_height(app, area.width);
+    // What servers are told is the pane with a one-row input: see `App::naws_height`.
+    app.naws_height = area.height.saturating_sub(5).max(1);
     let [tabs, body, input, status] =
         Layout::vertical([Constraint::Length(1), Constraint::Min(3), Constraint::Length(input_height), Constraint::Length(1)]).areas(area);
     draw_tabs(f, app, tabs);
@@ -160,8 +162,9 @@ fn first_keys(app: &App, ids: &[&str]) -> String {
 
 fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
     let pill = Span::styled(" ✦ Familiar ", Style::new().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
-    let mut x = area.x + pill.width() as u16 + 1;
-    let mut spans = vec![pill, Span::raw(" ")];
+    let start = area.x + pill.width() as u16 + 1;
+    let right = area.x + area.width;
+    let mut tabs: Vec<(Vec<Span>, u16)> = Vec::with_capacity(app.tabs.len());
     for (i, tab) in app.tabs.iter().enumerate() {
         let active = i == app.active;
         let (unread, important, status) = match tab {
@@ -191,12 +194,40 @@ fn draw_tabs(f: &mut Frame, app: &mut App, area: Rect) {
         }
         tab_spans.push(Span::styled(" ", style));
         let width: u16 = tab_spans.iter().map(|s| s.width() as u16).sum();
-        app.hits.tabs.push((Rect { x, y: area.y, width, height: 1 }, i));
+        tabs.push((tab_spans, width));
+    }
+    // With more tabs than fit, the bar starts at a later one, so the active tab is in view.
+    let room = right.saturating_sub(start);
+    let needed = |first: usize| -> u16 {
+        let through: u16 = tabs[first..=app.active.min(tabs.len() - 1)].iter().map(|(_, w)| w + 1).sum();
+        through.saturating_sub(1) + if first > 0 { 2 } else { 0 }
+    };
+    let mut first = 0;
+    while first < app.active && first + 1 < tabs.len() && needed(first) > room {
+        first += 1;
+    }
+    let mut x = start;
+    let mut spans = vec![pill, Span::raw(" ")];
+    if first > 0 {
+        spans.push(Span::styled("‹ ", Style::new().fg(ACCENT_2)));
+        x += 2;
+    }
+    let mut cut = false;
+    for (i, (tab_spans, width)) in tabs.into_iter().enumerate().skip(first) {
+        if x >= right {
+            cut = true;
+            break;
+        }
+        cut = x + width > right;
+        app.hits.tabs.push((Rect { x, y: area.y, width: width.min(right - x), height: 1 }, i));
         x += width + 1;
         spans.extend(tab_spans);
         spans.push(Span::raw(" "));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
+    if cut && area.width > 0 && area.height > 0 {
+        f.render_widget(Paragraph::new(Span::styled("›", Style::new().fg(ACCENT_2))), Rect { x: right - 1, y: area.y, width: 1, height: 1 });
+    }
 }
 
 // ----- Editor tabs -----
@@ -401,12 +432,31 @@ fn draw_output(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_toasts(f: &mut Frame, app: &App, area: Rect) {
-    for (n, (text, _)) in app.toasts.iter().rev().take(3).enumerate() {
-        let text = format!(" ✦ {text} ");
-        let w = (text.width() as u16).min(area.width.saturating_sub(4));
-        let r = Rect { x: area.x + area.width.saturating_sub(w + 2), y: area.y + n as u16, width: w, height: 1 };
-        f.render_widget(Clear, r);
-        f.render_widget(Paragraph::new(Span::styled(text, Style::new().fg(Color::White).bg(SELECTED_BG))), r);
+    // The newest at the top, each on as many rows as it needs (up to four) at the pane's width.
+    let width = (area.width.saturating_sub(4) as usize).min(72);
+    if width < 8 {
+        return;
+    }
+    let style = Style::new().fg(Color::White).bg(SELECTED_BG);
+    let mut y = area.y;
+    for (text, _) in app.toasts.iter().rev().take(3) {
+        let rows = buffer::wrap(text, width - 4);
+        let cut = rows.len() > 4;
+        let w = rows.iter().take(4).map(|r| text[r.clone()].trim_end().width()).max().unwrap_or(0) + 4;
+        for (n, range) in rows.into_iter().take(4).enumerate() {
+            if y >= area.y + area.height {
+                return;
+            }
+            let mut row = text[range].trim_end().to_string();
+            if cut && n == 3 {
+                row = truncate(&format!("{row}…"), w - 4);
+            }
+            let line = format!(" {} {row:<pad$} ", if n == 0 { "✦" } else { " " }, pad = (w - 4).saturating_sub(row.width()) + row.chars().count());
+            let r = Rect { x: area.x + area.width.saturating_sub(w as u16 + 2), y, width: w as u16, height: 1 };
+            f.render_widget(Clear, r);
+            f.render_widget(Paragraph::new(Span::styled(line, style)), r);
+            y += 1;
+        }
     }
 }
 
@@ -423,6 +473,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let panels = s.panels();
     s.panel = s.panel.min(panels.len().saturating_sub(1));
     let [tabs, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
+    app.hits.panel_body = body;
 
     let mut spans = Vec::new();
     let mut x = tabs.x;
@@ -594,7 +645,8 @@ fn truncate(text: &str, width: usize) -> String {
 // ----- Input -----
 
 fn input_height(app: &mut App, width: u16) -> u16 {
-    let inner = width.saturating_sub(6);
+    // The borders and the prompt glyph: what `draw_input` leaves for the text.
+    let inner = width.saturating_sub(4);
     let rows = app.current_input().map_or(1, |i| i.layout(inner).0.len() as u16);
     rows.clamp(1, 8) + 2
 }
@@ -734,7 +786,12 @@ fn draw_suggestions(f: &mut Frame, app: &mut App, input: Rect, output: Rect) {
     }
     let n = suggestions.len();
     app.suggestion = app.suggestion.min(n - 1);
-    let visible = n.min(8);
+    // Above the input, in the rows the output has: fewer of them on a short terminal.
+    let room = input.y.saturating_sub(output.y);
+    if room < 3 {
+        return;
+    }
+    let visible = n.min(8).min(room as usize - 2);
     let first = app.suggestion.saturating_sub(visible - 1);
     let height = visible as u16 + 2;
     let right = (output.x + output.width).min(input.x + input.width);
@@ -842,9 +899,11 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             draw_picker(f, p, r, true, &mut hits);
             app.hits.picker_items = hits;
         }
-        Some(Overlay::Help) => draw_help(f, app, centered(area, 96, 33)),
         Some(Overlay::World(form)) => draw_world_form(f, form, centered(area, 72, 21)),
         _ => {}
+    }
+    if matches!(app.overlay, Some(Overlay::Help)) {
+        draw_help(f, app, centered(area, 96, 33));
     }
 }
 
@@ -868,23 +927,29 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect, closable: bool, hits: &mut
         PickerKind::Palette => "Search commands",
         PickerKind::History => "Search history",
     };
-    let q = if p.query.is_empty() { Span::styled(placeholder, theme::faint().add_modifier(Modifier::ITALIC)) } else { Span::raw(p.query.text.clone()) };
+    let (shown, col) = window(&p.query.text, p.query.cursor, query.width.saturating_sub(2) as usize);
+    let q = if p.query.is_empty() { Span::styled(placeholder, theme::faint().add_modifier(Modifier::ITALIC)) } else { Span::raw(shown.to_string()) };
     f.render_widget(Paragraph::new(Line::from(vec![Span::styled("⌕ ", theme::accent()), q])), query);
     if query.width > 2 && query.height > 0 {
-        let col = (p.query.text[..p.query.cursor].width() as u16).min(query.width.saturating_sub(3));
-        f.set_cursor_position((query.x + 2 + col, query.y));
+        f.set_cursor_position((query.x + 2 + col.min(query.width.saturating_sub(3)), query.y));
     }
 
     // Rows, with a header whenever the group changes (when not filtering).
     let grouped = p.query.text.trim().is_empty() && p.kind != PickerKind::History;
-    let mut rows: Vec<(Option<usize>, Line)> = Vec::new();
+    // What each row is: a group's heading, or a match. Only the rows in view are drawn.
+    let mut rows: Vec<(Option<usize>, &str)> = Vec::new();
     let mut last_group = None;
-    for (n, (idx, positions)) in p.matches.iter().enumerate() {
+    for (n, (idx, _)) in p.matches.iter().enumerate() {
         let item = &p.items[*idx];
         if grouped && last_group != Some(item.group) && !item.group.is_empty() {
-            rows.push((None, Line::styled(item.group.to_uppercase(), theme::faint().add_modifier(Modifier::BOLD))));
+            rows.push((None, item.group));
             last_group = Some(item.group);
         }
+        rows.push((Some(n), ""));
+    }
+    let item_line = |n: usize| -> Line {
+        let (idx, positions) = &p.matches[n];
+        let item = &p.items[*idx];
         let selected = n == p.selected;
         let bg = if selected { SELECTED_BG } else { Color::Reset };
         let mut spans = vec![Span::styled(if selected { "▌ " } else { "  " }, Style::new().fg(ACCENT).bg(bg))];
@@ -898,20 +963,24 @@ fn draw_picker(f: &mut Frame, p: &Picker, area: Rect, closable: bool, hits: &mut
         let pad = (list.width as usize).saturating_sub(used + detail.width());
         spans.push(Span::styled(" ".repeat(pad), Style::new().bg(bg)));
         spans.push(Span::styled(detail, Style::new().fg(MUTED).bg(bg)));
-        rows.push((Some(n), Line::from(spans)));
-    }
+        Line::from(spans)
+    };
     if p.matches.is_empty() {
-        rows.push((None, Line::styled("No matches", theme::muted())));
+        f.render_widget(Paragraph::new(Line::styled("No matches", theme::muted())), Rect { height: list.height.min(1), ..list });
     }
     // Keep the selection in view.
     let height = list.height as usize;
     let sel_row = rows.iter().position(|(n, _)| *n == Some(p.selected)).unwrap_or(0);
     let first = (sel_row + 1).saturating_sub(height);
-    for (y, (n, line)) in rows.into_iter().skip(first).take(height).enumerate() {
+    for (y, (n, group)) in rows.into_iter().skip(first).take(height).enumerate() {
         let r = Rect { x: list.x, y: list.y + y as u16, width: list.width, height: 1 };
-        if let Some(n) = n {
-            hits.push((r, n));
-        }
+        let line = match n {
+            Some(n) => {
+                hits.push((r, n));
+                item_line(n)
+            }
+            None => Line::styled(group.to_uppercase(), theme::faint().add_modifier(Modifier::BOLD)),
+        };
         f.render_widget(Paragraph::new(line), r);
     }
 }
@@ -937,6 +1006,7 @@ fn draw_world_form(f: &mut Frame, form: &WorldForm, area: Rect) {
         f.render_widget(Paragraph::new(Line::styled(format!("{:>w$} ", field.label, w = label_w as usize - 1), label_style)), Rect { x: inner.x, y, width: label_w, height: 1 });
         let value_area = Rect { x: inner.x + label_w, y, width: inner.width.saturating_sub(label_w), height: 1 };
         let marker = if focused { Span::styled("▌", theme::accent()) } else { Span::styled("│", theme::faint()) };
+        let value_width = value_area.width.saturating_sub(2) as usize;
         let value = match field.kind {
             FieldKind::Toggle => Span::styled(
                 if field.on { "● on " } else { "○ off" },
@@ -944,11 +1014,12 @@ fn draw_world_form(f: &mut Frame, form: &WorldForm, area: Rect) {
             ),
             FieldKind::Secret if !focused && !field.input.is_empty() => Span::styled("•".repeat(field.input.text.chars().count().min(24)), Style::new().fg(Color::Gray)),
             _ if field.input.is_empty() && !focused => Span::styled("—", theme::faint()),
-            _ => Span::styled(field.input.text.clone(), Style::new().fg(if focused { Color::White } else { Color::Gray })),
+            _ if focused => Span::styled(window(&field.input.text, field.input.cursor, value_width).0.to_string(), Style::new().fg(Color::White)),
+            _ => Span::styled(truncate(&field.input.text, value_width), Style::new().fg(Color::Gray)),
         };
         f.render_widget(Paragraph::new(Line::from(vec![marker, Span::raw(" "), value])), value_area);
         if focused && field.kind != FieldKind::Toggle {
-            let col = field.input.text[..field.input.cursor].width() as u16;
+            let col = window(&field.input.text, field.input.cursor, value_width).1;
             f.set_cursor_position((value_area.x + 2 + col.min(value_area.width.saturating_sub(3)), y));
         }
         if !field.hint.is_empty() {
@@ -1083,8 +1154,13 @@ fn draw_rule_form(f: &mut Frame, form: &mut RuleForm, scope: &str, area: Rect) {
                 for (n, text) in field.input.text.split('\n').enumerate() {
                     let label = if n == 0 { field.label } else { "" };
                     let mut spans = vec![Span::styled(format!("{label:>label_width$} "), label_style), marker.clone()];
+                    let at = field.input.cursor;
+                    // The line the cursor is on scrolls sideways to keep it in view.
+                    let typing = (focused && (offset..=offset + text.len()).contains(&at)).then(|| window(text, at - offset, value_width));
                     if text.is_empty() && !focused && n == 0 {
                         spans.push(Span::styled("—", theme::faint()));
+                    } else if let Some((shown, _)) = typing {
+                        spans.push(Span::styled(shown.to_string(), text_style));
                     } else {
                         spans.push(Span::styled(truncate(text, value_width), text_style));
                     }
@@ -1093,10 +1169,8 @@ fn draw_rule_form(f: &mut Frame, form: &mut RuleForm, scope: &str, area: Rect) {
                     {
                         spans.push(Span::styled("  ██", Style::new().fg(Color::Rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))));
                     }
-                    let at = field.input.cursor;
-                    if focused && (offset..=offset + text.len()).contains(&at) {
-                        let col = text[..at - offset].width().min(value_width.saturating_sub(1));
-                        cursor = Some((lines.len(), (label_width + 3 + col) as u16));
+                    if let Some((_, col)) = typing {
+                        cursor = Some((lines.len(), (label_width + 3) as u16 + col));
                     }
                     offset += text.len() + 1;
                     lines.push(Line::from(spans));
@@ -1154,11 +1228,11 @@ fn draw_find(f: &mut Frame, app: &App, find: &Find, area: Rect) {
     let right = Line::from(right);
     let [l, r] = Layout::horizontal([Constraint::Min(10), Constraint::Length(right.width() as u16)]).areas(area);
     let label = " Find in the output: ";
-    let query = if find.query.is_empty() { Span::styled("type to search", theme::faint().add_modifier(Modifier::ITALIC)) } else { Span::raw(find.query.text.clone()) };
+    let (shown, col) = window(&find.query.text, find.query.cursor, (l.width as usize).saturating_sub(label.width()));
+    let query = if find.query.is_empty() { Span::styled("type to search", theme::faint().add_modifier(Modifier::ITALIC)) } else { Span::raw(shown.to_string()) };
     f.render_widget(Paragraph::new(Line::from(vec![Span::styled(label, theme::accent().add_modifier(Modifier::BOLD)), query])), l);
     f.render_widget(Paragraph::new(right.right_aligned()), r);
-    let cursor = label.width() + find.query.text[..find.query.cursor].width();
-    f.set_cursor_position((l.x + (cursor as u16).min(l.width.saturating_sub(1)), l.y));
+    f.set_cursor_position((l.x + (label.width() as u16 + col).min(l.width.saturating_sub(1)), l.y));
 }
 
 /// The keyboard shortcuts window: the actions in their groups, each with its keys; under the
@@ -1255,15 +1329,10 @@ fn draw_keys(f: &mut Frame, app: &App, view: &KeysView, area: Rect) {
 }
 
 /// The keys that aren't shortcuts (typing and reading), and the shortcuts' current keys.
-fn draw_help(f: &mut Frame, app: &App, area: Rect) {
+fn draw_help(f: &mut Frame, app: &mut App, area: Rect) {
     f.render_widget(Clear, area);
-    let block = Block::bordered()
-        .border_type(BorderType::Rounded)
-        .border_style(theme::accent())
-        .title(Line::styled(" Keys ", theme::accent().add_modifier(Modifier::BOLD)))
-        .title_bottom(Line::styled(" any key to close ", theme::faint()).centered());
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(theme::accent()).title(Line::styled(" Keys ", theme::accent().add_modifier(Modifier::BOLD)));
     let inner = block.inner(area).inner(Margin { horizontal: 2, vertical: 1 });
-    f.render_widget(block, area);
     let keys = |id: &str| keys_of(app, id);
     let first = |ids: &[&str]| first_keys(app, ids);
     let sections: Vec<(&str, Vec<(String, &str)>)> = vec![
@@ -1298,7 +1367,6 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
             ("Ctrl+C Ctrl+C".into(), "quit"),
         ]),
     ];
-    let [left, right] = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(inner);
     let mut lines = Vec::new();
     for (title, keys) in sections {
         if !lines.is_empty() {
@@ -1309,7 +1377,6 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
             lines.push(Line::from(vec![Span::styled(format!("{:<22}", truncate(&k, 21)), Style::new().fg(ACCENT_2)), Span::styled(d, Style::new().fg(Color::Gray))]));
         }
     }
-    f.render_widget(Paragraph::new(lines), left);
     let mut names: Vec<&str> = familiar_engine::COMMANDS.iter().chain(TUI_COMMANDS).map(|(u, _)| u.split([' ', '<']).next().unwrap_or(u)).collect();
     names.dedup();
     let mut cmds = vec![Line::styled("Client commands", theme::faint().add_modifier(Modifier::BOLD))];
@@ -1318,7 +1385,53 @@ fn draw_help(f: &mut Frame, app: &App, area: Rect) {
     cmds.push(Line::from(vec![Span::styled("Type ", theme::muted()), Span::styled("/", Style::new().fg(ACCENT_2)), Span::styled(" to see what each does, or ", theme::muted()), Span::styled("/help", Style::new().fg(ACCENT_2)), Span::styled(". ", theme::muted()), Span::styled("//text", Style::new().fg(ACCENT_2)), Span::styled(" sends a line starting with /.", theme::muted())]));
     cmds.push(Line::raw(""));
     cmds.push(Line::from(vec![Span::styled("Help: ", theme::muted()), Span::styled("github.com/SpiraMirabilis/familiar", Style::new().fg(ACCENT_2))]));
-    f.render_widget(Paragraph::new(cmds).wrap(ratatui::widgets::Wrap { trim: true }), right);
+    // Side by side where both fit. Otherwise one under the other, scrolled with the arrows.
+    if inner.width >= 88 && lines.len() <= inner.height as usize {
+        app.help_scroll = 0;
+        f.render_widget(block.title_bottom(Line::styled(" any key to close ", theme::faint()).centered()), area);
+        let [left, right] = Layout::horizontal([Constraint::Percentage(60), Constraint::Percentage(40)]).areas(inner);
+        f.render_widget(Paragraph::new(lines), left);
+        f.render_widget(Paragraph::new(cmds).wrap(ratatui::widgets::Wrap { trim: true }), right);
+        return;
+    }
+    lines.push(Line::raw(""));
+    lines.extend(cmds);
+    // About how many rows that is once the long lines wrap.
+    let width = inner.width.max(1) as usize;
+    let rows: usize = lines.iter().map(|l| l.width().div_ceil(width).max(1)).sum::<usize>() + 2;
+    let max = rows.saturating_sub(inner.height as usize) as u16;
+    app.help_scroll = app.help_scroll.min(max);
+    let footer = if max > 0 { " ↑ ↓ scroll · any other key to close " } else { " any key to close " };
+    f.render_widget(block.title_bottom(Line::styled(footer, theme::faint()).centered()), area);
+    f.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: true }).scroll((app.help_scroll, 0)), inner);
+}
+
+/// The part of one line of `text` that fits `width` columns with the cursor (a byte offset
+/// into it) in view, and the cursor's column there: a field that is longer than its box
+/// scrolls sideways as it's typed in.
+fn window(text: &str, cursor: usize, width: usize) -> (&str, u16) {
+    use unicode_segmentation::UnicodeSegmentation;
+    let width = width.max(2);
+    let cursor = cursor.min(text.len());
+    let before = text[..cursor].width();
+    // Start at the first character that leaves the cursor a column inside the box.
+    let (mut start, mut skipped) = (0, 0);
+    for (i, g) in text.grapheme_indices(true) {
+        if before - skipped < width || i >= cursor {
+            break;
+        }
+        skipped += g.width();
+        start = i + g.len();
+    }
+    let (mut end, mut used) = (start, 0);
+    for (i, g) in text[start..].grapheme_indices(true) {
+        if used + g.width() > width {
+            break;
+        }
+        used += g.width();
+        end = start + i + g.len();
+    }
+    (&text[start..end], (before - skipped) as u16)
 }
 
 #[cfg(test)]
@@ -1327,6 +1440,18 @@ mod tests {
     use familiar_net::{SessionCommand, SessionEvent, SessionHandle};
 
     use super::*;
+
+    #[test]
+    fn a_long_field_scrolls_to_keep_the_cursor_in_view() {
+        assert_eq!(window("hello", 5, 10), ("hello", 5));
+        assert_eq!(window("hello world, hello", 0, 10), ("hello worl", 0));
+        // At the end, the cursor has the last column to itself.
+        assert_eq!(window("abcdefghijkl", 12, 10), ("defghijkl", 9));
+        assert_eq!(window("abcdefghijkl", 6, 10), ("abcdefghij", 6));
+        // Wide characters are two columns each, and are never cut in half.
+        assert_eq!(window("日本語のテキスト", "日本語のテキスト".len(), 6), ("スト", 4));
+        assert_eq!(window("", 0, 10), ("", 0));
+    }
 
     fn status_text(s: &Session) -> String {
         status_left(s, "⠋", 0).into_iter().map(|span| span.content.into_owned()).collect()

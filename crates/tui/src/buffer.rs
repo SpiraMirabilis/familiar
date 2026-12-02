@@ -313,13 +313,16 @@ pub struct Buffer {
     pub unseen: usize,
     /// The width last drawn at, for keeping the view still when lines arrive while scrolled.
     width: u16,
+    /// How many rows everything comes to at a width, so that each frame needn't add them up:
+    /// (width, rows). Kept up as lines come and go.
+    total: std::cell::Cell<Option<(u16, usize)>>,
 }
 
 impl Buffer {
     pub fn new(max: usize) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { id, next_seq: 0, entries: VecDeque::new(), max: max.max(100), scroll: 0, unseen: 0, width: 80 }
+        Self { id, next_seq: 0, entries: VecDeque::new(), max: max.max(100), scroll: 0, unseen: 0, width: 80, total: std::cell::Cell::new(None) }
     }
 
     pub fn push(&mut self, line: StyledLine, kind: Kind) {
@@ -330,11 +333,21 @@ impl Buffer {
             self.scroll += entry.row_count(self.width);
             self.unseen += 1;
         }
+        let mut total = self.total.get();
+        if let Some((width, rows)) = &mut total {
+            *rows += entry.row_count(*width);
+        }
         self.entries.push_back(entry);
         let mut evicted = false;
         while self.entries.len() > self.max {
-            evicted |= self.entries.pop_front().is_some();
+            if let Some(old) = self.entries.pop_front() {
+                evicted = true;
+                if let Some((width, rows)) = &mut total {
+                    *rows = rows.saturating_sub(old.row_count(*width));
+                }
+            }
         }
+        self.total.set(total);
         // `scroll` counts from the bottom, so dropping lines from the top doesn't move the view;
         // it only has to stay within what's left.
         if evicted && self.scroll > 0 {
@@ -350,6 +363,7 @@ impl Buffer {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.total.set(None);
         self.scroll = 0;
         self.unseen = 0;
     }
@@ -377,7 +391,14 @@ impl Buffer {
     }
 
     pub fn total_rows(&self, width: u16) -> usize {
-        self.entries.iter().map(|e| e.row_count(width)).sum()
+        if let Some((w, rows)) = self.total.get()
+            && w == width
+        {
+            return rows;
+        }
+        let rows = self.entries.iter().map(|e| e.row_count(width)).sum();
+        self.total.set(Some((width, rows)));
+        rows
     }
 
     /// Every match for `query` (see [`find_in`]), oldest first, as (entry, bytes).
@@ -457,6 +478,23 @@ mod tests {
 
     fn rows(text: &str, width: usize) -> Vec<&str> {
         wrap(text, width).into_iter().map(|r| &text[r]).collect()
+    }
+
+    #[test]
+    fn the_row_total_keeps_up_with_lines_coming_and_going() {
+        let mut b = Buffer::new(100);
+        let count = |b: &Buffer, width| b.entries.iter().map(|e| e.row_count(width)).sum::<usize>();
+        for i in 0..250 {
+            b.push(StyledLine::plain("word ".repeat(i % 9 + 1)), Kind::Server);
+            if i % 40 == 0 {
+                assert_eq!(b.total_rows(12), count(&b, 12));
+            }
+        }
+        assert_eq!(b.len(), 100);
+        assert_eq!(b.total_rows(12), count(&b, 12));
+        assert_eq!(b.total_rows(30), count(&b, 30), "another width is counted afresh");
+        b.clear();
+        assert_eq!(b.total_rows(30), 0);
     }
 
     #[test]

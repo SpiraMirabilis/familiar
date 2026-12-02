@@ -13,20 +13,22 @@ impl App {
             Event::Mouse(mouse) => self.on_mouse(mouse),
             Event::Paste(text) => {
                 if let Some(Overlay::World(form)) = &mut self.overlay {
-                    form.focused().input.insert(&text.replace(['\r', '\n'], " "));
+                    if form.focused().kind != FieldKind::Toggle {
+                        form.focused().input.insert(&clean_paste(&text, false));
+                    }
                 } else if let Some(Overlay::Picker(p)) = &mut self.overlay {
-                    p.query.insert(&text.replace(['\r', '\n'], " "));
+                    p.query.insert(&clean_paste(&text, false));
                     self.picker_query_changed();
                 } else if let Some(Overlay::Rules(view)) = &mut self.overlay {
                     view.paste(&text);
                 } else if let Some(Overlay::Find(find)) = &mut self.overlay {
-                    find.query.insert(&text.replace(['\r', '\n'], " "));
+                    find.query.insert(&clean_paste(&text, false));
                     self.find_step(None);
                 } else if self.overlay.is_some() {
                 } else if let Some(editor) = self.focused_editor() {
                     editor.term.paste(&text);
                 } else if let Some(input) = self.current_input() {
-                    input.insert(&text.replace("\r\n", "\n").replace('\r', "\n"));
+                    input.insert(&clean_paste(&text, true));
                 }
             }
             Event::FocusGained => self.focused = true,
@@ -125,8 +127,10 @@ impl App {
                 KeyCode::Enter if !shift && !alt => {
                     let pick = &suggestions[self.suggestion.min(n - 1)];
                     let typed = self.sessions[idx].input.text.trim_end().to_string();
-                    // Finish an incomplete command word rather than sending it.
-                    if pick.insert.trim_end() != typed && pick.insert.to_lowercase().starts_with(&typed.to_lowercase()) && pick.insert.ends_with(' ') {
+                    // Finish an incomplete command word rather than sending it, and take a
+                    // suggestion that was chosen with the arrows: Enter again sends it.
+                    let unfinished = pick.insert.to_lowercase().starts_with(&typed.to_lowercase()) && pick.insert.ends_with(' ');
+                    if pick.insert.trim_end() != typed && (unfinished || self.suggestion > 0) {
                         self.sessions[idx].input.set(&pick.insert);
                         self.suggestion = 0;
                         return;
@@ -273,7 +277,9 @@ impl App {
     }
 
     pub(super) fn arm_quit(&mut self) {
-        if self.quit_armed.is_some() {
+        // Twice in a row: a second press long after the first starts again. (The timer that
+        // forgets the first press may not have run yet.)
+        if self.quit_armed.is_some_and(|at| at.elapsed() <= QUIT_TIME) {
             self.quit = true;
         } else {
             self.quit_armed = Some(Instant::now());
@@ -289,7 +295,17 @@ impl App {
     pub(super) fn on_overlay_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if matches!(self.overlay, Some(Overlay::Help)) {
-            self.overlay = None;
+            // The arrows scroll it, where it doesn't all fit; any other key closes it.
+            match key.code {
+                KeyCode::Up => self.help_scroll = self.help_scroll.saturating_sub(1),
+                KeyCode::Down => self.help_scroll = self.help_scroll.saturating_add(1),
+                KeyCode::PageUp => self.help_scroll = self.help_scroll.saturating_sub(10),
+                KeyCode::PageDown => self.help_scroll = self.help_scroll.saturating_add(10),
+                _ => {
+                    self.overlay = None;
+                    self.help_scroll = 0;
+                }
+            }
             return;
         }
         if matches!(self.overlay, Some(Overlay::World(_))) {
@@ -615,6 +631,33 @@ impl App {
             }
             return;
         }
+        // The world form has no use for the mouse, and what's under it mustn't get it.
+        if matches!(self.overlay, Some(Overlay::World(_))) {
+            return;
+        }
+        if matches!(self.overlay, Some(Overlay::Help)) && matches!(mouse.kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown) {
+            self.help_scroll = if mouse.kind == MouseEventKind::ScrollUp { self.help_scroll.saturating_sub(3) } else { self.help_scroll.saturating_add(3) };
+            return;
+        }
+        // A program that was sent a press gets the drag and the release that follow it, even
+        // from outside its pane: without the release it would think the button is still down.
+        if let Some(id) = self.term_mouse
+            && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+        {
+            let area = self.hits.editor;
+            if area.width > 0
+                && area.height > 0
+                && let Some(editor) = self.editors.iter_mut().find(|e| e.id == id)
+            {
+                let col = at.x.saturating_sub(area.x).min(area.width - 1);
+                let row = at.y.saturating_sub(area.y).min(area.height - 1);
+                editor.term.mouse(mouse, col, row);
+            }
+            if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                self.term_mouse = None;
+            }
+            return;
+        }
         // Finish or extend an active selection drag (even if the mouse left the pane).
         if matches!(mouse.kind, MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left)) {
             if self.term_press.is_some() {
@@ -654,11 +697,13 @@ impl App {
             }
             if inside {
                 let (id, col, row) = (editor.id, at.x - area.x, at.y - area.y);
+                let pressed = matches!(mouse.kind, MouseEventKind::Down(_)) && editor.term.takes_mouse(mouse.modifiers);
                 if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
-                    let select = !editor.term.takes_mouse(mouse.modifiers);
+                    let select = !pressed;
                     let anchor = select.then(|| editor.term.pos_at(col, row));
                     if !select {
                         editor.term.mouse(mouse, col, row);
+                        self.term_mouse = Some(id);
                     }
                     self.selection = None;
                     self.term_selection = None;
@@ -667,7 +712,11 @@ impl App {
                     self.term_press = anchor.map(|pos| (id, pos));
                     return;
                 }
-                return editor.term.mouse(mouse, col, row);
+                editor.term.mouse(mouse, col, row);
+                if pressed {
+                    self.term_mouse = Some(id);
+                }
+                return;
             }
         }
         match mouse.kind {
@@ -680,7 +729,8 @@ impl App {
                     if let Some((i, _)) = self.current() {
                         let s = &mut self.sessions[i];
                         if let Some(Panel::Spawn(name)) = s.panels().get(s.panel).cloned() {
-                            let (w, h) = (self.hits.sidebar.width.saturating_sub(2), self.hits.sidebar.height.saturating_sub(2));
+                            // The size it's drawn at: scrolling at another would wrap it again.
+                            let (w, h) = (self.hits.panel_body.width, self.hits.panel_body.height);
                             s.spawn_mut(&name).0.buffer.scroll_by(delta, w, h);
                         }
                     }
@@ -699,12 +749,19 @@ impl App {
                 }
                 if matches!(self.overlay, Some(Overlay::Help)) {
                     self.overlay = None;
+                    self.help_scroll = 0;
                     return;
                 }
-                if let Some(&(_, t)) = self.hits.tabs.iter().find(|(r, _)| r.contains(at)) {
+                let on_tab = self.hits.tabs.iter().find(|(r, _)| r.contains(at)).map(|&(_, t)| t);
+                let on_panel = self.hits.panels.iter().find(|(r, _)| r.contains(at)).map(|&(_, p)| p);
+                // The search bar is about the tab it was opened on: it closes when that changes.
+                if matches!(self.overlay, Some(Overlay::Find(_))) && (on_tab.is_some() || on_panel.is_some()) {
+                    self.close_find();
+                }
+                if let Some(t) = on_tab {
                     return self.switch_to(t);
                 }
-                if let Some(&(_, p)) = self.hits.panels.iter().find(|(r, _)| r.contains(at)) {
+                if let Some(p) = on_panel {
                     if let Some((i, _)) = self.current() {
                         self.sessions[i].panel = p;
                     }
@@ -742,7 +799,7 @@ impl App {
             MouseEventKind::Down(MouseButton::Middle) if self.overlay.is_none() => {
                 // A way to close an editor that has stopped answering.
                 if let Some(&(_, t)) = self.hits.tabs.iter().find(|(r, _)| r.contains(at))
-                    && matches!(self.tabs[t], Tab::Editor(_))
+                    && matches!(self.tabs.get(t), Some(Tab::Editor(_)))
                 {
                     self.switch_to(t);
                     self.close_tab();

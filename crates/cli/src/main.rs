@@ -75,7 +75,10 @@ async fn main() -> Result<()> {
         session.set_window_size(w, h);
     }
 
-    let mut stdin = BufReader::new(tokio::io::stdin()).lines();
+    let mut stdin = BufReader::new(tokio::io::stdin());
+    // The line being read, as bytes: input that isn't UTF-8 is sent as well as it can be
+    // rather than ending the client.
+    let mut typed: Vec<u8> = Vec::new();
     let mut stdin_open = true;
     let mut ansi = AnsiParser::new();
     let mut out = Output::default();
@@ -122,7 +125,7 @@ async fn main() -> Result<()> {
                     }
                 }
             }
-            line = stdin.next_line(), if stdin_open => match line? {
+            read = stdin.read_until(b'\n', &mut typed), if stdin_open => match next_line(read?, &mut typed) {
                 Some(line) if line == "/quit" => { session.disconnect(); }
                 Some(line) if line.starts_with("/bnc") => {
                     let request = match line.split_whitespace().nth(1) {
@@ -151,12 +154,32 @@ async fn main() -> Result<()> {
                 session.disconnect();
             }
         }
+        if out.closed {
+            session.disconnect();
+            break;
+        }
+    }
+    if out.closed {
+        // Nothing is reading the output any more (`| head`).
+        return Ok(());
     }
     if failed {
         // The reason has been printed; scripts go by the exit status.
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// The line just read from standard input (`read` bytes of it now, the rest earlier), without
+/// its line end. None at the end of the input.
+fn next_line(read: usize, typed: &mut Vec<u8>) -> Option<String> {
+    if read == 0 && typed.is_empty() {
+        return None;
+    }
+    let bytes = std::mem::take(typed);
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.strip_suffix('\n').unwrap_or(&text);
+    Some(text.strip_suffix('\r').unwrap_or(text).to_string())
 }
 
 /// Tracks the cursor so prompts and partial lines can be overwritten cleanly.
@@ -166,14 +189,16 @@ struct Output {
     after_prompt: bool,
     /// A partial line is on screen and should be replaced by whatever comes next.
     partial_shown: bool,
+    /// Writing to standard output failed: whatever was reading it has gone.
+    closed: bool,
 }
 
 impl Output {
     fn prepare(&mut self, stdout: &mut impl Write) {
         if self.partial_shown {
-            let _ = write!(stdout, "\r\x1b[K");
+            self.closed |= write!(stdout, "\r\x1b[K").is_err();
         } else if self.after_prompt {
-            let _ = writeln!(stdout);
+            self.closed |= writeln!(stdout).is_err();
         }
         self.partial_shown = false;
         self.after_prompt = false;
@@ -182,17 +207,17 @@ impl Output {
     fn line(&mut self, line: &StyledLine) {
         let mut stdout = std::io::stdout().lock();
         self.prepare(&mut stdout);
-        let _ = writeln!(stdout, "{}", render(line));
+        self.closed |= writeln!(stdout, "{}", render(line)).is_err();
         if line.bell {
-            let _ = write!(stdout, "\x07");
+            self.closed |= write!(stdout, "\x07").is_err();
         }
     }
 
     fn prompt(&mut self, line: &StyledLine, terminated: bool) {
         let mut stdout = std::io::stdout().lock();
         self.prepare(&mut stdout);
-        let _ = write!(stdout, "{}", render(line));
-        let _ = stdout.flush();
+        self.closed |= write!(stdout, "{}", render(line)).is_err();
+        self.closed |= stdout.flush().is_err();
         if terminated {
             self.after_prompt = true;
         } else {
@@ -204,7 +229,7 @@ impl Output {
         let mut stdout = std::io::stdout().lock();
         self.prepare(&mut stdout);
         let safe: String = text.chars().filter(|c| !c.is_control() || *c == '\t').collect();
-        let _ = writeln!(stdout, "\x1b[2;3m% {safe}\x1b[0m");
+        self.closed |= writeln!(stdout, "\x1b[2;3m% {safe}\x1b[0m").is_err();
     }
 
     /// The user pressed Enter, so the terminal cursor is on a fresh line.

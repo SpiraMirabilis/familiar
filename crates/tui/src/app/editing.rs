@@ -316,7 +316,7 @@ impl App {
             }
             External::EditInput { session, puppet } => {
                 if let Some(input) = self.input_of(session, puppet.as_deref()) {
-                    input.set(text.trim_end_matches('\n'));
+                    input.set(&clean_paste(text.trim_end_matches('\n'), true));
                 }
             }
             External::EditConfig => self.reload_config(),
