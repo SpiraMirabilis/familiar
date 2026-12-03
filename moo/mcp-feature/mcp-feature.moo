@@ -1,4 +1,4 @@
-@create #65 named MCP,mcpedit
+@create $feature named MCP,mcpedit
 @property mcpedit.sessions 0 ""
 @property mcpedit.handle_map 0 ""
 @set mcpedit.feature_verbs to {"@sedit"}
