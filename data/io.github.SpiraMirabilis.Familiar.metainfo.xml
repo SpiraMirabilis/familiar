@@ -68,6 +68,18 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.8.0" date="2026-12-02">
+      <description>
+        <p>Major connection, mapper, scripting, LLM agent, and desktop/terminal UX release.</p>
+        <ul>
+          <li>Green MCP Connected and Logging badges, live input char/byte counters, timestamps, font zoom, and output-word Tab completion across clients</li>
+          <li>Per-world reconnect commands (for bouncer MCP renegotiation), Happy Eyeballs, keepalives, auto-reconnect backoff, and MCCP fallback</li>
+          <li>Weighted/locked/door Dijkstra map routing, undo/redo, paced send queue, and enhanced trigger groups, variables, cooldowns, and one-shot rules</li>
+          <li>Expanded QuickJS scripting API (runtime triggers/aliases/timers, line rewrite, persistent store) and hardened LLM agents with policies, audit logging, extra MCP tools, and per-agent startup input</li>
+          <li>GTK jump-to-bottom overlay, saved-world search, rule reordering and webview policy controls; terminal synchronized output and scrollback indicators</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.7.5" date="2026-12-02">
       <description>
         <p>Fixes from an audit of the whole code base: security, settings, connections and each of the clients.</p>

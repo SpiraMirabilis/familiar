@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.8.0 (2026-12-02)
+
+Major reliability, mapper, scripting, agent, desktop/TUI UX, and CI/packaging release.
+
+- Connections & protocols:
+  - Per-world reconnect command (`reconnect_command` and `reconnect_command_mode`: `Bouncer` or
+    `Always`) so worlds behind a bouncer can renegotiate MCP on reconnect.
+  - Happy Eyeballs (dual-stack IPv4/IPv6 race), TCP/idle keepalives (`keepalive_secs`),
+    exponential-backoff auto-reconnect (`auto_reconnect`), automatic MCCP reconnect fallback,
+    per-world protocol toggles (`mccp`, `gmcp`, `force_ipv4`), `/telnet` inspection, `reconnect-all`
+    keybinding, and JS `mssp`/`subnegotiation` hooks.
+- Engine, command language & mapper:
+  - Dijkstra pathfinding supporting exit weights, locked exits, door open commands, avoided rooms,
+    Z-levels, room notes/tags/colours, server-exit pruning that preserves manual exits, id-less room
+    disambiguation, map undo/redo, `/map find|link|unlink|lock|unlock|weight|door|avoid|note|tag|color|undo|redo|export`,
+    and wait-for-arrival `/map go` walking.
+  - Paced send queue for `/sendfile` and large pastes (>20 lines), plus `/stop`, `/status`, `/raw`,
+    `/encoding` (live encoding switch), `/triggers`, `/aliases`, `/timestamps`, and
+    `/log status|pause|resume|note`.
+  - Enhanced triggers with groups, `set_var`, `one_shot`, `cooldown_ms`, `prompt_only`, match
+    counters, and safe allowlisted client commands.
+- Scripting & LLM agents:
+  - QuickJS runtime `mu.trigger`/`mu.alias`/`mu.setTimer`/`mu.clearTimer`/`mu.once`/`mu.offAll`,
+    line rewrite/restyle in `on_line`, per-world persistent `mu.store`, `mu.getGmcp`/`mu.gmcpData`,
+    `mu.mssp`, `mu.mcpActive`, `mu.map`, `mu.notify`/`mu.clear`/`mu.statusText`/`mu.log`/`mu.stripAnsi`,
+    and `/script status`.
+  - Agent read-only mode (`/agent readonly [on|off]`), command allow/deny prefix lists, per-minute
+    rate limiting, persistent private JSONL audit log, `{url}` command-line warning, and 5 new
+    read-only MCP tools (`search_output`, `session_info`, `map_info`, `get_stats`, `get_variables`).
+  - Per-agent startup input (`initial_input` and `initial_input_delay_ms`), automatically seeded in
+    `config.toml` the first time `/agent agy` is launched so Antigravity CLI warms up its MCP tools.
+  - Exited agent panes remain open across GTK, TUI, macOS, and Windows with an exit banner while
+    immediately revoking their MCP token.
+  - MOO `$agent_tools` gains `find_verb` and `find_property`, plus `Feature:confunc(player)` docs.
+- Desktop & terminal UX:
+  - Green `● MCP Connected` indicator, red `⏺ Logging` badge, and live input character/byte counter
+    in the status bar across GTK, macOS, and Windows (matching `familiar-tui`).
+  - Per-line timestamps (`/timestamps`), font zoom (`Ctrl/Cmd +/-/0`), output-word Tab completion,
+    and connected-tab close confirmation.
+  - GTK: floating `"N new lines ↓"` jump-to-bottom button, live-applied settings, GTK 4.14
+    screen-reader announcements, Connect dialog search filter, case-sensitive Find toggle,
+    trigger/alias reordering, and per-world web view policy selector.
+  - Terminal: Mode 2026 synchronized output, OSC 0 window title with unread count, `Ctrl+L` redraw,
+    scrollback row-offset indicator, kill-ring preservation on `Ctrl+C`/double-`Esc`, and `close-tab`
+    working past hung embedded editors/agents.
+  - macOS: Reconnect banner, docked panel close buttons, VoiceOver announcements, and open tabs in
+    the Command Palette.
+  - Windows: WebView2 hardening (DevTools/autofill/downloads/scheme restrictions), release crash
+    logging, and debounced variable saves.
+- CI & packaging:
+  - SHA-pinned GitHub Actions, scoped `contents: write` permissions, release-tag version checks
+    (`packaging/check-release.sh`), Flatpak CI build & `.sha256` checksums, AppStream screenshots,
+    and macOS bundle packaging in CI.
+
 ## 0.7.5 (2026-12-02)
 
 Fixes from an audit of the whole code base, and two bugs reported in use.
