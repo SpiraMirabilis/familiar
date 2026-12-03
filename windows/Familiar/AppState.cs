@@ -89,11 +89,26 @@ internal static class AppState
 
     public static JsonNode? World(string name) => Worlds.FirstOrDefault(w => w.Str("name") == name);
 
+    private static double zoomDelta;
+
+    public static void AdjustZoom(double delta)
+    {
+        zoomDelta = Math.Clamp(zoomDelta + delta, -6, 24);
+        ConfigChanged?.Invoke();
+    }
+
+    public static void ResetZoom()
+    {
+        zoomDelta = 0;
+        ConfigChanged?.Invoke();
+    }
+
     /// <summary>The font for a world: its own if it has one, otherwise the one in the settings.</summary>
     public static FontSpec FontFor(string world)
     {
         var own = World(world).Str("font").Trim();
-        return FontSpec.Parse(own.Length == 0 ? Settings.Str("font") : own);
+        var spec = FontSpec.Parse(own.Length == 0 ? Settings.Str("font") : own);
+        return zoomDelta == 0 ? spec : spec with { Points = Math.Clamp(spec.Points + zoomDelta, 6, 48) };
     }
 
     public static async Task Alert(XamlRoot? root, string title, string detail)

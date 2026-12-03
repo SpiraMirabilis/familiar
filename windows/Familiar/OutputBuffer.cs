@@ -75,6 +75,8 @@ internal sealed class OutputBuffer
         set => maxLines = Math.Max(value, 100);
     }
 
+    public bool ShowTimestamps { get; set; }
+
     /// <summary>Something changed; a view should redraw.</summary>
     public event Action? Changed;
     /// <summary>This many of the oldest lines were dropped.</summary>
@@ -136,7 +138,51 @@ internal sealed class OutputBuffer
         Changed?.Invoke();
     }
 
-    public void AppendLine(JsonNode? line) => Append(Styled(line));
+    public void AppendLine(JsonNode? line)
+    {
+        var styled = Styled(line);
+        if (ShowTimestamps)
+        {
+            var stamp = $"[{DateTime.Now:HH:mm:ss}] ";
+            var shifted = new List<Span>(styled.Spans.Count + 1) { new(0, stamp.Length, noticeColor) };
+            foreach (var sp in styled.Spans) shifted.Add(sp with { Start = sp.Start + stamp.Length });
+            styled = new Line(stamp + styled.Text, shifted);
+        }
+        Append(styled);
+    }
+
+    /// <summary>Unique words from recent output matching prefix (case-insensitive), newest first.</summary>
+    public List<string> WordsMatching(string prefix)
+    {
+        var result = new List<string>();
+        if (string.IsNullOrEmpty(prefix)) return result;
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var start = Math.Max(0, lines.Count - 200);
+        for (var i = lines.Count - 1; i >= start; i--)
+        {
+            var text = lines[i].Text;
+            var pos = 0;
+            while (pos < text.Length)
+            {
+                while (pos < text.Length && !IsWordChar(text[pos])) pos++;
+                var wordStart = pos;
+                while (pos < text.Length && IsWordChar(text[pos])) pos++;
+                var len = pos - wordStart;
+                if (len > prefix.Length)
+                {
+                    var word = text.Substring(wordStart, len);
+                    if (word.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) && seen.Add(word))
+                    {
+                        result.Add(word);
+                        if (result.Count >= 32) return result;
+                    }
+                }
+            }
+        }
+        return result;
+    }
+
+    private static bool IsWordChar(char c) => char.IsLetterOrDigit(c) || c is '_' or '-' or '\'';
 
     /// <summary>A client message, shown dimmed.</summary>
     public void Notice(string text)

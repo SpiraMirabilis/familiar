@@ -19,6 +19,7 @@ const FLAGS: gtk::TextSearchFlags = gtk::TextSearchFlags::CASE_INSENSITIVE.union
 pub struct FindBar {
     pub bar: gtk::SearchBar,
     entry: gtk::SearchEntry,
+    case_sensitive: gtk::ToggleButton,
     count: gtk::Label,
     output: Rc<OutputView>,
     /// Every match, and the current one over it.
@@ -34,11 +35,13 @@ pub struct FindBar {
 impl FindBar {
     pub fn new(output: Rc<OutputView>) -> Rc<Self> {
         let entry = gtk::SearchEntry::builder().placeholder_text("Find in the output").hexpand(true).build();
+        let case_sensitive = gtk::ToggleButton::builder().label("Aa").tooltip_text("Match case").css_classes(["flat"]).build();
         let count = gtk::Label::builder().css_classes(["dim-label", "numeric"]).width_chars(10).xalign(1.0).build();
         let previous = gtk::Button::builder().icon_name("go-up-symbolic").tooltip_text("Previous Match").css_classes(["flat"]).build();
         let next = gtk::Button::builder().icon_name("go-down-symbolic").tooltip_text("Next Match").css_classes(["flat"]).build();
-        let content = gtk::Box::builder().spacing(6).width_request(420).build();
+        let content = gtk::Box::builder().spacing(6).width_request(460).build();
         content.append(&entry);
+        content.append(&case_sensitive);
         content.append(&count);
         content.append(&previous);
         content.append(&next);
@@ -60,6 +63,7 @@ impl FindBar {
         let this = Rc::new(Self {
             bar,
             entry,
+            case_sensitive,
             count,
             output,
             match_tag,
@@ -72,6 +76,13 @@ impl FindBar {
 
         let weak = Rc::downgrade(&this);
         this.entry.connect_search_changed(move |_| {
+            if let Some(this) = weak.upgrade() {
+                this.has_current.set(false);
+                this.step(true);
+            }
+        });
+        let weak = Rc::downgrade(&this);
+        this.case_sensitive.connect_toggled(move |_| {
             if let Some(this) = weak.upgrade() {
                 this.has_current.set(false);
                 this.step(true);
@@ -174,13 +185,14 @@ impl FindBar {
             self.count.set_label("");
             return;
         }
+        let flags = if self.case_sensitive.is_active() { gtk::TextSearchFlags::TEXT_ONLY } else { FLAGS };
         let buffer = self.output.buffer();
         let current = self.current();
         let found = match (current, backward) {
-            (Some((start, _)), true) => start.backward_search(&text, FLAGS, None).or_else(|| buffer.end_iter().backward_search(&text, FLAGS, None)),
-            (Some((_, end)), false) => end.forward_search(&text, FLAGS, None).or_else(|| buffer.start_iter().forward_search(&text, FLAGS, None)),
+            (Some((start, _)), true) => start.backward_search(&text, flags, None).or_else(|| buffer.end_iter().backward_search(&text, flags, None)),
+            (Some((_, end)), false) => end.forward_search(&text, flags, None).or_else(|| buffer.start_iter().forward_search(&text, flags, None)),
             // A new search starts at the newest match.
-            (None, _) => buffer.end_iter().backward_search(&text, FLAGS, None),
+            (None, _) => buffer.end_iter().backward_search(&text, flags, None),
         };
         match found {
             Some((start, end)) => {
@@ -218,11 +230,12 @@ impl FindBar {
         self.match_tag.set_priority(table.size() - 1);
         self.current_tag.set_priority(table.size() - 1);
 
+        let flags = if self.case_sensitive.is_active() { gtk::TextSearchFlags::TEXT_ONLY } else { FLAGS };
         let current = self.current().map(|(start, _)| start.offset());
         let mut total = 0;
         let mut index = None;
         let mut at = buffer.start_iter();
-        while let Some((start, end)) = at.forward_search(&text, FLAGS, None) {
+        while let Some((start, end)) = at.forward_search(&text, flags, None) {
             if total == MAX_MATCHES {
                 break;
             }

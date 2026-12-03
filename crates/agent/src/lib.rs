@@ -12,15 +12,19 @@
 
 mod server;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use familiar_config::{Agent, Settings};
 use familiar_engine::{AgentHeard, AgentTool};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
-pub use server::{AgentRequest, AgentServer, Ask, SEND_COMMAND, WORLD_OUTPUT};
+pub use server::{
+    AgentRequest, AgentServer, Ask, GET_STATS, GET_VARIABLES, MAP_INFO, SEARCH_OUTPUT, SEND_COMMAND, SESSION_INFO, WORLD_OUTPUT,
+};
 
 /// The most lines `world_output` returns.
 pub const MAX_OUTPUT_LINES: usize = 1000;
@@ -40,6 +44,32 @@ They act as the character logged in there, with that character's permissions, on
 Keep notes about this world below: its objects, its conventions, and what you learn about it.
 ";
 
+/// Permission and rate-limit policy enforced by [`Agents`] for one world session.
+#[derive(Debug, Clone)]
+pub struct AgentPolicy {
+    pub read_only: bool,
+    pub allowed_commands: Vec<String>,
+    pub denied_commands: Vec<String>,
+    pub rate_limit_per_min: u32,
+}
+
+impl Default for AgentPolicy {
+    fn default() -> Self {
+        Self { read_only: false, allowed_commands: Vec::new(), denied_commands: Vec::new(), rate_limit_per_min: 60 }
+    }
+}
+
+impl AgentPolicy {
+    pub fn from_settings(settings: &Settings, read_only_override: Option<bool>) -> Self {
+        Self {
+            read_only: read_only_override.unwrap_or(settings.agent_read_only),
+            allowed_commands: settings.agent_allowed_commands.clone(),
+            denied_commands: settings.agent_denied_commands.clone(),
+            rate_limit_per_min: settings.agent_rate_limit_per_min,
+        }
+    }
+}
+
 /// A world an agent works on, as the frontend has it.
 pub trait World {
     /// The tools the world offers, or `None` if it doesn't speak dns-com-familiar-agent.
@@ -53,6 +83,30 @@ pub trait World {
     fn agent_send(&mut self, lines: &[String]) -> Result<u64, String>;
     /// What the world said since `mark` ([`familiar_engine::Engine::agent_heard`]).
     fn agent_heard(&self, mark: u64) -> AgentHeard;
+    /// Name of the world (for audit logs).
+    fn world_name(&self) -> String {
+        String::new()
+    }
+    /// Permission/rate-limit policy for this session.
+    fn agent_policy(&self) -> AgentPolicy {
+        AgentPolicy::default()
+    }
+    /// Session metadata for the `session_info` tool.
+    fn session_info(&self) -> Value {
+        json!({})
+    }
+    /// Map info for the `map_info` tool.
+    fn map_info(&self, _query: Option<&str>, _destination: Option<&str>) -> Value {
+        json!({})
+    }
+    /// Stat panes for the `get_stats` tool.
+    fn stats_info(&self) -> Value {
+        json!({})
+    }
+    /// Non-secret variables for the `get_variables` tool.
+    fn variables_info(&self) -> Value {
+        json!({})
+    }
 }
 
 /// The MOO code that gives agents tools, copied into each agent's folder (as `familiar-moo/`)
@@ -110,6 +164,12 @@ pub struct Launch {
     pub dir: PathBuf,
     /// Set in its environment, besides the frontend's own.
     pub env: Vec<(String, String)>,
+    /// Optional startup input to feed into the agent's terminal after launch (followed by Enter).
+    pub initial_input: Option<String>,
+    /// Milliseconds to wait before sending `initial_input`.
+    pub initial_input_delay_ms: u64,
+    /// Non-fatal warnings to surface to the user (e.g. secret `{url}` on command line).
+    pub warnings: Vec<String>,
 }
 
 impl Launch {
@@ -136,6 +196,10 @@ pub struct Agents {
     /// The files written for each running agent, by its token: its folder and their paths in
     /// it. They hold the token, and go when the agent does.
     files: std::sync::Mutex<HashMap<String, (PathBuf, Vec<String>)>>,
+    /// Per-session sliding 60-second window of write/tool calls for rate limiting.
+    rate_window: HashMap<u64, VecDeque<Instant>>,
+    /// Persistent JSONL audit log path (defaults to `familiar_config::agent_audit_path()`).
+    audit_path: Option<PathBuf>,
 }
 
 impl Agents {
@@ -143,7 +207,21 @@ impl Agents {
     /// The server runs on `runtime`, or if that's `None`, on the runtime the first
     /// [`Agents::launch`] is called in.
     pub fn new(requests: mpsc::UnboundedSender<AgentRequest>, runtime: Option<tokio::runtime::Handle>) -> Self {
-        Self { requests, runtime, server: None, calls: HashMap::new(), search_path: None, files: Default::default() }
+        Self {
+            requests,
+            runtime,
+            server: None,
+            calls: HashMap::new(),
+            search_path: None,
+            files: Default::default(),
+            rate_window: HashMap::new(),
+            audit_path: Some(familiar_config::agent_audit_path()),
+        }
+    }
+
+    /// Overrides (or disables, with `None`) the audit log path.
+    pub fn set_audit_path(&mut self, path: Option<PathBuf>) {
+        self.audit_path = path;
     }
 
     /// Looks for agents' programs in `path` (as in PATH), and runs them with it as their PATH.
@@ -194,6 +272,9 @@ impl Agents {
             written.insert(token.clone(), (dir.clone(), files.into_iter().map(|(path, _)| path).collect()));
         }
         let args = agent.command_for(&url, world).split_off(1);
+        let initial_input = agent.initial_input_for(&url, world);
+        let initial_input_delay_ms = agent.initial_input_delay();
+        let warnings = launch_warnings(agent);
         let mut env = vec![
             ("FAMILIAR_MCP_URL".to_string(), url.clone()),
             ("FAMILIAR_MCP_TOKEN".to_string(), token.clone()),
@@ -202,7 +283,7 @@ impl Agents {
         if let Some(path) = &self.search_path {
             env.push(("PATH".to_string(), path.clone()));
         }
-        Ok(Launch { name: agent.name.clone(), token, url, program, args, dir, env })
+        Ok(Launch { name: agent.name.clone(), token, url, program, args, dir, env, initial_input, initial_input_delay_ms, warnings })
     }
 
     /// Stops serving an agent's endpoint, when the agent stops.
@@ -219,6 +300,48 @@ impl Agents {
         }
     }
 
+    fn check_rate_limit(&mut self, session: u64, limit: u32) -> Result<(), String> {
+        if limit == 0 {
+            return Ok(());
+        }
+        let now = Instant::now();
+        let window = self.rate_window.entry(session).or_default();
+        while window.front().is_some_and(|t| now.duration_since(*t) >= Duration::from_secs(60)) {
+            window.pop_front();
+        }
+        if window.len() >= limit as usize {
+            return Err(format!("Rate limit exceeded ({limit} calls per minute)"));
+        }
+        window.push_back(now);
+        Ok(())
+    }
+
+    fn audit(&self, session: u64, world: &str, tool: &str, ok: bool, detail: &str) {
+        let Some(path) = &self.audit_path else { return };
+        if let Some(parent) = path.parent() {
+            let _ = familiar_config::paths::ensure_private_dir(parent);
+        }
+        let truncated: String = detail.chars().take(200).collect();
+        let entry = json!({
+            "ts": familiar_engine::timestamp_rfc3339(),
+            "session": session,
+            "world": world,
+            "tool": tool,
+            "ok": ok,
+            "detail": truncated,
+        });
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut file) = opts.open(path) {
+            let _ = writeln!(file, "{entry}");
+        }
+    }
+
     /// Answers an agent's request of `world`, the session `request.session` (`None` if it's
     /// gone). A call's answer waits for [`Agents::result`].
     pub fn answer<W: World + ?Sized>(&mut self, request: AgentRequest, world: Option<&mut W>) {
@@ -228,7 +351,35 @@ impl Agents {
                 let _ = reply.send(tools);
             }
             Ask::Send { lines, reply } => {
-                let _ = reply.send(world.map_or_else(|| Err("The world's tab was closed".into()), |w| w.agent_send(&lines)));
+                let Some(world) = world else {
+                    let _ = reply.send(Err("The world's tab was closed".into()));
+                    return;
+                };
+                let world_name = world.world_name();
+                let policy = world.agent_policy();
+                let summary = lines
+                    .first()
+                    .map(|l| if familiar_engine::looks_like_login(l) { "(redacted login)".into() } else { l.clone() })
+                    .unwrap_or_default();
+                if let Err(e) = self.check_rate_limit(request.session, policy.rate_limit_per_min) {
+                    self.audit(request.session, &world_name, SEND_COMMAND, false, &e);
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                if policy.read_only {
+                    let msg = "Agent is in read-only mode (send_command is blocked)".to_string();
+                    self.audit(request.session, &world_name, SEND_COMMAND, false, &msg);
+                    let _ = reply.send(Err(msg));
+                    return;
+                }
+                if let Err(e) = check_command_policy(&lines, &policy) {
+                    self.audit(request.session, &world_name, SEND_COMMAND, false, &e);
+                    let _ = reply.send(Err(e));
+                    return;
+                }
+                let res = world.agent_send(&lines);
+                self.audit(request.session, &world_name, SEND_COMMAND, res.is_ok(), &summary);
+                let _ = reply.send(res);
             }
             Ask::Heard { mark, reply } => {
                 let _ = reply.send(world.map(|w| w.agent_heard(mark)));
@@ -238,21 +389,74 @@ impl Agents {
                     let _ = reply.send((false, "The world's tab was closed".into()));
                     return;
                 };
-                if tool == WORLD_OUTPUT {
-                    let n = args
-                        .get("lines")
-                        .and_then(Value::as_u64)
-                        .map_or(50, |n| usize::try_from(n).unwrap_or(MAX_OUTPUT_LINES))
-                        .clamp(1, MAX_OUTPUT_LINES);
-                    let _ = reply.send((true, world.last_lines(n).join("\n")));
+                let world_name = world.world_name();
+                let policy = world.agent_policy();
+                match tool.as_str() {
+                    WORLD_OUTPUT => {
+                        let n = args
+                            .get("lines")
+                            .and_then(Value::as_u64)
+                            .map_or(50, |n| usize::try_from(n).unwrap_or(MAX_OUTPUT_LINES))
+                            .clamp(1, MAX_OUTPUT_LINES);
+                        let _ = reply.send((true, world.last_lines(n).join("\n")));
+                        return;
+                    }
+                    SEARCH_OUTPUT => {
+                        let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
+                        let use_regex = args.get("regex").and_then(Value::as_bool).unwrap_or(false);
+                        let case_sensitive = args.get("case_sensitive").and_then(Value::as_bool).unwrap_or(false);
+                        let limit = args.get("limit").and_then(Value::as_u64).map_or(50, |n| n as usize);
+                        let lines = world.last_lines(MAX_OUTPUT_LINES);
+                        let out = match familiar_engine::search_lines(&lines, pattern, use_regex, case_sensitive, limit) {
+                            Ok(found) if found.is_empty() => (true, "(no matching lines)".into()),
+                            Ok(found) => {
+                                let formatted: Vec<String> = found.into_iter().map(|(idx, line)| format!("{idx}: {line}")).collect();
+                                (true, formatted.join("\n"))
+                            }
+                            Err(e) => (false, e),
+                        };
+                        let _ = reply.send(out);
+                        return;
+                    }
+                    SESSION_INFO => {
+                        let _ = reply.send((true, serde_json::to_string_pretty(&world.session_info()).unwrap_or_else(|_| "{}".into())));
+                        return;
+                    }
+                    MAP_INFO => {
+                        let query = args.get("query").and_then(Value::as_str);
+                        let dest = args.get("destination").and_then(Value::as_str);
+                        let _ = reply.send((true, serde_json::to_string_pretty(&world.map_info(query, dest)).unwrap_or_else(|_| "{}".into())));
+                        return;
+                    }
+                    GET_STATS => {
+                        let _ = reply.send((true, serde_json::to_string_pretty(&world.stats_info()).unwrap_or_else(|_| "{}".into())));
+                        return;
+                    }
+                    GET_VARIABLES => {
+                        let _ = reply.send((true, serde_json::to_string_pretty(&world.variables_info()).unwrap_or_else(|_| "{}".into())));
+                        return;
+                    }
+                    _ => {}
+                }
+                if let Err(e) = self.check_rate_limit(request.session, policy.rate_limit_per_min) {
+                    self.audit(request.session, &world_name, &tool, false, &e);
+                    let _ = reply.send((false, e));
+                    return;
+                }
+                if policy.read_only {
+                    let msg = format!("Agent is in read-only mode (world tool `{tool}` is blocked)");
+                    self.audit(request.session, &world_name, &tool, false, &msg);
+                    let _ = reply.send((false, msg));
                     return;
                 }
                 self.calls.retain(|_, tx| !tx.is_closed());
                 match world.agent_call(&tool, &args) {
                     Ok(call) => {
+                        self.audit(request.session, &world_name, &tool, true, &args.to_string());
                         self.calls.insert((request.session, call), reply);
                     }
                     Err(e) => {
+                        self.audit(request.session, &world_name, &tool, false, &e);
                         let _ = reply.send((false, e));
                     }
                 }
@@ -277,14 +481,54 @@ impl Agents {
     /// A world was closed: the calls still waiting on it fail.
     pub fn forget(&mut self, session: u64) {
         self.calls.retain(|(s, _), _| *s != session);
+        self.rate_window.remove(&session);
     }
+}
+
+fn launch_warnings(agent: &Agent) -> Vec<String> {
+    let mut warnings = Vec::new();
+    if agent.command.iter().any(|arg| arg.contains("{url}")) {
+        warnings.push(format!(
+            "Warning: agent \"{}\" passes {{url}} (which contains the secret MCP token) on its command line, where other local processes may see it. Prefer {{endpoint}} with FAMILIAR_MCP_TOKEN or a config file in `files`.",
+            agent.name
+        ));
+    }
+    warnings
+}
+
+fn matches_prefix(line: &str, prefix: &str) -> bool {
+    let trimmed = line.trim_start();
+    let p = prefix.trim();
+    if p.is_empty() || trimmed.len() < p.len() {
+        return false;
+    }
+    if !trimmed.is_char_boundary(p.len()) || !trimmed[..p.len()].eq_ignore_ascii_case(p) {
+        return false;
+    }
+    let rest = &trimmed[p.len()..];
+    rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+fn check_command_policy(lines: &[String], policy: &AgentPolicy) -> Result<(), String> {
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        if let Some(denied) = policy.denied_commands.iter().find(|p| matches_prefix(line, p)) {
+            return Err(format!("Command blocked by agent_denied_commands ({denied})"));
+        }
+        if !policy.allowed_commands.is_empty() && !policy.allowed_commands.iter().any(|p| matches_prefix(line, p)) {
+            return Err("Command not in agent_allowed_commands".into());
+        }
+    }
+    Ok(())
 }
 
 /// Makes the folder an agent runs in, with notes about the world if it has none yet. Nothing
 /// is written through a symlink: an agent can leave one in its folder, and what's written here
 /// would then land wherever it points.
 fn prepare_folder(dir: &Path, world: &str) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    familiar_config::paths::ensure_private_dir(dir)?;
     // Whether there's anything there at all, a dangling link included.
     let missing = |name: &str| std::fs::symlink_metadata(dir.join(name)).is_err();
     if missing("AGENTS.md") {
@@ -453,7 +697,7 @@ pub(crate) fn inside(dir: &Path, path: &str, create: bool) -> std::io::Result<Pa
             return Err(invalid("traverses a symlink"));
         }
         if create {
-            std::fs::create_dir_all(&cur)?;
+            familiar_config::paths::ensure_private_dir(&cur)?;
         }
     }
     cur.push(components[components.len() - 1]);
@@ -490,7 +734,7 @@ fn write_inside(dir: &Path, path: &str, text: &str, private: bool) -> std::io::R
 /// Writes an agent's files (its MCP configuration, say) into its folder. Paths must stay
 /// inside the folder and cannot traverse symlinks.
 fn write_files(dir: &Path, files: &[(String, String)]) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir)?;
+    familiar_config::paths::ensure_private_dir(dir)?;
     for (path, text) in files {
         write_inside(dir, path, text, true)?;
     }
@@ -502,7 +746,7 @@ mod tests {
     use super::*;
 
     fn agent(name: &str, program: &str) -> Agent {
-        Agent { name: name.into(), command: vec![program.into()], files: Default::default() }
+        Agent { name: name.into(), command: vec![program.into()], ..Agent::default() }
     }
 
     #[test]
@@ -705,6 +949,7 @@ mod tests {
     fn requests_are_answered_from_the_world() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut agents = Agents::new(tx, None);
+        agents.set_audit_path(None);
         let mut world = FakeWorld { tools: vec![AgentTool::parse(r#"{"name":"look"}"#).unwrap()], sent: Vec::new() };
 
         let (reply, mut answer) = oneshot::channel();
@@ -747,5 +992,143 @@ mod tests {
         let (request, mut answer) = call("look", Value::Null);
         agents.answer::<FakeWorld>(request, None);
         assert_eq!(answer.try_recv().unwrap(), (false, "The world's tab was closed".into()));
+    }
+
+    #[test]
+    fn agent_policy_read_only_allow_deny_rate_limit_audit_and_tools() {
+        struct PolicyWorld {
+            policy: AgentPolicy,
+            lines: Vec<String>,
+            sent: Vec<String>,
+        }
+        impl World for PolicyWorld {
+            fn agent_tools(&self) -> Option<&[AgentTool]> {
+                Some(&[])
+            }
+            fn agent_call(&mut self, _tool: &str, _args: &Value) -> Result<u64, String> {
+                Ok(1)
+            }
+            fn last_lines(&self, n: usize) -> Vec<String> {
+                self.lines[self.lines.len().saturating_sub(n)..].to_vec()
+            }
+            fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {
+                self.sent.extend(lines.iter().cloned());
+                Ok(1)
+            }
+            fn agent_heard(&self, _mark: u64) -> AgentHeard {
+                AgentHeard::default()
+            }
+            fn world_name(&self) -> String {
+                "TestWorld".into()
+            }
+            fn agent_policy(&self) -> AgentPolicy {
+                self.policy.clone()
+            }
+            fn session_info(&self) -> Value {
+                json!({ "world": "TestWorld", "read_only": self.policy.read_only })
+            }
+            fn map_info(&self, _q: Option<&str>, _d: Option<&str>) -> Value {
+                json!({ "total_rooms": 5 })
+            }
+            fn stats_info(&self) -> Value {
+                json!({ "Vitals": { "hp": "100" } })
+            }
+            fn variables_info(&self) -> Value {
+                json!({ "target": "orc" })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("familiar-agent-audit-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let audit_file = dir.join("audit.jsonl");
+        let _ = std::fs::remove_file(&audit_file);
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut agents = Agents::new(tx, None);
+        agents.set_audit_path(Some(audit_file.clone()));
+
+        let mut world = PolicyWorld {
+            policy: AgentPolicy {
+                read_only: true,
+                allowed_commands: vec!["look".into()],
+                denied_commands: vec!["@shutdown".into()],
+                rate_limit_per_min: 2,
+            },
+            lines: vec!["You see a red dragon.".into(), "Nothing here.".into(), "A green dragon sleeps.".into()],
+            sent: Vec::new(),
+        };
+
+        // Read-only client tools work even in read-only mode.
+        let (req, mut ans) = call(SEARCH_OUTPUT, json!({ "pattern": "dragon", "regex": true }));
+        agents.answer(req, Some(&mut world));
+        let (ok, text) = ans.try_recv().unwrap();
+        assert!(ok && text.contains("red dragon") && text.contains("green dragon"), "{text}");
+
+        let (req, mut ans) = call(SESSION_INFO, json!({}));
+        agents.answer(req, Some(&mut world));
+        assert!(ans.try_recv().unwrap().1.contains("TestWorld"));
+
+        let (req, mut ans) = call(MAP_INFO, json!({}));
+        agents.answer(req, Some(&mut world));
+        assert!(ans.try_recv().unwrap().1.contains("total_rooms"));
+
+        let (req, mut ans) = call(GET_STATS, json!({}));
+        agents.answer(req, Some(&mut world));
+        assert!(ans.try_recv().unwrap().1.contains("Vitals"));
+
+        let (req, mut ans) = call(GET_VARIABLES, json!({}));
+        agents.answer(req, Some(&mut world));
+        assert!(ans.try_recv().unwrap().1.contains("orc"));
+
+        // Read-only blocks send_command and world tools.
+        let (reply, mut ans) = oneshot::channel();
+        agents.answer(AgentRequest { session: 1, ask: Ask::Send { lines: vec!["look".into()], reply } }, Some(&mut world));
+        assert!(ans.try_recv().unwrap().unwrap_err().contains("read-only"));
+
+        // Turn off read-only: allowlist/denylist and rate limit apply.
+        world.policy.read_only = false;
+        world.policy.rate_limit_per_min = 2;
+        agents.forget(1);
+
+        let (reply, mut ans) = oneshot::channel();
+        agents.answer(AgentRequest { session: 1, ask: Ask::Send { lines: vec!["@shutdown now".into()], reply } }, Some(&mut world));
+        assert!(ans.try_recv().unwrap().unwrap_err().contains("denied"));
+
+        let (reply, mut ans) = oneshot::channel();
+        agents.answer(AgentRequest { session: 1, ask: Ask::Send { lines: vec!["look".into()], reply } }, Some(&mut world));
+        assert!(ans.try_recv().unwrap().is_ok());
+
+        // 3rd call in the 60s window hits rate limit of 2.
+        let (reply, mut ans) = oneshot::channel();
+        agents.answer(AgentRequest { session: 1, ask: Ask::Send { lines: vec!["look".into()], reply } }, Some(&mut world));
+        assert!(ans.try_recv().unwrap().unwrap_err().contains("Rate limit"));
+
+        // Audit log recorded the calls.
+        let log_text = std::fs::read_to_string(&audit_file).unwrap();
+        assert!(log_text.contains("TestWorld") && log_text.contains("Rate limit"), "{log_text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn custom_agent_override_preserves_builtin_and_warns_on_url_arg() {
+        let settings = Settings {
+            agents: vec![Agent {
+                name: "agy".into(),
+                initial_input: Some("Loading MCP tools, say anything".into()),
+                initial_input_delay_ms: Some(500),
+                ..Agent::default()
+            }],
+            ..Settings::default()
+        };
+        let agy = settings.agents().into_iter().find(|a| a.name == "agy").unwrap();
+        assert_eq!(agy.command, vec!["agy"]);
+        assert!(agy.files.contains_key(".agents/mcp_config.json"));
+        assert_eq!(agy.initial_input_for("http://127.0.0.1:1/tok/mcp", "Vale").as_deref(), Some("Loading MCP tools, say anything"));
+        assert_eq!(agy.initial_input_delay(), 500);
+
+        // Warning when a custom agent puts {url} on its command line; none for clean built-ins.
+        let leaky = Agent { name: "leaky".into(), command: vec!["my-agent".into(), "--url".into(), "{url}".into()], ..Agent::default() };
+        assert!(launch_warnings(&leaky).iter().any(|w| w.contains("{url}")));
+        assert!(launch_warnings(&agy).is_empty());
     }
 }

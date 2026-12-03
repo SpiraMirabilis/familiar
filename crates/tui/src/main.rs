@@ -225,6 +225,7 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
     }
 
     let mut terminated = Terminated::new();
+    let mut last_title = String::new();
     loop {
         if LEFT_ON_PANIC.swap(false, Ordering::SeqCst) {
             // A task panicked and the app went on: take the terminal back.
@@ -238,9 +239,24 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
             app.toast(&format!("Something went wrong in the background (a bug): {said}"));
         }
         app.housekeeping();
+        if std::mem::take(&mut app.redraw) {
+            terminal.clear()?;
+            app.unchanged = false;
+        }
+        let title = app.terminal_title();
+        if title != last_title {
+            let safe: String = title.chars().filter(|c| !c.is_control()).collect();
+            let _ = write!(std::io::stdout(), "\x1b]0;{safe}\x07");
+            last_title = title;
+        }
         // Not for the mouse only moving: nothing on screen follows it.
         if !std::mem::take(&mut app.unchanged) {
-            terminal.draw(|f| ui::draw(f, &mut app))?;
+            // Mode 2026 synchronized output prevents mid-frame tearing on terminals that support it.
+            let _ = write!(std::io::stdout(), "\x1b[?2026h");
+            let draw_res = terminal.draw(|f| ui::draw(f, &mut app));
+            let _ = write!(std::io::stdout(), "\x1b[?2026l");
+            let _ = std::io::stdout().flush();
+            draw_res?;
         }
         let wake = app.next_wake();
         tokio::select! {

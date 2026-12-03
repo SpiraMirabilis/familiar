@@ -475,20 +475,50 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     let [tabs, body] = Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
     app.hits.panel_body = body;
 
+    let labels: Vec<(String, u16)> = panels
+        .iter()
+        .map(|panel| {
+            let unread = matches!(panel, Panel::Spawn(name) if s.spawns.iter().any(|p| &p.name == name && p.unread));
+            let label = format!("{}{}", panel.title(), if unread { " •" } else { "" });
+            let w = label.width() as u16;
+            (label, w)
+        })
+        .collect();
+    // Keep the active panel tab in view when there are more panels than fit in the sidebar width.
+    let mut start = 0;
+    let total_width = |from: usize, to: usize| -> u16 {
+        let mut w: u16 = if from > 0 { 2 } else { 0 };
+        for (_, lw) in &labels[from..=to] {
+            w = w.saturating_add(*lw).saturating_add(2);
+        }
+        w.saturating_sub(2)
+    };
+    while start < s.panel && total_width(start, s.panel) > tabs.width {
+        start += 1;
+    }
+
     let mut spans = Vec::new();
     let mut x = tabs.x;
-    for (n, panel) in panels.iter().enumerate() {
-        let unread = matches!(panel, Panel::Spawn(name) if s.spawns.iter().any(|p| &p.name == name && p.unread));
-        let label = format!("{}{}", panel.title(), if unread { " •" } else { "" });
-        let style = if n == s.panel { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { theme::muted() };
-        let w = label.width() as u16;
-        if x + w > tabs.x + tabs.width {
+    if start > 0 {
+        spans.push(Span::styled("‹ ", theme::faint()));
+        x += 2;
+    }
+    let mut overflow_right = false;
+    for (n, (label, w)) in labels.iter().enumerate().skip(start) {
+        let w = *w;
+        let reserve = if n + 1 < labels.len() { 2 } else { 0 };
+        if n > start && x + w + reserve > tabs.x + tabs.width {
+            overflow_right = true;
             break;
         }
-        app.hits.panels.push((Rect { x, y: tabs.y, width: w, height: 1 }, n));
-        spans.push(Span::styled(label, style));
+        let style = if n == s.panel { Style::new().fg(ACCENT).add_modifier(Modifier::BOLD | Modifier::UNDERLINED) } else { theme::muted() };
+        app.hits.panels.push((Rect { x, y: tabs.y, width: w.min((tabs.x + tabs.width).saturating_sub(x)), height: 1 }, n));
+        spans.push(Span::styled(label.clone(), style));
         spans.push(Span::styled("  ", theme::faint()));
         x += w + 2;
+    }
+    if overflow_right {
+        spans.push(Span::styled("›", theme::faint()));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), tabs);
 
@@ -845,6 +875,9 @@ fn status_left(s: &Session, spin: &'static str, elsewhere: usize) -> Vec<Span<'s
     if s.logging {
         left.push(Span::styled("  ⏺ logging", Style::new().fg(BAD)));
     }
+    if s.output.scroll > 0 {
+        left.push(Span::styled(format!("  ↑ {} rows", s.output.scroll), Style::new().fg(WARN)));
+    }
     if elsewhere > 0 {
         left.push(Span::styled(format!("  ◆ {elsewhere} unread in other tabs"), Style::new().fg(ACCENT_2)));
     }
@@ -860,6 +893,18 @@ fn draw_status(f: &mut Frame, app: &mut App, area: Rect) {
     } else {
         let hints = [("palette", "commands"), ("connect", "connect"), ("toggle-sidebar", "sidebar"), ("keyboard", "keys")];
         let mut spans = Vec::new();
+        if let Some(input) = app.current_input()
+            && !input.text.is_empty()
+        {
+            let chars = input.text.chars().count();
+            let bytes = input.text.len();
+            let counter = if bytes == chars {
+                format!("{chars} chars  ")
+            } else {
+                format!("{chars} chars · {bytes} B  ")
+            };
+            spans.push(Span::styled(counter, theme::faint()));
+        }
         for (id, what) in hints {
             if let Some(key) = app.keymap.keys(id).first() {
                 spans.push(key_hint_owned(crate::keys::compact(key)));
@@ -899,7 +944,7 @@ fn draw_overlay(f: &mut Frame, app: &mut App, area: Rect) {
             draw_picker(f, p, r, true, &mut hits);
             app.hits.picker_items = hits;
         }
-        Some(Overlay::World(form)) => draw_world_form(f, form, centered(area, 72, 21)),
+        Some(Overlay::World(form)) => draw_world_form(f, form, centered(area, 72, 25)),
         _ => {}
     }
     if matches!(app.overlay, Some(Overlay::Help)) {

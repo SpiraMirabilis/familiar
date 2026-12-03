@@ -104,6 +104,12 @@ pub struct WorldDialog {
     tls: adw::SwitchRow,
     verify: adw::SwitchRow,
     bouncer: adw::SwitchRow,
+    mccp: adw::SwitchRow,
+    gmcp: adw::SwitchRow,
+    force_ipv4: adw::SwitchRow,
+    reconnect_command: adw::EntryRow,
+    reconnect_command_mode: adw::ComboRow,
+    allow_webviews: adw::ComboRow,
     encoding: adw::ComboRow,
     script: adw::EntryRow,
     program_language: adw::ComboRow,
@@ -132,8 +138,9 @@ impl Edited {
         let mut world = self.world;
         let Some(live) = live else { return world };
         world.rules = live.rules.clone();
-        world.allow_webviews = live.allow_webviews;
         world.mcp = live.mcp;
+        world.auto_reconnect = live.auto_reconnect;
+        world.gmcp_supports = live.gmcp_supports.clone();
         for (character, was) in world.characters.iter_mut().zip(&self.was) {
             if let Some(now) = live.characters.iter().find(|c| !was.is_empty() && c.name == *was) {
                 character.rules = now.rules.clone();
@@ -182,6 +189,41 @@ pub fn show(
         .title("Connect through the bouncer")
         .subtitle("The bouncer set up in config.toml keeps the character connected while you're away")
         .active(world.bouncer)
+        .build();
+    let mccp = adw::SwitchRow::builder().title("Use MCCP compression").active(world.mccp).build();
+    let gmcp = adw::SwitchRow::builder().title("Use GMCP").active(world.gmcp).build();
+    let force_ipv4 = adw::SwitchRow::builder().title("Force IPv4").active(world.force_ipv4).build();
+    let reconnect_command = adw::EntryRow::builder()
+        .title("Reconnect command (optional)")
+        .text(&world.reconnect_command)
+        .tooltip_text("Sent after reconnecting, e.g. to renegotiate MCP (supports /delay)")
+        .build();
+    let reconnect_command_mode = adw::ComboRow::builder()
+        .title("Send reconnect command")
+        .model(&gtk::StringList::new(&["Only when resuming via bouncer", "Always"]))
+        .selected(match world.reconnect_command_mode {
+            familiar_config::ReconnectCommandMode::Bouncer => 0,
+            familiar_config::ReconnectCommandMode::Always => 1,
+        })
+        .sensitive(!world.reconnect_command.trim().is_empty())
+        .build();
+    {
+        let mode = reconnect_command_mode.downgrade();
+        reconnect_command.connect_changed(move |entry| {
+            if let Some(mode) = mode.upgrade() {
+                mode.set_sensitive(!entry.text().trim().is_empty());
+            }
+        });
+    }
+    let allow_webviews = adw::ComboRow::builder()
+        .title("Server web views")
+        .subtitle("Control whether this world may open embedded web views")
+        .model(&gtk::StringList::new(&["Ask each time", "Always allow", "Always block"]))
+        .selected(match world.allow_webviews {
+            None => 0,
+            Some(true) => 1,
+            Some(false) => 2,
+        })
         .build();
     let encoding = adw::ComboRow::builder()
         .title("Encoding")
@@ -234,7 +276,23 @@ pub fn show(
     appearance.add(&font.row);
 
     let server = adw::PreferencesGroup::builder().title("Server").build();
-    for row in [name.upcast_ref::<gtk::Widget>(), host.upcast_ref(), port.upcast_ref(), tls.upcast_ref(), verify.upcast_ref(), bouncer.upcast_ref(), encoding.upcast_ref(), program_language.upcast_ref(), script.upcast_ref()] {
+    for row in [
+        name.upcast_ref::<gtk::Widget>(),
+        host.upcast_ref(),
+        port.upcast_ref(),
+        tls.upcast_ref(),
+        verify.upcast_ref(),
+        bouncer.upcast_ref(),
+        mccp.upcast_ref(),
+        gmcp.upcast_ref(),
+        force_ipv4.upcast_ref(),
+        reconnect_command.upcast_ref(),
+        reconnect_command_mode.upcast_ref(),
+        allow_webviews.upcast_ref(),
+        encoding.upcast_ref(),
+        program_language.upcast_ref(),
+        script.upcast_ref(),
+    ] {
         server.add(row);
     }
 
@@ -279,6 +337,12 @@ pub fn show(
         tls,
         verify,
         bouncer,
+        mccp,
+        gmcp,
+        force_ipv4,
+        reconnect_command,
+        reconnect_command_mode,
+        allow_webviews,
         encoding,
         script,
         program_language,
@@ -471,6 +535,20 @@ impl WorldDialog {
             tls: self.tls.is_active(),
             verify_certificate: self.verify.is_active(),
             bouncer: self.bouncer.is_active(),
+            mccp: self.mccp.is_active(),
+            gmcp: self.gmcp.is_active(),
+            force_ipv4: self.force_ipv4.is_active(),
+            reconnect_command: self.reconnect_command.text().trim().to_string(),
+            reconnect_command_mode: if self.reconnect_command_mode.selected() == 1 {
+                familiar_config::ReconnectCommandMode::Always
+            } else {
+                familiar_config::ReconnectCommandMode::Bouncer
+            },
+            allow_webviews: match self.allow_webviews.selected() {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
             encoding: ENCODINGS[(self.encoding.selected() as usize).min(ENCODINGS.len() - 1)].to_string(),
             script: self.script.text().trim().to_string(),
             font: self.font.font(),

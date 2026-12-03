@@ -111,14 +111,19 @@ impl Ctx {
             _ => "Auto",
         };
         let label = format!("World \"{name}\"");
+        let tls = server.flag_or("TLS", false);
+        // BeipMU didn't check certificates unless asked.
+        let verify_certificate = server.flag_or("VerifyCertificate", false);
+        if tls && !verify_certificate {
+            self.warn(format!("{label}: TLS certificate verification is off (as in BeipMU); turn it on in the world's settings unless the server uses a self-signed certificate"));
+        }
         let characters_out = characters(server).map(|c| self.character(c, &name, aliases_on)).collect();
         Some(World {
             name: name.clone(),
             host,
             port,
-            tls: server.flag_or("TLS", false),
-            // BeipMU didn't check certificates unless asked.
-            verify_certificate: server.flag_or("VerifyCertificate", false),
+            tls,
+            verify_certificate,
             encoding: encoding.to_string(),
             allow_webviews: match server.int("GMCP_WebView") {
                 Some(0) => Some(false),
@@ -346,7 +351,8 @@ impl Ctx {
         }
         if let Some(s) = item.scope("Send").filter(|s| s.flag_or("Active", false)) {
             if s.flag_or("SendOnClick", false) {
-                self.warn(format!("{what}: sending when the text is clicked isn't supported; it sends straight away"));
+                t.enabled = false;
+                self.warn(format!("{what}: sending when the text is clicked isn't supported; it was imported turned off so it won't send automatically"));
             }
             t.send = template(&s.str_or_empty("Send")).replace("\r\n", "\n");
         }

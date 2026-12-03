@@ -68,10 +68,13 @@ impl Media {
         if let Some(url) = self.loaded.get(name).filter(|_| base.is_none()) {
             return Ok(url.clone());
         }
+        if is_http_url(name) {
+            return Ok(name.to_string());
+        }
         let base = base.or(self.default_url.as_deref()).ok_or_else(|| {
             format!("Client.Media: no URL for \"{name}\" (the server sent no url and no Client.Media.Default)")
         })?;
-        let url = format!("{base}{name}");
+        let url = if base.ends_with('/') || name.starts_with('/') { format!("{base}{name}") } else { format!("{base}/{name}") };
         if !is_http_url(&url) {
             return Err("Client.Media: only http:// and https:// URLs are allowed".into());
         }

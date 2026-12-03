@@ -154,6 +154,185 @@ impl Engine {
         AgentHeard { lines, partial, dropped: first.saturating_sub(mark.min(next)), next }
     }
 
+    /// Whether agents are currently restricted to read-only tools for this session.
+    pub fn agent_read_only(&self) -> bool {
+        self.agent_read_only.unwrap_or(self.settings.agent_read_only)
+    }
+
+    /// Sets a per-session read-only override for agents.
+    pub fn set_agent_read_only(&mut self, read_only: bool) {
+        self.agent_read_only = Some(read_only);
+    }
+
+    /// Structured summary of the session for the `session_info` agent MCP tool.
+    pub fn agent_session_info(&self) -> serde_json::Value {
+        let room = self.current_room.and_then(|id| self.map.room(id)).map(|r| {
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "area": r.area,
+            })
+        });
+        serde_json::json!({
+            "world": self.world.name,
+            "title": self.title(),
+            "host": self.world.host,
+            "port": self.world.port,
+            "tls": self.world.tls,
+            "connected": self.is_connected(),
+            "via_bouncer": self.via_bouncer,
+            "encoding": self.active_encoding.name(),
+            "mccp": self.compression_active,
+            "mcp_active": self.is_mcp_active(),
+            "logging": self.logger.is_some(),
+            "read_only": self.agent_read_only(),
+            "room": room,
+        })
+    }
+
+    /// Current room, optional room search (`query`), or optional pathfinding (`destination`) for `map_info`.
+    pub fn agent_map_info(&self, query: Option<&str>, destination: Option<&str>) -> serde_json::Value {
+        let room_json = |r: &familiar_map::Room| {
+            let exits: Vec<serde_json::Value> = r
+                .exits
+                .iter()
+                .map(|e| {
+                    serde_json::json!({
+                        "command": e.command,
+                        "to": e.to,
+                        "weight": e.weight,
+                        "locked": e.locked,
+                        "door_cmd": e.door_cmd,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "id": r.id,
+                "name": r.name,
+                "area": r.area,
+                "x": r.x,
+                "y": r.y,
+                "z": r.z,
+                "environment": r.environment,
+                "notes": r.notes,
+                "tags": r.tags,
+                "avoid": r.avoid,
+                "exits": exits,
+            })
+        };
+        let current = self.current_room.and_then(|id| self.map.room(id)).map(room_json);
+        let matches: Option<Vec<serde_json::Value>> = query.filter(|q| !q.trim().is_empty()).map(|q| {
+            self.map
+                .find_rooms(q)
+                .into_iter()
+                .take(25)
+                .filter_map(|id| self.map.room(id).map(room_json))
+                .collect()
+        });
+        let path: Option<serde_json::Value> = destination.filter(|d| !d.trim().is_empty()).map(|d| {
+            let Some(from) = self.current_room else {
+                return serde_json::json!({ "error": "current room is unknown" });
+            };
+            let found = self.map.find_rooms(d);
+            let Some(&to) = found.first() else {
+                return serde_json::json!({ "error": format!("no room matching {d}") });
+            };
+            match self.map.walk_steps(from, to) {
+                Some(steps) => serde_json::json!({
+                    "destination": to,
+                    "steps": steps.into_iter().map(|(cmd, _)| cmd).collect::<Vec<_>>(),
+                }),
+                None => serde_json::json!({ "error": "no path found" }),
+            }
+        });
+        serde_json::json!({
+            "total_rooms": self.map.len(),
+            "areas": self.map.areas(),
+            "current": current,
+            "matches": matches,
+            "path": path,
+        })
+    }
+
+    /// Current GMCP / Beip stat panes snapshot for `get_stats`.
+    pub fn agent_stats_info(&self) -> serde_json::Value {
+        let mut panes = serde_json::Map::new();
+        for (name, pane) in self.stats.panes() {
+            let mut vals = serde_json::Map::new();
+            for (k, stat) in &pane.values {
+                vals.insert(
+                    k.clone(),
+                    serde_json::json!({
+                        "name": stat.display_name(k),
+                        "text": stat.value.text(),
+                        "fraction": stat.value.fraction(),
+                    }),
+                );
+            }
+            panes.insert(name.clone(), serde_json::Value::Object(vals));
+        }
+        serde_json::Value::Object(panes)
+    }
+
+    /// Non-secret session variables for `get_variables`.
+    pub fn agent_variables_info(&self) -> serde_json::Value {
+        let mut out = serde_json::Map::new();
+        for (k, v) in self.merged_variables() {
+            let low = k.to_ascii_lowercase();
+            let secret = ["pass", "secret", "token", "pwd", "auth", "apikey", "api_key"].iter().any(|s| low.contains(s));
+            if secret {
+                out.insert(k, serde_json::Value::String("(redacted)".into()));
+            } else {
+                out.insert(k, serde_json::Value::String(v));
+            }
+        }
+        serde_json::Value::Object(out)
+    }
+}
+
+/// Searches `lines` for `pattern` (either regex or plain substring), returning up to `limit`
+/// `(1-based index, line)` pairs from newest matches, ordered oldest-first.
+pub fn search_lines(lines: &[String], pattern: &str, use_regex: bool, case_sensitive: bool, limit: usize) -> Result<Vec<(usize, String)>, String> {
+    if pattern.is_empty() {
+        return Err("Pattern cannot be empty".into());
+    }
+    let limit = limit.clamp(1, 200);
+    let mut matches: Vec<(usize, String)> = if use_regex {
+        let pat = if case_sensitive { pattern.to_string() } else { format!("(?i){pattern}") };
+        let re = fancy_regex::RegexBuilder::new(&pat)
+            .backtrack_limit(100_000)
+            .build()
+            .map_err(|e| format!("Invalid regex: {e}"))?;
+        lines
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, line)| re.is_match(line).unwrap_or(false))
+            .take(limit)
+            .map(|(i, line)| (i + 1, line.clone()))
+            .collect()
+    } else {
+        let needle = if case_sensitive { pattern.to_string() } else { pattern.to_lowercase() };
+        lines
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, line)| if case_sensitive { line.contains(&needle) } else { line.to_lowercase().contains(&needle) })
+            .take(limit)
+            .map(|(i, line)| (i + 1, line.clone()))
+            .collect()
+    };
+    matches.reverse();
+    Ok(matches)
+}
+
+/// Current local timestamp in RFC 3339 format (for agent audit logs).
+pub fn timestamp_rfc3339() -> String {
+    chrono::Local::now().to_rfc3339()
+}
+
+impl Engine {
+
     /// Keeps what the world said in the main window, while agents can be run.
     pub(super) fn hear(&mut self, out: &[Output]) {
         if !self.agents_supported {

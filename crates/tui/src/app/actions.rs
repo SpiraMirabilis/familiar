@@ -36,6 +36,12 @@ impl App {
                     self.connect(i);
                 }
             }
+            "reconnect-all" => {
+                let disconnected: Vec<usize> = (0..self.sessions.len()).filter(|&i| !self.sessions[i].engine.is_connected()).collect();
+                for i in disconnected {
+                    self.connect(i);
+                }
+            }
             "disconnect" => {
                 if let Some((i, _)) = current {
                     self.sessions[i].engine.disconnect();
@@ -53,6 +59,15 @@ impl App {
                 if let Some(b) = self.current_buffer() {
                     b.clear();
                 }
+            }
+            "toggle-timestamps" => {
+                self.config.settings.show_timestamps = !self.config.settings.show_timestamps;
+                let on = self.config.settings.show_timestamps;
+                for s in &mut self.sessions {
+                    s.apply_settings(self.config.settings.scrollback_lines, on, self.config.settings.terminal_history_completion);
+                }
+                self.save_config();
+                self.toast(if on { "Line timestamps on" } else { "Line timestamps off" });
             }
             "toggle-log" => {
                 if let Some((i, _)) = current {

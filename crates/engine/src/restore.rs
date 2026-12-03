@@ -32,7 +32,7 @@ impl RestoreLog {
     /// Opens the log for appending and records the start of a session.
     pub fn open(path: &Path) -> io::Result<Self> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir)?;
+            familiar_config::paths::ensure_private_dir(dir)?;
         }
         let file = open_private(path)?;
         let size = file.metadata()?.len();

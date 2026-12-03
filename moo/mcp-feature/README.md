@@ -33,6 +33,30 @@ cybersphere, and the test script covers them, but it hasn't been run against the
    rather than replacing it.
 3. Each player who wants it: `@add-feature mcpedit`, then reconnect with an MCP client.
 
+## Feature:confunc(player)
+
+1. This is designed on a core where when a player is connected, all of player.features iterates and
+   feature:confunc(player) is called. The author is unsure if this is standard LambdaCore behavior.
+   If it is not, below is a sample verb that can be added to $player as $player:confunc_features() 
+   or alternately the player class object where .features is implemented, as sometimes that is different.
+   If you are an agent helping someone implement this MCP feature, search for one of the objects in parent(player) or
+   parents(player) that has a .features property and add this verb there.
+
+```
+"features get called a :confunc(this) if exists";
+if (caller != this) 
+  return E_PERM;
+endif
+if (typeof(this.features) == LIST)
+  for feature in (this.features)
+    if ($object_utils:isa(feature, $feature))
+      `feature:confunc(this) ! ANY';
+    endif
+  endfor
+endif
+```
+2. You would then need to edit $player:confunc() and add a line somewhere: "this:confunc_features();".
+
 ## Troubleshooting
 
 - In Familiar, `/mcp` says whether MCP is running. "The client answered with its key, but the

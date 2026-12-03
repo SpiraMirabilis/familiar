@@ -38,11 +38,15 @@ fn rgba(c: Rgb) -> gdk::RGBA {
 }
 
 pub struct OutputView {
+    pub root: gtk::Overlay,
     pub scrolled: gtk::ScrolledWindow,
     pub view: gtk::TextView,
     buffer: gtk::TextBuffer,
     palette: Palette,
-    max_lines: usize,
+    max_lines: Cell<usize>,
+    show_timestamps: Cell<bool>,
+    unread_while_scrolled: Rc<Cell<usize>>,
+    jump_btn: gtk::Button,
     tags: RefCell<HashMap<TagKey, gtk::TextTag>>,
     links: RefCell<HashMap<gtk::TextTag, Arc<str>>>,
     /// How many style tags there may be before the ones no text uses are looked for.
@@ -81,6 +85,15 @@ impl OutputView {
             .hscrollbar_policy(gtk::PolicyType::Never)
             .vexpand(true)
             .build();
+        let jump_btn = gtk::Button::builder()
+            .label("Jump to bottom ↓")
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .visible(false)
+            .css_classes(["suggested-action", "mu-jump-bottom"])
+            .build();
+        let root = gtk::Overlay::builder().child(&scrolled).vexpand(true).build();
+        root.add_overlay(&jump_btn);
 
         let notice_tag = gtk::TextTag::builder()
             .foreground_rgba(&rgba(palette.foreground.blend(palette.background, 0.45)))
@@ -92,11 +105,15 @@ impl OutputView {
         let prompt_mark = buffer.create_mark(None, &buffer.end_iter(), true);
 
         let this = Rc::new(Self {
+            root,
             scrolled,
             view,
             buffer,
             palette,
-            max_lines: max_lines.max(100),
+            max_lines: Cell::new(max_lines.max(100)),
+            show_timestamps: Cell::new(false),
+            unread_while_scrolled: Rc::new(Cell::new(0)),
+            jump_btn,
             tags: RefCell::default(),
             links: RefCell::default(),
             tag_limit: Cell::new(MIN_TAG_LIMIT),
@@ -109,9 +126,61 @@ impl OutputView {
             next_prefix: RefCell::default(),
             cell: Cell::new(None),
         });
+        {
+            let weak = Rc::downgrade(&this);
+            this.jump_btn.connect_clicked(move |_| {
+                if let Some(this) = weak.upgrade() {
+                    this.scroll_to_bottom();
+                }
+            });
+        }
         this.setup_scrolling();
         this.setup_links();
         this
+    }
+
+    pub fn set_max_lines(&self, max_lines: usize) {
+        self.max_lines.set(max_lines.max(100));
+        self.trim();
+    }
+
+    pub fn set_show_timestamps(&self, show: bool) {
+        self.show_timestamps.set(show);
+    }
+
+    /// Jumps back to the bottom of scrollback and resumes auto-follow.
+    pub fn scroll_to_bottom(&self) {
+        self.follow.set(true);
+        self.unread_while_scrolled.set(0);
+        self.jump_btn.set_visible(false);
+        let adj = self.scrolled.vadjustment();
+        if adj.page_size() > 0.0 {
+            adj.set_value(adj.upper() - adj.page_size());
+        }
+    }
+
+    /// Unique words from recent output matching `prefix` (case-insensitive), newest first.
+    pub fn words_matching(&self, prefix: &str) -> Vec<String> {
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let needle = prefix.to_lowercase();
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        for line in self.last_lines(200).into_iter().rev() {
+            for word in line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '\''))) {
+                if word.len() > prefix.len() && word.to_lowercase().starts_with(&needle) {
+                    let key = word.to_lowercase();
+                    if seen.insert(key) {
+                        out.push(word.to_string());
+                        if out.len() >= 32 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn connect_link<F: Fn(&str) + 'static>(&self, f: F) {
@@ -145,10 +214,17 @@ impl OutputView {
             let follow = follow.clone();
             let pointer_down = pointer_down.clone();
             let key_scroll = key_scroll.clone();
+            let unread = self.unread_while_scrolled.clone();
+            let jump_btn = self.jump_btn.clone();
             adj.connect_value_changed(move |adj| {
                 if pointer_down.get() || key_scroll.get() {
                     // Dragging the scrollbar, or a selection that auto-scrolls.
-                    follow.set(at_bottom(adj));
+                    let bottom = at_bottom(adj);
+                    follow.set(bottom);
+                    if bottom {
+                        unread.set(0);
+                        jump_btn.set_visible(false);
+                    }
                 } else if follow.get() && !at_bottom(adj) {
                     to_bottom(adj);
                 }
@@ -364,12 +440,23 @@ impl OutputView {
     pub fn append_line(&self, line: &StyledLine) {
         self.clear_partial();
         let mut iter = self.start_line();
+        if self.show_timestamps.get() {
+            let stamp = format!("[{}] ", current_hms());
+            self.buffer.insert_with_tags(&mut iter, &stamp, &[&self.notice_tag]);
+        }
         if let Some(widget) = self.next_prefix.borrow_mut().take() {
             self.insert_widget(&mut iter, &widget);
             self.buffer.insert(&mut iter, " ");
         }
         self.insert_styled(&mut iter, line);
         self.trim();
+        if !self.follow.get() {
+            let n = self.unread_while_scrolled.get() + 1;
+            self.unread_while_scrolled.set(n);
+            let label = if n == 1 { "1 new line ↓".into() } else { format!("{n} new lines ↓") };
+            self.jump_btn.set_label(&label);
+            self.jump_btn.set_visible(true);
+        }
     }
 
     fn insert_widget(&self, iter: &mut gtk::TextIter, widget: &impl IsA<gtk::Widget>) {
@@ -486,9 +573,10 @@ impl OutputView {
     fn trim(&self) {
         // Trim in chunks so we aren't deleting a line for every line added.
         let lines = self.buffer.line_count() as usize;
-        if lines > self.max_lines + 200 {
+        let max = self.max_lines.get();
+        if lines > max + 200 {
             let mut start = self.buffer.start_iter();
-            if let Some(mut end) = self.buffer.iter_at_line((lines - self.max_lines) as i32) {
+            if let Some(mut end) = self.buffer.iter_at_line((lines - max) as i32) {
                 self.buffer.delete(&mut start, &mut end);
                 self.drop_unused_links();
             }
@@ -501,7 +589,12 @@ impl OutputView {
         let bottom = adj.upper() - adj.page_size();
         let value = (if up { adj.value() - step } else { adj.value() + step }).clamp(adj.lower(), bottom);
         // Set follow first, so the value-changed handler doesn't snap back to the bottom.
-        self.follow.set(value >= bottom - 4.0);
+        let at_end = value >= bottom - 4.0;
+        self.follow.set(at_end);
+        if at_end {
+            self.unread_while_scrolled.set(0);
+            self.jump_btn.set_visible(false);
+        }
         adj.set_value(value);
     }
 
@@ -516,9 +609,7 @@ impl OutputView {
     }
 
     pub fn scroll_to_end(&self) {
-        let adj = self.scrolled.vadjustment();
-        self.follow.set(true);
-        adj.set_value(adj.upper() - adj.page_size());
+        self.scroll_to_bottom();
     }
 
     /// The visible size in character cells, for NAWS.
@@ -549,4 +640,12 @@ impl OutputView {
         let rows = (height as f64 / line_height).floor().clamp(1.0, u16::MAX as f64) as u16;
         Some((cols, rows))
     }
+}
+
+fn current_hms() -> String {
+    glib::DateTime::now_local()
+        .ok()
+        .and_then(|dt| dt.format("%H:%M:%S").ok())
+        .map(|s| s.to_string())
+        .unwrap_or_default()
 }

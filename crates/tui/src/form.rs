@@ -1,6 +1,6 @@
 //! The form for adding or editing a saved world.
 
-use familiar_config::{Character, Config, World};
+use familiar_config::{Character, Config, ReconnectCommandMode, World};
 
 use crate::input::Input;
 
@@ -50,8 +50,10 @@ pub const HOST: usize = 1;
 pub const PORT: usize = 2;
 pub const TLS: usize = 3;
 pub const BOUNCER: usize = 4;
-pub const CHARACTER: usize = 5;
-pub const LOGIN: usize = 6;
+pub const RECONNECT_CMD: usize = 5;
+pub const RECONNECT_ALWAYS: usize = 6;
+pub const CHARACTER: usize = 7;
+pub const LOGIN: usize = 8;
 
 pub struct WorldForm {
     pub fields: Vec<Field>,
@@ -79,6 +81,12 @@ impl WorldForm {
         let mut bouncer = Field::text("Bouncer", "Via the [bouncer] in config.toml (Space to switch)", "");
         bouncer.kind = FieldKind::Toggle;
         bouncer.on = w.bouncer;
+        let reconnect_cmd = Field::text("Reconnect", "Sent on reconnect, e.g. @mcp-init (optional)", &w.reconnect_command);
+        let reconnect_always = Field::toggle(
+            "Always",
+            "Off: only on bouncer resume; On: every connect (Space)",
+            w.reconnect_command_mode == ReconnectCommandMode::Always,
+        );
         let mut login = Field::text("Login", "Sent after connecting, e.g. connect Bob secret", &c.login);
         login.kind = FieldKind::Secret;
         let fields = vec![
@@ -87,6 +95,8 @@ impl WorldForm {
             Field::text("Port", "", &port),
             tls,
             bouncer,
+            reconnect_cmd,
+            reconnect_always,
             Field::text("Character", "Optional", &c.name),
             login,
         ];
@@ -174,6 +184,12 @@ impl WorldForm {
         world.port = port;
         world.tls = self.fields[TLS].on;
         world.bouncer = self.fields[BOUNCER].on;
+        world.reconnect_command = self.value(RECONNECT_CMD);
+        world.reconnect_command_mode = if self.fields[RECONNECT_ALWAYS].on {
+            ReconnectCommandMode::Always
+        } else {
+            ReconnectCommandMode::Bouncer
+        };
 
         let character = self.value(CHARACTER);
         let login = self.fields[LOGIN].input.text.clone();

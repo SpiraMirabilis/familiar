@@ -99,6 +99,17 @@ impl Tty {
             })
             .map_err(|e| e.to_string())?;
         let killer = guard.0.take().unwrap();
+        if let Some(text) = launch.initial_input.clone() {
+            let tx = typed.clone();
+            let delay = std::time::Duration::from_millis(launch.initial_input_delay_ms);
+            let bytes = format!("{text}\r").into_bytes();
+            let _ = std::thread::Builder::new().name("familiar-agent-init".into()).spawn(move || {
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                let _ = tx.send(bytes);
+            });
+        }
         Ok(Self { master: pair.master, typed, killer, output })
     }
 
@@ -165,6 +176,9 @@ mod tests {
             args: vec!["-c".into(), "read line; echo \"got $line in $FAMILIAR_WORLD\"; stty size".into()],
             dir: std::env::temp_dir(),
             env: vec![("FAMILIAR_WORLD".into(), "Vale".into())],
+            initial_input: None,
+            initial_input_delay_ms: 0,
+            warnings: Vec::new(),
         };
         let mut tty = Tty::spawn(&launch, 100, 30, || {}).unwrap();
         tty.write(b"hello\r");
@@ -182,5 +196,35 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "{text}");
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initial_input_is_delivered_to_agent_pty() {
+        let launch = Launch {
+            name: "test".into(),
+            token: String::new(),
+            url: String::new(),
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), "read line; echo \"INIT:$line\"".into()],
+            dir: std::env::temp_dir(),
+            env: Vec::new(),
+            initial_input: Some("Loading MCP tools, say anything".into()),
+            initial_input_delay_ms: 50,
+            warnings: Vec::new(),
+        };
+        let tty = Tty::spawn(&launch, 80, 24, || {}).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut text = String::new();
+        loop {
+            let chunk = tty.take_output();
+            text.push_str(&String::from_utf8_lossy(&chunk.bytes));
+            if chunk.exited {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "timed out; got {text:?}");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(text.contains("INIT:Loading MCP tools, say anything"), "{text:?}");
     }
 }

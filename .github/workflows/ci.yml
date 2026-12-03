@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -16,29 +19,43 @@ jobs:
     steps:
       - name: Install dependencies
         run: |
-          pacman -Syu --noconfirm --needed base-devel git rust gtk4 libadwaita gtksourceview5 \
+          pacman -Syu --noconfirm --needed base-devel git python rust gtk4 libadwaita gtksourceview5 \
             libspelling webkitgtk-6.0 vte4 gstreamer gst-plugins-base appstream desktop-file-utils
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --locked
       - name: Without web views, spelling or agents
         run: cargo check -p familiar-gtk --no-default-features --locked
-      - name: Desktop files and AppStream metadata
+      - name: Desktop files, AppStream metadata and Flatpak sources
         run: |
           desktop-file-validate data/*.desktop
           appstreamcli validate --no-net data/*.metainfo.xml
+          python3 packaging/flatpak/cargo-sources.py --check
+
+  flatpak:
+    runs-on: ubuntu-latest
+    container:
+      image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-51
+      options: --privileged
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: flathub-infra/flatpak-github-actions/flatpak-builder@933e9e8ca36e85046ebca8e211f0785c6becac40 # master
+        with:
+          bundle: familiar-ci.flatpak
+          manifest-path: packaging/flatpak/io.github.SpiraMirabilis.Familiar.yml
+          cache-key: flatpak-builder-${{ github.sha }}
 
   # The engine, the terminal client and everything under them, natively on Windows, and the
   # Windows app (C#, on top of the engine as a DLL).
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
-      - uses: actions/setup-dotnet@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5
         with:
           dotnet-version: 10.0.x
       - name: Clippy
@@ -58,8 +75,8 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v7
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Clippy
         run: cargo clippy --workspace --exclude familiar-gtk --all-targets --locked -- -D warnings
       - name: Tests
@@ -68,3 +85,5 @@ jobs:
         run: |
           cargo build --release --locked -p familiar-bridge
           swift build --package-path macos
+      - name: Mac package
+        run: packaging/macos/build.sh

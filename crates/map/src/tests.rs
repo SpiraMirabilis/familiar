@@ -205,3 +205,91 @@ fn rooms_given_one_position_do_not_stack() {
     atlas.apply_room_info(&info(r#"{"num": 2, "name": "B", "area": "Z", "coords": {"x": 96, "y": 32}}"#), Some(a), None);
     assert_eq!((at(&atlas, a), at(&atlas, b)), (was_a, was_b));
 }
+
+#[test]
+fn dijkstra_weights_locks_avoid_and_doors() {
+    let mut atlas = Atlas::default();
+    let a = atlas.add_room("A", "Zone", Some((0.0, 0.0)));
+    let b = atlas.add_room("B", "Zone", Some((100.0, 0.0)));
+    let c = atlas.add_room("C", "Zone", Some((200.0, 0.0)));
+    let d = atlas.add_room("D", "Zone", Some((100.0, 100.0)));
+
+    // Direct route A -> B -> C (2 steps), detour A -> D -> C (2 steps).
+    atlas.set_exit(a, "e", Some(b), None);
+    atlas.set_exit(b, "e", Some(c), None);
+    atlas.set_exit(a, "s", Some(d), None);
+    atlas.set_exit(d, "ne", Some(c), None);
+
+    // Make A->B expensive: Dijkstra chooses A -> D -> C.
+    assert!(atlas.set_exit_weight(a, "e", 10));
+    assert_eq!(atlas.path(a, c), Some(vec!["s".into(), "ne".into()]));
+
+    // Lock A->D: falls back to A -> B -> C despite higher weight.
+    assert!(atlas.set_exit_locked(a, "s", true));
+    assert_eq!(atlas.path(a, c), Some(vec!["e".into(), "e".into()]));
+
+    // Avoid B: now A -> C is unreachable, unless walking *to* B itself.
+    assert!(atlas.set_room_avoid(b, true));
+    assert_eq!(atlas.path(a, c), None);
+    assert_eq!(atlas.path(a, b), Some(vec!["e".into()]));
+
+    // Door command expands into an open step (doesn't expect room change) + move step.
+    assert!(atlas.set_exit_door(a, "e", Some("open gate".into())));
+    assert_eq!(atlas.walk_steps(a, b), Some(vec![("open gate".into(), false), ("e".into(), true)]));
+}
+
+#[test]
+fn server_exit_pruning_preserves_manual_exits_and_parses_z_env() {
+    let mut atlas = Atlas::default();
+    let r1 = atlas.apply_room_info(
+        &info(r#"{"num": 1, "name": "Tower", "area": "Keep", "coords": "1,2,3,4", "environment": "Stone", "exits": {"n": 2, "e": 3}}"#),
+        None,
+        None,
+    ).unwrap();
+    let room = atlas.room(r1).unwrap();
+    assert_eq!(room.z, 4);
+    assert_eq!(room.environment, "Stone");
+    assert!(room.exit("n").is_some_and(|e| e.from_server));
+    assert!(room.exit("e").is_some_and(|e| e.from_server));
+
+    // Add a manual secret exit.
+    let secret = atlas.add_room("Vault", "Keep", Some((0.0, 100.0)));
+    atlas.set_exit(r1, "pull lever", Some(secret), None);
+    assert!(atlas.room(r1).unwrap().exit("pull lever").is_some_and(|e| !e.from_server));
+
+    // Server now reports only "n": "e" is pruned, "pull lever" is preserved.
+    atlas.apply_room_info(
+        &info(r#"{"num": 1, "name": "Tower", "area": "Keep", "exits": {"n": 2}}"#),
+        None,
+        None,
+    );
+    let room = atlas.room(r1).unwrap();
+    assert!(room.exit("n").is_some());
+    assert!(room.exit("e").is_none(), "stale server exit should be pruned");
+    assert!(room.exit("pull lever").is_some(), "manual exit should be preserved");
+}
+
+#[test]
+fn idless_room_disambiguation_and_metadata_search() {
+    let mut atlas = Atlas::default();
+    let a = atlas.add_room("Hall", "Castle", Some((0.0, 0.0)));
+    let b = atlas.add_room("Corridor", "Castle", Some((144.0, 0.0)));
+    let c = atlas.add_room("Corridor", "Castle", Some((500.0, 500.0)));
+    atlas.set_exit(a, "e", Some(b), None);
+
+    // Moving east from A to an id-less "Corridor" lands in B (followed exit), not C.
+    let landed = atlas.apply_room_info(&info(r#"{"name": "Corridor", "area": "Castle"}"#), Some(a), Some("e")).unwrap();
+    assert_eq!(landed, b);
+
+    // Notes, tags, color, area, and find_rooms (#id, tag, note, area).
+    atlas.set_room_notes(c, "Hidden treasury");
+    atlas.add_room_tag(c, "shop");
+    atlas.set_room_color(c, Some("#ffaa00".into()));
+    assert_eq!(atlas.find_rooms(&format!("#{c}")), vec![c]);
+    assert_eq!(atlas.find_rooms("shop"), vec![c]);
+    assert_eq!(atlas.find_rooms("treasury"), vec![c]);
+    assert_eq!(atlas.room(c).unwrap().color.as_deref(), Some("#ffaa00"));
+    assert!(atlas.remove_room_tag(c, "shop"));
+    assert!(atlas.find_rooms("shop").is_empty());
+    assert!(atlas.export_json().unwrap().contains("Hidden treasury"));
+}

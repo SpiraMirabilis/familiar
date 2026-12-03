@@ -49,7 +49,14 @@ impl App {
         let action = pressed.as_ref().and_then(|c| self.keymap.lookup(Scope::Window, c));
         // An editor gets every key but the ones that switch tabs, the one that moves it and
         // (beside a world) the ones that go back to the world.
-        if let Some((id, docked)) = self.focused_editor().map(|e| (e.id, e.docked.is_some())) {
+        if let Some((id, docked, exited)) = self.focused_editor().map(|e| (e.id, e.docked.is_some(), e.exited)) {
+            if exited && matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) && !ctrl && !alt {
+                self.remove_editor(id);
+                if self.tabs.is_empty() {
+                    self.open_connect_picker();
+                }
+                return;
+            }
             match action.filter(|a| pressed.as_ref().is_some_and(|c| reaches_past_editor(a, c, docked))) {
                 Some(action) => self.run(action),
                 None => {
@@ -72,15 +79,19 @@ impl App {
                 return;
             }
         }
-        // Ctrl+C clears the input, or (pressed twice) quits. It can't be a shortcut, except
-        // to copy the selection.
+        // Ctrl+C clears the input (saving it to the kill buffer for Ctrl+Y), or (pressed twice) quits.
         if key.code == KeyCode::Char('c') && ctrl {
             match self.current_input() {
                 Some(input) if !input.is_empty() => {
-                    input.take(false);
+                    input.clear_to_kill();
                 }
                 _ => self.arm_quit(),
             }
+            return;
+        }
+        // Ctrl+L forces a full screen redraw.
+        if key.code == KeyCode::Char('l') && ctrl {
+            self.redraw = true;
             return;
         }
         // The shortcuts. A readline key that's also one (Ctrl+K: kill to the end of the line, or
@@ -103,10 +114,11 @@ impl App {
             || (ctrl && matches!(key.code, KeyCode::Char('a' | 'e' | 'u' | 'w' | 'y' | 'j' | 'l')))
             || (matches!(key.code, KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown) && !key.state.contains(KeyEventState::KEYPAD));
         if (!reserved || key.state.contains(KeyEventState::KEYPAD))
-            && puppet.is_none()
             && let Some(out) = self.run_macro(idx, &key)
         {
-            self.sessions[idx].output.scroll_to_bottom();
+            if let Some(buf) = self.current_buffer() {
+                buf.scroll_to_bottom();
+            }
             self.apply(idx, out);
             return;
         }
@@ -167,10 +179,10 @@ impl App {
                     }
                     return;
                 }
-                // Esc twice clears the input.
+                // Esc twice clears the input (saving it to the kill buffer for Ctrl+Y).
                 if self.esc_at.is_some_and(|t| t.elapsed() < Duration::from_millis(600)) {
                     if let Some(i) = self.current_input() {
-                        i.take(false);
+                        i.clear_to_kill();
                     }
                     self.esc_at = None;
                 } else {
@@ -939,7 +951,7 @@ pub(super) fn parse_address(text: &str) -> Option<World> {
 /// a Mac send them): Esc then b typed quickly in Vim arrives as Alt+B.
 pub(super) fn reaches_past_editor(action: &str, chord: &KeyChord, docked: bool) -> bool {
     let word_movement = chord.alt && !chord.ctrl && !chord.shift && matches!(chord.key.as_str(), "B" | "F");
-    let allowed = matches!(action, "next-tab" | "prev-tab" | "move-editor") || action.starts_with("tab-") || (action == "editor-focus" && docked);
+    let allowed = matches!(action, "next-tab" | "prev-tab" | "move-editor" | "close-tab") || action.starts_with("tab-") || (action == "editor-focus" && docked);
     allowed && !word_movement
 }
 

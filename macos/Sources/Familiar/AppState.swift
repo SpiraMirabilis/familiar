@@ -64,6 +64,7 @@ final class AppState: ObservableObject {
     func reloadFromEngine() {
         if let fresh = try? Core.call("config.get") {
             config = fresh
+            sessions.values.forEach { $0.configChanged() }
         }
     }
 
@@ -83,10 +84,25 @@ final class AppState: ObservableObject {
 
     // MARK: Fonts
 
+    private var zoomDelta: CGFloat = 0
+
+    func adjustZoom(_ delta: CGFloat) {
+        zoomDelta = min(max(zoomDelta + delta, -6), 24)
+        sessions.values.forEach { $0.configChanged() }
+    }
+
+    func resetZoom() {
+        zoomDelta = 0
+        sessions.values.forEach { $0.configChanged() }
+    }
+
     /// The font for a world: its own if it has one, otherwise the one in the settings.
     func font(forWorld name: String) -> NSFont {
         let own = world(named: name)?["font"].string ?? ""
-        return Fonts.font(own.trimmingCharacters(in: .whitespaces).isEmpty ? settings["font"].string : own)
+        let base = Fonts.font(own.trimmingCharacters(in: .whitespaces).isEmpty ? settings["font"].string : own)
+        if zoomDelta == 0 { return base }
+        let size = min(max(base.pointSize + zoomDelta, 6), 48)
+        return NSFont(descriptor: base.fontDescriptor, size: size) ?? base
     }
 }
 

@@ -43,6 +43,10 @@ internal sealed class SettingsPage : UserControl
         Card("", "Speak lines as they arrive", Shortcuts.Label("stop-speech") is { Length: > 0 } stop ? $"Reads the output aloud with the system voice. {stop} stops it." : "Reads the output aloud with the system voice.", Toggle("speak_output"));
         Card("", "Wait for a prompt", "Milliseconds of silence before an unfinished line is shown as a prompt.", Number("prompt_timeout_ms", 0, 60000, 50));
 
+        Section("Connection");
+        Card("", "Auto-reconnect", "Reconnect automatically with backoff when a connection drops unexpectedly.", Toggle("auto_reconnect"));
+        Card("", "Keepalive (seconds)", "Send a keepalive after this much silence (0 disables).", Number("keepalive_secs", 0, 3600, 15));
+
         Section("Logs");
         Card("", "Put the time before each line", null, Toggle("log_timestamps"));
         var logs = new Button { Content = "Open Folder" };

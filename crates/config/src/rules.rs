@@ -9,6 +9,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Rules {
@@ -49,12 +53,28 @@ pub struct Trigger {
     /// Optional label shown in the editor.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub name: String,
+    /// Optional group name for enabling/disabling triggers together (`/triggers disable <group>`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub group: String,
     pub enabled: bool,
     #[serde(flatten)]
     pub matcher: Pattern,
     /// Don't run any later triggers on a line this one matched.
     #[serde(skip_serializing_if = "is_false")]
     pub stop: bool,
+    /// Fire only once per session (re-arms on reconnect or config reload).
+    #[serde(skip_serializing_if = "is_false")]
+    pub one_shot: bool,
+    /// Minimum milliseconds between fires of this trigger (0 = no cooldown).
+    #[serde(skip_serializing_if = "is_zero_u64")]
+    pub cooldown_ms: u64,
+    /// Match only on prompts, not regular lines.
+    #[serde(skip_serializing_if = "is_false")]
+    pub prompt_only: bool,
+    /// Variables to set when this trigger matches (`name -> template`, `$1`/`${name}`/`%var%`
+    /// expanded), without needing JavaScript.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_var: BTreeMap<String, String>,
 
     /// Hide the line from the output window.
     #[serde(skip_serializing_if = "is_false")]
@@ -95,9 +115,14 @@ impl Default for Trigger {
     fn default() -> Self {
         Self {
             name: String::new(),
+            group: String::new(),
             enabled: true,
             matcher: Pattern::default(),
             stop: false,
+            one_shot: false,
+            cooldown_ms: 0,
+            prompt_only: false,
+            set_var: BTreeMap::new(),
             gag: false,
             gag_log: false,
             highlight: None,

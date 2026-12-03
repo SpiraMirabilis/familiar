@@ -4,19 +4,85 @@ use super::*;
 
 impl Engine {
     pub(super) fn script_context(&self) -> ScriptContext {
+        let room = self.current_room.and_then(|id| self.map.room(id)).map(|r| crate::script::ScriptRoom {
+            id: r.id,
+            name: r.name.clone(),
+            area: r.area.clone(),
+            exits: r.exits.iter().map(|e| e.command.clone()).collect(),
+            notes: r.notes.clone(),
+            tags: r.tags.clone(),
+            environment: r.environment.clone(),
+            z: r.z,
+        });
         ScriptContext {
             world: self.world.name.clone(),
             host: self.world.host.clone(),
             port: self.world.port,
             character: self.character.as_ref().map(|c| c.name.clone()),
             connected: self.is_connected(),
+            mcp_active: self.is_mcp_active(),
+            room,
+        }
+    }
+
+    pub(super) fn sync_script_context(&mut self) {
+        let context = self.script_context();
+        if let Some(script) = self.script.as_mut() {
+            script.set_context(&context);
+        }
+    }
+
+    fn load_script_store(&mut self) {
+        self.script_store.clear();
+        if self.world.name.is_empty() {
+            return;
+        }
+        let path = familiar_config::store_path(&self.world.name);
+        const MAX_STORE_BYTES: u64 = 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(&path)
+            && meta.len() <= MAX_STORE_BYTES
+            && let Ok(text) = std::fs::read_to_string(&path)
+            && let Ok(map) = serde_json::from_str::<BTreeMap<String, serde_json::Value>>(&text)
+        {
+            self.script_store = map;
+        }
+    }
+
+    fn save_script_store(&self, out: &mut Vec<Output>) {
+        if self.world.name.is_empty() {
+            return;
+        }
+        const MAX_STORE_BYTES: usize = 1024 * 1024;
+        let Ok(json) = serde_json::to_string_pretty(&self.script_store) else { return };
+        if json.len() > MAX_STORE_BYTES {
+            out.push(Output::Notice("Script store exceeds 1 MiB limit; not saved.".into()));
+            return;
+        }
+        let path = familiar_config::store_path(&self.world.name);
+        if let Some(parent) = path.parent() {
+            let _ = familiar_config::paths::ensure_private_dir(parent);
+        }
+        let tmp = path.with_extension("json.tmp");
+        if std::fs::write(&tmp, &json).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+            }
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
         }
     }
 
     /// Installs (or replaces) the script host. The caller loads the startup scripts after this.
     pub fn set_script_host(&mut self, mut host: Box<dyn ScriptHost>) -> Vec<Output> {
+        self.load_script_store();
+        self.loaded_scripts.clear();
         host.set_context(&self.script_context());
         host.set_variables(&self.merged_variables());
+        let store_json = serde_json::to_string(&self.script_store).unwrap_or_else(|_| "{}".into());
+        host.set_store(&store_json);
         self.script = Some(host);
         self.script_sends.clear();
         self.script_sends_off = false;
@@ -36,8 +102,14 @@ impl Engine {
             out.push(Output::Notice("Scripting isn't available".into()));
             return out;
         };
-        if let Err(e) = script.load_file(path) {
-            out.push(Output::Notice(format!("Script error in {}: {e}", path.display())));
+        match script.load_file(path) {
+            Ok(()) => {
+                let p = path.to_path_buf();
+                if !self.loaded_scripts.contains(&p) {
+                    self.loaded_scripts.push(p);
+                }
+            }
+            Err(e) => out.push(Output::Notice(format!("Script error in {}: {e}", path.display()))),
         }
         self.drain_script(&mut out);
         out
@@ -51,7 +123,7 @@ impl Engine {
             script.tick(now);
             self.drain_script(&mut out);
         }
-        let mut due: Vec<(String, bool)> = Vec::new();
+        let mut due: Vec<(String, bool, bool)> = Vec::new();
         let connected = self.is_connected();
         self.delays.retain_mut(|d| {
             if d.due > now {
@@ -60,7 +132,7 @@ impl Engine {
             // While disconnected, a repeating command for the world waits rather than filling
             // the window with "Not connected". Client commands (/reconnect, say) still run.
             if connected || (d.command.starts_with('/') && !d.command.starts_with("//")) {
-                due.push((d.command.clone(), d.secret));
+                due.push((d.command.clone(), d.secret, d.from_trigger));
             }
             match d.every {
                 Some(every) => {
@@ -70,30 +142,55 @@ impl Engine {
                 None => false,
             }
         });
-        for (command, secret) in due {
+        for (command, secret, from_trigger) in due {
             if secret {
                 self.send_raw(&command);
+            } else if from_trigger {
+                // Trigger-scheduled delays cannot run arbitrary client commands (e.g. /script
+                // injected via $1). Send as plain game text.
+                out.extend(self.send_text(&command, false));
             } else {
                 out.extend(self.submit(&command, false));
             }
         }
+        self.pump_send_queue(now, &mut out);
         self.agent_timeouts(now, &mut out);
+        if self.reconnect_at.is_some_and(|at| at <= now) {
+            self.reconnect_at = None;
+            if !self.is_connected() && !self.user_disconnected {
+                out.push(Output::Reconnect);
+            }
+        }
         out
     }
 
     pub fn next_deadline(&mut self) -> Option<Instant> {
         let script = self.script.as_mut().and_then(|s| s.next_deadline());
         let delay = self.delays.iter().map(|d| d.due).min();
-        script.into_iter().chain(delay).chain(self.agent_deadline()).min()
+        script
+            .into_iter()
+            .chain(delay)
+            .chain(self.send_queue_next)
+            .chain(self.agent_deadline())
+            .chain(self.reconnect_at)
+            .min()
     }
 
     /// `/delay [id NAME] [every] TIME COMMAND`, `/delay list`, `/delay kill NAME`,
     /// `/delay killall`. TIME is like 5s, 1.5m, 2h, 500ms or 1m30s.
     pub(super) fn delay_command(&mut self, args: &str, out: &mut Vec<Output>) {
-        self.delay_command_inner(args, false, out);
+        self.delay_command_opts(args, false, false, out);
     }
 
     pub(super) fn delay_command_inner(&mut self, args: &str, secret: bool, out: &mut Vec<Output>) {
+        self.delay_command_opts(args, secret, false, out);
+    }
+
+    pub(super) fn delay_command_from_trigger(&mut self, args: &str, out: &mut Vec<Output>) {
+        self.delay_command_opts(args, false, true, out);
+    }
+
+    fn delay_command_opts(&mut self, args: &str, secret: bool, from_trigger: bool, out: &mut Vec<Output>) {
         let mut words = args.split_whitespace();
         match words.next().map(str::to_ascii_lowercase).as_deref() {
             None | Some("list") => {
@@ -163,7 +260,7 @@ impl Engine {
             id
         });
         self.delays.retain(|d| !d.id.eq_ignore_ascii_case(&id));
-        self.delays.push(Delay { id, due, every, command, secret });
+        self.delays.push(Delay { id, due, every, command, secret, from_trigger });
     }
 
     /// Applies what scripts asked for since the last hook.
@@ -215,6 +312,30 @@ impl Engine {
                 }
                 ScriptAction::SetInput(text) => out.push(Output::SetInput(text)),
                 ScriptAction::PlaySound(path) => out.push(Output::PlaySound(path)),
+                ScriptAction::Notify { title, body } => out.push(Output::Notify {
+                    title: if title.is_empty() { self.title() } else { title },
+                    body,
+                }),
+                ScriptAction::ClearOutput => out.push(Output::ClearOutput),
+                ScriptAction::StatusText(text) => out.push(Output::StatusText(text)),
+                ScriptAction::Log(text) => self.log(&text, out),
+                ScriptAction::MapGo(target) => self.map_command(&format!("go {target}"), out),
+                ScriptAction::MapHere(target) => self.map_command(&format!("here {target}"), out),
+                ScriptAction::StoreSet { key, value } => {
+                    match value {
+                        Some(v) => {
+                            self.script_store.insert(key, v);
+                        }
+                        None => {
+                            self.script_store.remove(&key);
+                        }
+                    }
+                    self.save_script_store(out);
+                }
+                ScriptAction::StoreClear => {
+                    self.script_store.clear();
+                    self.save_script_store(out);
+                }
                 ScriptAction::Error(e) => out.push(Output::Notice(format!("Script error: {e}"))),
             }
         }

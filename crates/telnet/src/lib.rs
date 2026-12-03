@@ -30,6 +30,7 @@ pub mod opt {
     pub const BINARY: u8 = 0;
     pub const ECHO: u8 = 1;
     pub const SGA: u8 = 3;
+    pub const TIMING_MARK: u8 = 6;
     pub const TTYPE: u8 = 24;
     pub const EOR: u8 = 25;
     pub const NAWS: u8 = 31;
@@ -37,6 +38,24 @@ pub mod opt {
     pub const MSSP: u8 = 70;
     pub const MCCP2: u8 = 86;
     pub const GMCP: u8 = 201;
+}
+
+/// Human-readable name for common Telnet option codes, for debug logs.
+pub fn option_name(option: u8) -> Option<&'static str> {
+    Some(match option {
+        opt::BINARY => "BINARY",
+        opt::ECHO => "ECHO",
+        opt::SGA => "SGA",
+        opt::TIMING_MARK => "TIMING-MARK",
+        opt::TTYPE => "TTYPE",
+        opt::EOR => "EOR",
+        opt::NAWS => "NAWS",
+        opt::CHARSET => "CHARSET",
+        opt::MSSP => "MSSP",
+        opt::MCCP2 => "MCCP2",
+        opt::GMCP => "GMCP",
+        _ => return None,
+    })
 }
 
 const TTYPE_IS: u8 = 0;
@@ -52,6 +71,7 @@ pub mod mtts {
     pub const ANSI: u32 = 1;
     pub const UTF8: u32 = 4;
     pub const COLORS_256: u32 = 8;
+    pub const SCREEN_READER: u32 = 128;
     pub const TRUECOLOR: u32 = 256;
     pub const MSLP: u32 = 1024;
     pub const SSL: u32 = 2048;
@@ -422,7 +442,8 @@ impl Telnet {
 
     fn wants_remote(&self, option: u8) -> bool {
         match option {
-            opt::BINARY | opt::ECHO | opt::SGA | opt::EOR | opt::MSSP | opt::CHARSET => true,
+            opt::BINARY | opt::ECHO | opt::SGA | opt::EOR | opt::MSSP => true,
+            opt::CHARSET => !self.config.charsets.is_empty(),
             opt::MCCP2 => self.config.enable_mccp2,
             opt::GMCP => self.config.enable_gmcp,
             _ => false,
@@ -430,7 +451,11 @@ impl Telnet {
     }
 
     fn wants_local(&self, option: u8) -> bool {
-        matches!(option, opt::BINARY | opt::TTYPE | opt::NAWS | opt::CHARSET)
+        match option {
+            opt::BINARY | opt::TTYPE | opt::NAWS => true,
+            opt::CHARSET => !self.config.charsets.is_empty(),
+            _ => false,
+        }
     }
 
     fn send_cmd(&mut self, command: u8, option: u8) {
@@ -464,6 +489,13 @@ impl Telnet {
     }
 
     fn on_do(&mut self, option: u8) {
+        // RFC 860: TIMING-MARK is answered with WILL each time without latching state.
+        if option == opt::TIMING_MARK {
+            self.send_cmd(cmd::WILL, option);
+            self.flush_data();
+            self.events.push(Event::OptionChanged { option, local: true, enabled: true });
+            return;
+        }
         if self.local[option as usize] {
             return;
         }
@@ -640,9 +672,22 @@ impl Telnet {
         true
     }
 
-    /// Queues a line of already-encoded text. Escapes IAC and appends CRLF.
+    /// Queues a Telnet NOP (`IAC NOP`) keepalive.
+    pub fn send_nop(&mut self) {
+        self.out.extend_from_slice(&[cmd::IAC, cmd::NOP]);
+    }
+
+    /// Queues a line of already-encoded text. Strips embedded CR/LF, escapes IAC, and appends CRLF.
     pub fn send_line(&mut self, text: &[u8]) {
-        escape_iac_into(text, &mut self.out);
+        for &b in text {
+            if b == b'\r' || b == b'\n' {
+                continue;
+            }
+            self.out.push(b);
+            if b == cmd::IAC {
+                self.out.push(cmd::IAC);
+            }
+        }
         self.out.extend_from_slice(b"\r\n");
     }
 }
@@ -1055,5 +1100,25 @@ mod tests {
         let mut t = telnet();
         t.feed(&[IAC, SB, opt::TTYPE, TTYPE_SEND, IAC, SE]);
         assert!(t.take_output().is_empty());
+    }
+
+    #[test]
+    fn charset_declined_when_no_charsets_configured() {
+        let mut t = Telnet::new(TelnetConfig { charsets: Vec::new(), ..TelnetConfig::default() });
+        t.feed(&[IAC, WILL, opt::CHARSET, IAC, DO, opt::CHARSET]);
+        assert_eq!(t.take_output(), vec![IAC, DONT, opt::CHARSET, IAC, WONT, opt::CHARSET]);
+    }
+
+    #[test]
+    fn send_line_strips_embedded_crlf_and_timing_mark_answers_each_time() {
+        let mut t = telnet();
+        t.send_line(b"say hi\r\ninjected\nmore");
+        assert_eq!(t.take_output(), b"say hiinjectedmore\r\n");
+
+        t.send_nop();
+        assert_eq!(t.take_output(), vec![IAC, NOP]);
+
+        t.feed(&[IAC, DO, opt::TIMING_MARK, IAC, DO, opt::TIMING_MARK]);
+        assert_eq!(t.take_output(), vec![IAC, WILL, opt::TIMING_MARK, IAC, WILL, opt::TIMING_MARK]);
     }
 }

@@ -25,6 +25,13 @@ final class OutputBuffer {
     var font: NSFont {
         didSet { if font != oldValue { refont() } }
     }
+    var showTimestamps = false
+
+    private static let timeFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        return f
+    }()
 
     private enum Prompt { case none, partial, terminated }
     private var prompt = Prompt.none
@@ -135,7 +142,38 @@ final class OutputBuffer {
     }
 
     func appendLine(_ line: JSON) {
-        append(styled(line))
+        if showTimestamps {
+            let out = NSMutableAttributedString(
+                string: "[\(Self.timeFormatter.string(from: Date()))] ",
+                attributes: [.font: font, .foregroundColor: noticeColor]
+            )
+            out.append(styled(line))
+            append(out)
+        } else {
+            append(styled(line))
+        }
+    }
+
+    /// Unique words from recent output matching `prefix` (case-insensitive), newest first.
+    func wordsMatching(_ prefix: String) -> [String] {
+        guard !prefix.isEmpty else { return [] }
+        let needle = prefix.lowercased()
+        let text = storage.string
+        let recent = text.split(separator: "\n").suffix(200)
+        var seen = Set<String>()
+        var out: [String] = []
+        for line in recent.reversed() {
+            for word in line.split(whereSeparator: { !($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-" || $0 == "'") }) {
+                if word.count > prefix.count && word.lowercased().hasPrefix(needle) {
+                    let s = String(word)
+                    if seen.insert(s.lowercased()).inserted {
+                        out.append(s)
+                        if out.count >= 32 { return out }
+                    }
+                }
+            }
+        }
+        return out
     }
 
     func appendAttributed(_ text: NSAttributedString) {

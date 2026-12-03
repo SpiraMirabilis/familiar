@@ -266,6 +266,14 @@ impl Input {
         self.kill_range(self.cursor, self.word_end(self.cursor));
     }
 
+    /// Clears the input and saves any cleared text to the kill buffer so Ctrl+Y can restore it.
+    pub fn clear_to_kill(&mut self) {
+        if !self.text.is_empty() {
+            self.kill = self.text.clone();
+            self.take(false);
+        }
+    }
+
     pub fn yank(&mut self) {
         let text = self.kill.clone();
         self.insert(&text);

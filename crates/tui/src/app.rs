@@ -180,11 +180,13 @@ pub struct EditorTab {
     pub docked: Option<u64>,
     /// For a docked editor: keys go to it rather than to the world's input.
     pub focused: bool,
+    /// True after an agent process exits while the pane stays open for inspection.
+    pub exited: bool,
 }
 
 impl EditorTab {
     pub fn is_agent(&self) -> bool {
-        self.agent.is_some()
+        matches!(self.job, External::Agent { .. })
     }
 
     /// Throws away the edit, if it is one. Returns what to tell the user.
@@ -301,6 +303,8 @@ pub struct App {
     last_find: Option<Box<Find>>,
     /// The last event changed nothing on screen, so the next frame needn't be drawn.
     pub unchanged: bool,
+    /// User asked for a full screen redraw (Ctrl+L).
+    pub redraw: bool,
     /// How far the keys window is scrolled.
     pub help_scroll: u16,
     /// The editor or agent whose program was sent a mouse press, and so gets what follows it
@@ -359,6 +363,7 @@ impl App {
             keymap,
             last_find: None,
             unchanged: false,
+            redraw: false,
             help_scroll: 0,
             term_mouse: None,
             naws_height: 0,
@@ -701,6 +706,18 @@ impl App {
         }
     }
 
+    /// Terminal window title (OSC 0): active world name + total unread count.
+    pub fn terminal_title(&self) -> String {
+        let unread: usize = self.sessions.iter().map(|s| s.unread).sum();
+        let active = self.current().map(|(i, _)| self.sessions[i].title());
+        match (active, unread) {
+            (Some(title), 0) => format!("{title} — Familiar"),
+            (Some(title), n) => format!("({n}) {title} — Familiar"),
+            (None, 0) => "Familiar".into(),
+            (None, n) => format!("({n}) Familiar"),
+        }
+    }
+
     /// Rereads the config file (after editing it) and gives sessions the new rules.
     pub fn reload_config(&mut self) {
         match Config::load(&self.config_path) {
@@ -711,7 +728,11 @@ impl App {
                 crate::theme::set_terminal_colors(self.config.settings.terminal_colors);
                 self.keymap = Keymap::new(&self.config.settings, Platform::Terminal);
                 for idx in 0..self.sessions.len() {
-                    self.sessions[idx].set_history_completion(self.config.settings.terminal_history_completion);
+                    self.sessions[idx].apply_settings(
+                        self.config.settings.scrollback_lines,
+                        self.config.settings.show_timestamps,
+                        self.config.settings.terminal_history_completion,
+                    );
                     let out = self.sessions[idx].engine.reload(&self.config);
                     self.apply(idx, out);
                 }

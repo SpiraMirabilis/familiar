@@ -45,6 +45,10 @@ final class Session: ObservableObject {
     /// MCP status text, shown under the output.
     @Published private(set) var statusText = ""
     @Published private(set) var logging = false
+    @Published private(set) var mcpActive = false
+    @Published private(set) var inputChars = 0
+    @Published private(set) var inputBytes = 0
+    @Published var bannerDismissed = false
     @Published private(set) var panels: [SidePanel] = []
     @Published var selectedPanel: SidePanel?
     /// The user hid the side dock (it shows again when something asks to be seen).
@@ -73,6 +77,7 @@ final class Session: ObservableObject {
     private let sounds = SoundPlayer()
     private var mapSaver: Timer?
     private var closed = false
+    private var pendingWebPrompts = 0
 
     weak var outputView: OutputScrollView?
     weak var window: NSWindow?
@@ -97,6 +102,11 @@ final class Session: ObservableObject {
         box.onSubmit = { [weak self] text, secret in self?.submit(text, secret: secret) }
         box.onKey = { [weak self] event in self?.runMacro(event) ?? false }
         box.onPage = { [weak self] up in self?.outputView?.scrollPage(up: up) }
+        box.onChanged = { [weak self] text in
+            self?.inputChars = text.count
+            self?.inputBytes = text.utf8.count
+        }
+        box.onComplete = { [weak self] prefix in self?.output.wordsMatching(prefix) ?? [] }
         return box
     }()
 
@@ -112,6 +122,7 @@ final class Session: ObservableObject {
         info = opened
         let app = AppState.shared
         output = OutputBuffer(font: app.font(forWorld: world["name"].string), maxLines: app.settings["scrollback_lines"].int)
+        output.showTimestamps = app.settings["show_timestamps"].bool
         app.register(self)
         apply(opened["outputs"].array)
         if info["has_map"].bool { showPanel(.map, select: false) }
@@ -201,8 +212,12 @@ final class Session: ObservableObject {
         let settings = AppState.shared.settings
         let font = self.font
         output.maxLines = settings["scrollback_lines"].int
+        output.showTimestamps = settings["show_timestamps"].bool
         output.font = font
-        spawns.values.forEach { $0.font = font }
+        spawns.values.forEach {
+            $0.font = font
+            $0.showTimestamps = settings["show_timestamps"].bool
+        }
         input.font = font
         input.spellcheck = settings["spellcheck"].bool
         input.historySize = settings["input_history_size"].int
@@ -272,9 +287,28 @@ final class Session: ObservableObject {
         if selectedPanel == panel { selectedPanel = panels.first }
     }
 
+    @MainActor
+    func closePanel(_ panel: SidePanel) {
+        switch panel {
+        case .web(let id): closeWebView(id)
+        case .spawn(let name):
+            spawns[name] = nil
+            removePanel(panel)
+        case .agent:
+            if let agent, !agent.exited {
+                _ = call("agent.stop")
+            } else {
+                dismissAgent()
+            }
+        default:
+            removePanel(panel)
+        }
+    }
+
     private func spawn(_ name: String) -> OutputBuffer {
         if let buffer = spawns[name] { return buffer }
         let buffer = OutputBuffer(font: font, maxLines: AppState.shared.settings["scrollback_lines"].int)
+        buffer.showTimestamps = AppState.shared.settings["show_timestamps"].bool
         spawns[name] = buffer
         showPanel(.spawn(name), select: false)
         return buffer
@@ -311,6 +345,7 @@ final class Session: ObservableObject {
                 input.focus()
             case "clear": output.clear()
             case "logging": logging = !o["path"].isNull
+            case "mcp_active": mcpActive = o["active"].bool
             case "compile_error":
                 editors[o["reference"].string]?.addError(line: o["line"].int, message: o["message"].string)
                 if let last = lastEdit, last.error == nil { lastEdit = (last.request, (o["line"].int, o["message"].string)) }
@@ -320,7 +355,16 @@ final class Session: ObservableObject {
             case "open_puppet": openPuppet(o["name"].string, focus: o["focus"].bool)
             case "puppet_line": puppets[o["name"].string]?.appendLine(o["line"])
             case "puppet_echo": puppets[o["name"].string]?.echo(o["text"].string)
-            case "speak": Speech.shared.say(o["text"].string)
+            case "speak":
+                let spoken = o["text"].string
+                Speech.shared.say(spoken)
+                if !spoken.isEmpty {
+                    NSAccessibility.post(
+                        element: NSApp as Any,
+                        notification: .announcementRequested,
+                        userInfo: [.announcement: spoken, .priority: NSAccessibilityPriorityLevel.medium.rawValue]
+                    )
+                }
             case "speech_stop": Speech.shared.stop()
             case "tilemap":
                 let name = o["name"].string
@@ -356,7 +400,7 @@ final class Session: ObservableObject {
                     showPanel(.agent(agent.name), select: true)
                     MainActor.assumeIsolated { agent.focus() }
                 }
-            case "agent_stop": removeAgent(token: o["token"].string)
+            case "agent_stop": removeAgent(token: o["token"].optionalString)
             default: NSLog("Familiar: an output this app doesn't know: %@", o.text)
             }
         }
@@ -364,10 +408,15 @@ final class Session: ObservableObject {
 
     private func setStatus(_ status: JSON) {
         switch status["state"].string {
-        case "connecting": state = .connecting
-        case "connected": state = .connected
+        case "connecting":
+            state = .connecting
+            bannerDismissed = false
+        case "connected":
+            state = .connected
+            bannerDismissed = false
         default:
             state = .disconnected(status["reason"].optionalString)
+            mcpActive = false
             saveMap()
         }
         onTitleChange?()
@@ -474,14 +523,20 @@ final class Session: ObservableObject {
 
     // Sessions live on the main thread, as SwiftTerm's views must.
     private func startAgent(_ start: JSON) {
+        if let existing = agent {
+            removeAgent(token: existing.token)
+        }
         let token = start["token"].string
         let font = self.font
         let pane = MainActor.assumeIsolated {
             AgentPane(start: start, font: font) { [weak self] error in
                 guard let self, !self.closed else { return }
-                // The program ended (or never started): its tab goes, and the engine closes its endpoint.
-                self.removeAgent(token: token)
+                // Revoke the MCP endpoint immediately, but keep the pane open so startup/crash
+                // output can be read unless spawning itself failed.
                 _ = self.call("agent.ended", ["token": .of(token), "error": .of(error)])
+                if error != nil {
+                    self.removeAgent(token: token)
+                }
             }
         }
         agent = pane
@@ -489,8 +544,13 @@ final class Session: ObservableObject {
         MainActor.assumeIsolated { pane.focus() }
     }
 
-    private func removeAgent(token: String) {
-        guard let agent, agent.token == token else { return }
+    func dismissAgent() {
+        guard let agent else { return }
+        removeAgent(token: agent.token)
+    }
+
+    private func removeAgent(token: String?) {
+        guard let agent, token == nil || agent.token == token else { return }
         MainActor.assumeIsolated { agent.stop() }
         self.agent = nil
         removePanel(.agent(agent.name))
@@ -516,6 +576,11 @@ final class Session: ObservableObject {
     }
 
     private func askWebView(_ command: JSON, canRemember: Bool) {
+        if pendingWebPrompts >= 4 {
+            output.notice("Ignored extra web view request while other prompts are open.")
+            return
+        }
+        pendingWebPrompts += 1
         let alert = NSAlert()
         let target = command["url"].optionalString ?? "a page it sent"
         alert.messageText = "Open a Web View?"
@@ -524,7 +589,9 @@ final class Session: ObservableObject {
         alert.addButton(withTitle: "Block")
         if canRemember { alert.addButton(withTitle: "Always Allow") }
         let answer: (NSApplication.ModalResponse) -> Void = { [weak self] response in
-            guard let self, !self.closed else { return }
+            guard let self else { return }
+            self.pendingWebPrompts = max(0, self.pendingWebPrompts - 1)
+            guard !self.closed else { return }
             switch response {
             case .alertFirstButtonReturn: self.openWebView(command)
             case .alertThirdButtonReturn:

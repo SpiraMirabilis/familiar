@@ -128,6 +128,7 @@ impl CodeEditor {
             .bottom_margin(6)
             .left_margin(6)
             .vexpand(true)
+            .css_classes(["mu-code"])
             .build();
         let attributes = sourceview5::MarkAttributes::new();
         attributes.set_icon_name("dialog-error-symbolic");

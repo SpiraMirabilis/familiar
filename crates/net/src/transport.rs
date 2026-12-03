@@ -40,9 +40,58 @@ impl ConnectOptions {
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-/// Resolves the host and connects to each address in turn, then does the TLS handshake if
-/// asked. Returns the stream and the address it connected to.
-pub async fn connect(opts: &ConnectOptions) -> Result<(Box<dyn Stream>, SocketAddr), Error> {
+/// Stagger between parallel connection attempts (RFC 8305 Happy Eyeballs).
+const HAPPY_EYEBALLS_DELAY: Duration = Duration::from_millis(250);
+
+/// Interleaves IPv6 and IPv4 addresses so Happy Eyeballs races both families without letting
+/// multiple broken addresses of one family delay the other.
+fn interleave_families(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v6 = std::collections::VecDeque::new();
+    let mut v4 = std::collections::VecDeque::new();
+    let first_is_v6 = addrs.first().is_some_and(SocketAddr::is_ipv6);
+    for addr in addrs {
+        if addr.is_ipv6() {
+            v6.push_back(addr);
+        } else {
+            v4.push_back(addr);
+        }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    let mut take_v6 = first_is_v6;
+    while !v6.is_empty() || !v4.is_empty() {
+        if take_v6 {
+            if let Some(a) = v6.pop_front() {
+                out.push(a);
+            }
+        } else if let Some(a) = v4.pop_front() {
+            out.push(a);
+        }
+        take_v6 = !take_v6;
+    }
+    out
+}
+
+fn configure_tcp(tcp: &TcpStream) {
+    let _ = tcp.set_nodelay(true);
+    let keepalive = socket2::TcpKeepalive::new().with_time(Duration::from_secs(60)).with_interval(Duration::from_secs(15));
+    let _ = socket2::SockRef::from(tcp).set_tcp_keepalive(&keepalive);
+}
+
+type Connected = (Box<dyn Stream>, SocketAddr);
+
+async fn connect_one(addr: SocketAddr, opts: ConnectOptions) -> Result<Connected, Error> {
+    let tcp = TcpStream::connect(addr).await.map_err(Error::Io)?;
+    configure_tcp(&tcp);
+    if !opts.tls {
+        return Ok((Box::new(tcp), addr));
+    }
+    let stream = tls_handshake(tcp, &opts).await?;
+    Ok((stream, addr))
+}
+
+/// Resolves the host and connects using Happy Eyeballs (racing IPv6 and IPv4 with a short
+/// stagger), then does the TLS handshake if asked. Returns the stream and the connected address.
+pub async fn connect(opts: &ConnectOptions) -> Result<Connected, Error> {
     let target = format!("{}:{}", opts.host, opts.port);
     let deadline = Instant::now() + opts.timeout;
     let remaining = || deadline.saturating_duration_since(Instant::now());
@@ -56,36 +105,48 @@ pub async fn connect(opts: &ConnectOptions) -> Result<(Box<dyn Stream>, SocketAd
         return Err(Error::NoAddresses(target));
     }
 
+    let mut queue = std::collections::VecDeque::from(interleave_families(addrs));
+    let mut in_flight: tokio::task::JoinSet<Result<Connected, Error>> = tokio::task::JoinSet::new();
     let mut last_error = Error::NoAddresses(target);
-    let count = addrs.len();
-    for (idx, addr) in addrs.into_iter().enumerate() {
+
+    if let Some(first) = queue.pop_front() {
+        in_flight.spawn(connect_one(first, opts.clone()));
+    }
+
+    loop {
         let left = remaining();
         if left.is_zero() {
-            return Err(Error::Timeout);
+            return Err(if matches!(last_error, Error::NoAddresses(_)) { Error::Timeout } else { last_error });
         }
-        // Divide remaining time across candidate addresses so a blackholed IPv6 address
-        // doesn't consume the entire budget before trying IPv4.
-        let per_addr = left.div_f64((count - idx) as f64).max(Duration::from_millis(250)).min(left);
-        match tokio::time::timeout(per_addr, TcpStream::connect(addr)).await {
-            Ok(Ok(tcp)) => {
-                let _ = tcp.set_nodelay(true);
-                if !opts.tls {
-                    return Ok((Box::new(tcp), addr));
+        let next_stagger = if queue.is_empty() { left } else { HAPPY_EYEBALLS_DELAY.min(left) };
+        tokio::select! {
+            joined = in_flight.join_next(), if !in_flight.is_empty() => match joined {
+                Some(Ok(Ok(connected))) => return Ok(connected),
+                Some(Ok(Err(e))) => {
+                    last_error = e;
+                    // Don't wait out the stagger if the attempt failed quickly.
+                    if let Some(next) = queue.pop_front() {
+                        in_flight.spawn(connect_one(next, opts.clone()));
+                    } else if in_flight.is_empty() {
+                        return Err(last_error);
+                    }
                 }
-                // A handshake that fails is this address's failure: another one (the IPv4
-                // address, when only it has the TLS listener) may still work.
-                let tls_wait = remaining().max(Duration::from_secs(5));
-                match tokio::time::timeout(tls_wait, tls_handshake(tcp, opts)).await {
-                    Ok(Ok(stream)) => return Ok((stream, addr)),
-                    Ok(Err(e)) => last_error = e,
-                    Err(_) => last_error = Error::Timeout,
+                Some(Err(_)) => {
+                    if in_flight.is_empty() && queue.is_empty() {
+                        return Err(last_error);
+                    }
+                }
+                None => return Err(last_error),
+            },
+            _ = tokio::time::sleep(next_stagger) => {
+                if let Some(next) = queue.pop_front() {
+                    in_flight.spawn(connect_one(next, opts.clone()));
+                } else {
+                    return Err(Error::Timeout);
                 }
             }
-            Ok(Err(e)) => last_error = Error::Io(e),
-            Err(_) => last_error = Error::Timeout,
         }
     }
-    Err(last_error)
 }
 
 fn tls_config(verify_certificate: bool) -> Result<Arc<ClientConfig>, rustls::Error> {

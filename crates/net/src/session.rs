@@ -16,6 +16,8 @@ pub struct SessionOptions {
     /// Show an unterminated line as a prompt after this much silence. Covers servers that don't
     /// send GA/EOR.
     pub prompt_timeout: Option<Duration>,
+    /// Send a keepalive (`IAC NOP`, or bouncer `Ping`) after this much silence. `None` disables.
+    pub keepalive: Option<Duration>,
     /// Connect to the world through this bouncer instead of directly.
     pub bouncer: Option<BouncerOptions>,
 }
@@ -27,6 +29,7 @@ impl SessionOptions {
             telnet: TelnetConfig::default(),
             encoding: Encoding::default(),
             prompt_timeout: Some(Duration::from_millis(250)),
+            keepalive: Some(Duration::from_secs(60)),
             bouncer: None,
         }
     }
@@ -45,12 +48,20 @@ pub enum SessionEvent {
     PartialLine(String),
     Gmcp { package: String, data: String },
     Mssp(Vec<(String, Vec<String>)>),
+    /// Telnet option state changed (for protocol debug logging).
+    TelnetOption { option: u8, local: bool, enabled: bool },
+    /// Unhandled Telnet subnegotiation (for scripts and protocol debug logging).
+    Subnegotiation { option: u8, data: Vec<u8> },
     /// Server-side echo is on, so local echo should be off (usually a password prompt).
     ServerEcho(bool),
     EncodingChanged(Encoding),
     Compression(bool),
     /// Informational message about the connection, for the user.
     Notice(String),
+    /// The bouncer resumed an already-connected session (sent right before `Connected`).
+    BouncerResumed,
+    /// A bouncer began (`true`) or finished (`false`) replaying historical backlog.
+    Backlog(bool),
     /// The connection is closed. `error` is None for a normal close.
     Disconnected { error: Option<String> },
 }
@@ -60,6 +71,8 @@ pub enum SessionCommand {
     SendLine(String),
     SendGmcp { package: String, data: Option<String> },
     WindowSize { width: u16, height: u16 },
+    /// Change the active encoding for this session.
+    SetEncoding(Encoding),
     /// Only does something on a connection through a bouncer.
     Bouncer(BouncerRequest),
     /// Close the connection. Through a bouncer, this detaches: the bouncer stays connected to
@@ -95,6 +108,10 @@ impl SessionHandle {
 
     pub fn set_window_size(&self, width: u16, height: u16) -> bool {
         self.send(SessionCommand::WindowSize { width, height })
+    }
+
+    pub fn set_encoding(&self, encoding: Encoding) -> bool {
+        self.send(SessionCommand::SetEncoding(encoding))
     }
 
     pub fn bouncer(&self, request: BouncerRequest) -> bool {
@@ -196,6 +213,12 @@ impl Session<'_> {
                     self.emit(SessionEvent::Compression(false));
                     self.fatal = Some(format!("MCCP decompression failed: {e}"));
                 }
+                TelnetEvent::OptionChanged { option, local, enabled } if live => {
+                    self.emit(SessionEvent::TelnetOption { option, local, enabled });
+                }
+                TelnetEvent::Subnegotiation { option, data } if live => {
+                    self.emit(SessionEvent::Subnegotiation { option, data });
+                }
                 TelnetEvent::OptionChanged { .. } | TelnetEvent::Subnegotiation { .. } => {}
             }
         }
@@ -213,6 +236,10 @@ impl Session<'_> {
                 }
             }
             SessionCommand::WindowSize { width, height } => self.telnet.set_window_size(width, height),
+            SessionCommand::SetEncoding(encoding) => {
+                self.encoding = encoding;
+                self.emit(SessionEvent::EncodingChanged(encoding));
+            }
             SessionCommand::Bouncer(_) => self.emit(SessionEvent::Notice("Not connected through a bouncer".into())),
             SessionCommand::Disconnect => {}
         }
@@ -271,6 +298,9 @@ async fn run(
         }
         None => None,
     };
+    if bouncer.as_ref().is_some_and(|link| link.resumed) && events.send(SessionEvent::BouncerResumed).is_err() {
+        return Ok(());
+    }
     if events.send(SessionEvent::Connected { addr }).is_err() {
         return Ok(());
     }
@@ -303,6 +333,8 @@ async fn run(
     let mut need_flush = false;
     // When the oldest unsent bytes last got anywhere.
     let mut write_progress: Option<tokio::time::Instant> = None;
+    // Last read or write activity, for application-level keepalives.
+    let mut last_activity = tokio::time::Instant::now();
     let mut buf = vec![0u8; 16384];
     let mut partial_shown = false;
 
@@ -341,6 +373,7 @@ async fn run(
                     break;
                 }
                 Ok(n) => {
+                    last_activity = tokio::time::Instant::now();
                     let before = session.lines.changes();
                     match bouncer.as_mut() {
                         Some(link) => {
@@ -398,7 +431,9 @@ async fn run(
                 Ok(Some(n)) => {
                     out.drain(..n);
                     need_flush = true;
-                    write_progress = Some(tokio::time::Instant::now());
+                    let now = tokio::time::Instant::now();
+                    write_progress = Some(now);
+                    last_activity = now;
                 }
                 Ok(None) => need_flush = false,
                 Err(e) => return Err(e.to_string()),
@@ -410,6 +445,13 @@ async fn run(
                 let text = session.encoding.decode_partial(session.lines.partial());
                 session.emit(SessionEvent::PartialLine(text));
                 partial_shown = true;
+            }
+            _ = tokio::time::sleep_until(last_activity + opts.keepalive.unwrap_or_default()), if opts.keepalive.is_some() => {
+                match bouncer.as_mut() {
+                    Some(link) => link.ping(),
+                    None => session.telnet.send_nop(),
+                }
+                last_activity = tokio::time::Instant::now();
             }
         }
     }
@@ -439,6 +481,9 @@ fn collect_output(telnet: &mut Telnet, bouncer: Option<&mut BouncerLink>, out: &
 /// The state of a connection through a bouncer, once attached to a session.
 struct BouncerLink {
     session: SessionId,
+    /// True when reattaching to an existing live world session (so the world didn't see a new
+    /// connection and won't negotiate MCP on its own).
+    resumed: bool,
     frames: Deframer,
     /// Encoded frames waiting to be written.
     out: Vec<u8>,
@@ -509,7 +554,7 @@ impl BouncerLink {
         };
         stream.write_all(&Frame::control(&open).encode()).await.map_err(|e| e.to_string())?;
         stream.flush().await.map_err(|e| e.to_string())?;
-        let info = loop {
+        let (created, info) = loop {
             match read_control(stream, &mut frames).await? {
                 ServerMsg::Attached { created, info } => {
                     let _ = events.send(SessionEvent::Notice(if created {
@@ -517,15 +562,16 @@ impl BouncerLink {
                     } else {
                         format!("Bouncer: resumed session #{} ({})", info.session, info.describe())
                     }));
-                    break info;
+                    break (created, info);
                 }
                 ServerMsg::Error { message } => return Err(format!("bouncer: {message}")),
                 _ => {}
             }
         };
+        let resumed = !created && info.state == crate::bouncer::ConnState::Connected;
         // The bouncer inflates what it keeps, so the backlog is never compressed.
         let backlog_telnet = Telnet::new(TelnetConfig { enable_mccp2: false, ..opts.telnet.clone() });
-        Ok(Self { session: info.session, frames, out: Vec::new(), next_req: 2, backlog_at: None, backlog_telnet })
+        Ok(Self { session: info.session, resumed, frames, out: Vec::new(), next_req: 2, backlog_at: None, backlog_telnet })
     }
 
     /// Queues bytes for the world, in frames no longer than the bouncer takes.
@@ -537,6 +583,12 @@ impl BouncerLink {
 
     fn send(&mut self, msg: &ClientMsg) {
         self.out.extend(Frame::control(msg).encode());
+    }
+
+    fn ping(&mut self) {
+        let req = self.next_req;
+        self.next_req += 1;
+        self.send(&ClientMsg::Ping { req });
     }
 
     fn request(&mut self, request: BouncerRequest) {
@@ -556,12 +608,18 @@ impl BouncerLink {
         while let Some(frame) = self.frames.next()? {
             match frame {
                 Frame::Data { session: id, bytes } if id == self.session => {
+                    if self.backlog_at.take().is_some() {
+                        session.emit(SessionEvent::Backlog(false));
+                    }
                     session.on_data(&bytes);
                     session.drain();
                 }
                 Frame::Backlog { session: id, ts_ms, bytes } if id == self.session => {
                     match self.backlog_at {
-                        None => session.emit(SessionEvent::Notice(format!("Bouncer: what arrived while you were away, from {}:", time(ts_ms)))),
+                        None => {
+                            session.emit(SessionEvent::Backlog(true));
+                            session.emit(SessionEvent::Notice(format!("Bouncer: what arrived while you were away, from {}:", time(ts_ms))));
+                        }
                         Some(last) if ts_ms.saturating_sub(last) >= BACKLOG_GAP_MS => session.emit(SessionEvent::Notice(format!("Bouncer: {}", time(ts_ms)))),
                         _ => {}
                     }
@@ -586,7 +644,11 @@ impl BouncerLink {
         let notice = |text: String| session.emit(SessionEvent::Notice(text));
         match msg {
             ServerMsg::BacklogEnd { session: id, bytes, truncated } if id == self.session => {
-                if self.backlog_at.take().is_some() || bytes > 0 {
+                let was_replaying = self.backlog_at.take().is_some();
+                if was_replaying {
+                    session.emit(SessionEvent::Backlog(false));
+                }
+                if was_replaying || bytes > 0 {
                     let dropped = if truncated { "; older output was dropped" } else { "" };
                     notice(format!("Bouncer: end of what arrived while you were away ({}{dropped})", size(bytes)));
                 }

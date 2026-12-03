@@ -20,7 +20,7 @@ use std::ffi::{CStr, CString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use familiar_agent::{AgentRequest, Agents};
 use familiar_ansi::{AnsiParser, Palette};
@@ -103,6 +103,8 @@ struct State {
     inboxes: Arc<Mutex<HashMap<u64, Arc<Inbox>>>>,
     /// Whether agents' programs are looked for in the login shell's PATH yet (macOS).
     search_path_set: bool,
+    /// Debounces `VariablesChanged` writes so rapid script mutations don't rewrite `config.toml` synchronously.
+    vars_dirty_since: Option<Instant>,
 }
 
 type Reply = Result<Value, String>;
@@ -129,6 +131,30 @@ impl familiar_agent::World for AgentWorld<'_> {
 
     fn agent_heard(&self, mark: u64) -> familiar_engine::AgentHeard {
         self.0.engine.agent_heard(mark)
+    }
+
+    fn world_name(&self) -> String {
+        self.0.engine.world().name.clone()
+    }
+
+    fn agent_policy(&self) -> familiar_agent::AgentPolicy {
+        familiar_agent::AgentPolicy::from_settings(self.0.engine.settings(), Some(self.0.engine.agent_read_only()))
+    }
+
+    fn session_info(&self) -> Value {
+        self.0.engine.agent_session_info()
+    }
+
+    fn map_info(&self, query: Option<&str>, destination: Option<&str>) -> Value {
+        self.0.engine.agent_map_info(query, destination)
+    }
+
+    fn stats_info(&self) -> Value {
+        self.0.engine.agent_stats_info()
+    }
+
+    fn variables_info(&self) -> Value {
+        self.0.engine.agent_variables_info()
     }
 }
 
@@ -193,6 +219,7 @@ impl State {
             agents: Agents::new(tx, Some(runtime().handle().clone())),
             inboxes,
             search_path_set: false,
+            vars_dirty_since: None,
         }
     }
 
@@ -262,6 +289,7 @@ impl State {
         let mut queue: VecDeque<Output> = outputs.into();
         let mut shown = Vec::new();
         let mut config_changed = false;
+        let mut vars_changed = false;
         let mut settings_changed = false;
         while let Some(output) = queue.pop_front() {
             let v = match output {
@@ -306,7 +334,7 @@ impl State {
                     if let Some(rules) = self.config.rules_mut(&scope) {
                         rules.variables = variables;
                     }
-                    config_changed = true;
+                    vars_changed = true;
                     continue;
                 }
                 Output::SettingsChanged(settings) => {
@@ -316,6 +344,7 @@ impl State {
                     continue;
                 }
                 Output::LoggingChanged(path) => json!({ "t": "logging", "path": path.map(|p| p.to_string_lossy().into_owned()) }),
+                Output::McpActive(active) => json!({ "t": "mcp_active", "active": active }),
                 Output::CompileError { reference, line, message } => json!({ "t": "compile_error", "reference": reference, "line": line, "message": message }),
                 Output::LineAvatar(avatar) => json!({ "t": "line_avatar", "avatar": json::avatar(&avatar) }),
                 Output::AvatarUpdated(avatar) => json!({ "t": "avatar_updated", "avatar": json::avatar(&avatar) }),
@@ -365,10 +394,22 @@ impl State {
             }
         }
         if config_changed {
+            self.vars_dirty_since = None;
             if let Err(e) = self.save() {
                 shown.push(json!({ "t": "notice", "text": e }));
             }
             shown.push(json!({ "t": "config_changed" }));
+        } else if vars_changed {
+            let now = Instant::now();
+            if self.vars_dirty_since.is_none_or(|since| now.duration_since(since) >= Duration::from_millis(500)) {
+                self.vars_dirty_since = None;
+                if let Err(e) = self.save() {
+                    shown.push(json!({ "t": "notice", "text": e }));
+                }
+                shown.push(json!({ "t": "config_changed" }));
+            } else {
+                self.vars_dirty_since.get_or_insert(now);
+            }
         }
         self.schedule_timer(id);
         shown
@@ -410,7 +451,9 @@ impl State {
     fn agent_command(&mut self, id: u64, args: &str) -> (Vec<Value>, Vec<Output>) {
         let notice = |text: String| (Vec::new(), vec![Output::Notice(text)]);
         let Some(session) = self.sessions.get_mut(&id) else { return (Vec::new(), Vec::new()) };
-        match args.trim() {
+        let trimmed = args.trim();
+        let (sub, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
+        match sub.to_ascii_lowercase().as_str() {
             "list" => notice(format!("Agents: {} ([[settings.agent]] in the config adds more)", familiar_agent::names(&self.config.settings))),
             "stop" => match session.agent.take() {
                 Some((name, token)) => {
@@ -418,9 +461,25 @@ impl State {
                     self.agents.close(&token);
                     (vec![json!({ "t": "agent_stop", "token": token })], vec![Output::Notice(format!("Stopped {name}"))])
                 }
-                None => notice("There's no agent working on this world".into()),
+                // Still send agent_stop so an exited pane left open for reading is dismissed.
+                None => (vec![json!({ "t": "agent_stop" })], vec![Output::Notice("There's no agent working on this world".into())]),
             },
-            wanted => {
+            "readonly" | "ro" => match rest.trim().to_ascii_lowercase().as_str() {
+                "" => {
+                    let on = session.engine.agent_read_only();
+                    notice(format!("Agent read-only mode is {} (/agent readonly on|off)", if on { "on" } else { "off" }))
+                }
+                "on" | "true" | "1" => {
+                    session.engine.set_agent_read_only(true);
+                    notice("Agent read-only mode is on (commands and world tools are blocked)".into())
+                }
+                "off" | "false" | "0" => {
+                    session.engine.set_agent_read_only(false);
+                    notice("Agent read-only mode is off".into())
+                }
+                _ => notice("Usage: /agent readonly [on|off]".into()),
+            },
+            _ => {
                 if session.agent.is_some() {
                     return (vec![json!({ "t": "agent_focus" })], vec![Output::Notice("This world has an agent already (/agent stop stops it)".into())]);
                 }
@@ -429,10 +488,16 @@ impl State {
                     self.agents.set_search_path(familiar_agent::login_shell_path());
                     self.search_path_set = true;
                 }
-                let agent = match self.agents.choose(&self.config.settings, wanted) {
+                let mut agent = match self.agents.choose(&self.config.settings, trimmed) {
                     Ok(agent) => agent,
                     Err(e) => return notice(e),
                 };
+                if self.config.settings.seed_agent_defaults(&agent.name) {
+                    let _ = self.save();
+                    if let Ok(updated) = self.agents.choose(&self.config.settings, &agent.name) {
+                        agent = updated;
+                    }
+                }
                 let Some(session) = self.sessions.get_mut(&id) else { return (Vec::new(), Vec::new()) };
                 let world = session.engine.world().name.clone();
                 let world = if world.is_empty() { session.engine.title() } else { world };
@@ -452,9 +517,9 @@ impl State {
                     }
                 }
                 session.agent = Some((launch.name.clone(), launch.token.clone()));
-                let mut more = Vec::new();
+                let mut more: Vec<Output> = launch.warnings.into_iter().map(Output::Notice).collect();
                 if session.engine.agent_tools().is_none() {
-                    more.push(Output::Notice("This world offers no tools (its MOO needs the dns-com-familiar-agent package), so the agent can only read its output".into()));
+                    more.push(Output::Notice("This world offers no tools (its MOO needs the dns-com-familiar-agent package), so the agent can only read its output and send commands".into()));
                 }
                 let env: serde_json::Map<String, Value> = launch.env.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect();
                 if session.run_agents {
@@ -468,6 +533,8 @@ impl State {
                     "args": launch.args,
                     "dir": launch.dir.to_string_lossy(),
                     "env": env,
+                    "initial_input": launch.initial_input,
+                    "initial_input_delay_ms": launch.initial_input_delay_ms,
                 });
                 (vec![start], more)
             }
@@ -480,6 +547,11 @@ impl State {
 
     fn poll(&mut self, args: &Value) -> Reply {
         let (id, _) = self.session(args)?;
+        let now = Instant::now();
+        if self.vars_dirty_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(500)) {
+            self.vars_dirty_since = None;
+            let _ = self.save();
+        }
         let Self { sessions, agents, .. } = self;
         let Some(session) = sessions.get_mut(&id) else { return Err(format!("no session {id}")) };
         session.inbox.woken.store(false, Ordering::SeqCst);
@@ -507,8 +579,10 @@ impl State {
                 && let Some((name, token)) = session.agent.take()
             {
                 agents.close(&token);
-                shown.push(json!({ "t": "agent_stop", "token": token }));
-                out.push(Output::Notice(format!("{name} stopped")));
+                let banner = format!("\r\n\x1b[2m[{name} exited — close this tab or run /agent stop to dismiss]\x1b[0m\r\n");
+                shown.push(json!({ "t": "agent_output", "data": tty::base64(banner.as_bytes()) }));
+                shown.push(json!({ "t": "agent_exited", "token": token, "name": name }));
+                out.push(Output::Notice(format!("{name} stopped (pane kept open; close tab or /agent stop to dismiss)")));
             }
         }
         let now = Instant::now();
@@ -578,6 +652,9 @@ impl State {
         self.agents.forget(id);
         self.inboxes.lock().unwrap().remove(&id);
         self.sessions.remove(&id);
+        if self.vars_dirty_since.take().is_some() {
+            let _ = self.save();
+        }
         saved.map(|_| Value::Null)
     }
 

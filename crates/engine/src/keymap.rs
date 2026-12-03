@@ -147,6 +147,7 @@ pub const ACTIONS: &[Action] = &[
     action("new-world", "New World…", WORLDS, &["Ctrl+Shift+N"], &["Cmd+Shift+N"], &[]),
     action("edit-world", "Edit World…", WORLDS, &["Ctrl+Shift+E"], &["Cmd+Shift+E"], &[]),
     action("reconnect", "Reconnect", WORLDS, &["Ctrl+R"], &["Cmd+R"], &[]),
+    action("reconnect-all", "Reconnect All", WORLDS, &[], &[], &[]),
     action("disconnect", "Disconnect", WORLDS, &["Ctrl+Shift+D"], &["Cmd+Shift+D"], &[]),
     action("close-tab", "Close Tab", TABS, &["Ctrl+W"], &["Cmd+W"], &[]),
     action(
@@ -178,6 +179,10 @@ pub const ACTIONS: &[Action] = &[
     action("find-next", "Find Next", OUTPUT, &["F3", "Ctrl+G"], &["Cmd+G"], &["F3"]),
     action("find-previous", "Find Previous", OUTPUT, &["Shift+F3"], &["Cmd+Shift+G"], &["Shift+F3"]),
     action("clear", "Clear Output", OUTPUT, &["Ctrl+Shift+L"], &["Cmd+K"], &[]),
+    action("toggle-timestamps", "Show Line Timestamps", OUTPUT, &[], &[], &[]),
+    desktop("zoom-in", "Zoom In", OUTPUT, &["Ctrl+equal", "Ctrl+plus"], &["Cmd+equal", "Cmd+plus"]),
+    desktop("zoom-out", "Zoom Out", OUTPUT, &["Ctrl+minus"], &["Cmd+minus"]),
+    desktop("zoom-reset", "Reset Zoom", OUTPUT, &["Ctrl+0"], &["Cmd+0"]),
     action("toggle-log", "Log to a File", OUTPUT, &["Ctrl+Shift+G"], &["Cmd+Shift+L"], &[]),
     action("open-logs", "Show the Logs Folder", OUTPUT, &[], &[], &[]),
     terminal("select-all", "Select All of the Input", INPUT, &["Ctrl+A"]),

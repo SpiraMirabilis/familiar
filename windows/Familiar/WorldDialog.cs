@@ -29,9 +29,26 @@ internal static class WorldDialog
         var tls = Form.Check(draft, "tls", "Use TLS", changed: () => verify!.IsEnabled = draft.Bool("tls"));
         verify = Form.Check(draft, "verify_certificate", "Verify the server’s certificate", "Turn off for servers with self-signed certificates");
         verify.IsEnabled = draft.Bool("tls");
+        if (draft["mccp"] is null) draft["mccp"] = true;
+        if (draft["gmcp"] is null) draft["gmcp"] = true;
         form.Children.Add(Stack(tls, verify,
             Form.Check(draft, "bouncer", "Connect through the bouncer", "The bouncer set up in config.toml keeps the character connected while you’re away"),
-            Form.Check(draft, "mcp", "Use MCP if the server offers it")));
+            Form.Check(draft, "mcp", "Use MCP if the server offers it"),
+            Form.Check(draft, "mccp", "Use MCCP compression"),
+            Form.Check(draft, "gmcp", "Use GMCP"),
+            Form.Check(draft, "force_ipv4", "Force IPv4")));
+        var reconnectCmd = Form.Text(draft, "reconnect_command", "Reconnect command", "Optional (e.g. @mcp-init)");
+        ToolTipService.SetToolTip(reconnectCmd, "Sent after reconnecting, e.g. to renegotiate MCP (supports /delay)");
+        var reconnectModeValue = draft.Str("reconnect_command_mode") == "always" ? "always" : "bouncer";
+        var reconnectMode = Form.Choice(
+            "Send reconnect command",
+            new[] { ("Only when resuming via bouncer", "bouncer"), ("Always", "always") },
+            reconnectModeValue,
+            v => draft["reconnect_command_mode"] = v);
+        reconnectMode.IsEnabled = reconnectCmd.Text.Trim().Length > 0;
+        reconnectCmd.TextChanged += (_, _) => reconnectMode.IsEnabled = reconnectCmd.Text.Trim().Length > 0;
+        form.Children.Add(reconnectCmd);
+        form.Children.Add(reconnectMode);
         var encoding = Form.Choice("Encoding", new[] { "Auto", "UTF-8", "Windows-1252", "CP437" }.Select(e => (e, e)), draft.Str("encoding"), v => draft["encoding"] = v);
         ToolTipService.SetToolTip(encoding, "Auto reads UTF-8 and falls back to Windows-1252");
         form.Children.Add(encoding);

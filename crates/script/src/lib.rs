@@ -63,6 +63,17 @@ fn parse_action(kind: &str, args_json: &str) -> ScriptAction {
         "receive" => ScriptAction::Receive(text()),
         "setinput" => ScriptAction::SetInput(text()),
         "sound" => ScriptAction::PlaySound(text()),
+        "notify" => ScriptAction::Notify { title: text(), body: s(1).unwrap_or_default() },
+        "clear" => ScriptAction::ClearOutput,
+        "statustext" => ScriptAction::StatusText(text()),
+        "log" => ScriptAction::Log(text()),
+        "mapgo" => ScriptAction::MapGo(text()),
+        "maphere" => ScriptAction::MapHere(text()),
+        "storeset" => {
+            let value = args.get(1).filter(|v| !v.is_null()).cloned();
+            ScriptAction::StoreSet { key: text(), value }
+        }
+        "storeclear" => ScriptAction::StoreClear,
         "error" => ScriptAction::Error(text()),
         other => ScriptAction::Error(format!("unknown action {other}")),
     }
@@ -249,6 +260,8 @@ impl ScriptHost for JsHost {
             "port": context.port,
             "character": context.character,
             "connected": context.connected,
+            "mcpActive": context.mcp_active,
+            "room": context.room,
         });
         self.call_hook::<_, ()>("setContext", (json.to_string(),));
     }
@@ -258,12 +271,30 @@ impl ScriptHost for JsHost {
         self.call_hook::<_, ()>("setVars", (json,));
     }
 
+    fn set_store(&mut self, json: &str) {
+        self.call_hook::<_, ()>("setStore", (json,));
+    }
+
     fn on_receive(&mut self, text: &str) {
         self.call_hook::<_, ()>("receive", (text,));
     }
 
-    fn on_line(&mut self, text: &str) -> bool {
-        self.call_hook::<_, bool>("line", (text,)).unwrap_or(true)
+    fn on_line(&mut self, text: &str) -> familiar_engine::script::LineEffect {
+        let Some(json) = self.call_hook::<_, String>("line", (text,)) else {
+            return Default::default();
+        };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&json) else {
+            return Default::default();
+        };
+        familiar_engine::script::LineEffect {
+            gag: v.get("gag").and_then(|x| x.as_bool()).unwrap_or(false),
+            rewrite: v.get("rewrite").and_then(|x| x.as_str()).map(str::to_string),
+            fg: v.get("fg").and_then(|x| x.as_str()).map(str::to_string),
+            bg: v.get("bg").and_then(|x| x.as_str()).map(str::to_string),
+            bold: v.get("bold").and_then(|x| x.as_bool()).unwrap_or(false),
+            italic: v.get("italic").and_then(|x| x.as_bool()).unwrap_or(false),
+            underline: v.get("underline").and_then(|x| x.as_bool()).unwrap_or(false),
+        }
     }
 
     fn on_send(&mut self, text: &str) -> Option<String> {
@@ -276,6 +307,25 @@ impl ScriptHost for JsHost {
 
     fn on_gmcp(&mut self, package: &str, data: &str) {
         self.call_hook::<_, ()>("gmcp", (package, data));
+    }
+
+    fn on_mssp(&mut self, vars: &[(String, Vec<String>)]) {
+        let mut map = serde_json::Map::new();
+        for (k, vals) in vars {
+            let v = match vals.as_slice() {
+                [] => serde_json::Value::String(String::new()),
+                [one] => serde_json::Value::String(one.clone()),
+                many => serde_json::Value::Array(many.iter().cloned().map(serde_json::Value::String).collect()),
+            };
+            map.insert(k.clone(), v);
+        }
+        let json = serde_json::Value::Object(map).to_string();
+        self.call_hook::<_, ()>("mssp", (json,));
+    }
+
+    fn on_subnegotiation(&mut self, option: u8, data: &[u8]) {
+        let json = serde_json::to_string(data).unwrap_or_else(|_| "[]".into());
+        self.call_hook::<_, ()>("subnegotiation", (option as u32, json));
     }
 
     fn on_event(&mut self, name: &str) {
@@ -295,6 +345,13 @@ impl ScriptHost for JsHost {
     fn next_deadline(&mut self) -> Option<Instant> {
         let ms = self.call_hook::<_, f64>("nextDue", ())?;
         self.ms_to_instant(ms)
+    }
+
+    fn status_summary(&mut self) -> Option<String> {
+        if self.stopped.get() {
+            return Some("Status: halted (exceeded time limit — use /script reload)".into());
+        }
+        self.call_hook::<_, String>("status", ())
     }
 
     fn take_actions(&mut self) -> Vec<ScriptAction> {

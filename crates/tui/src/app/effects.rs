@@ -67,6 +67,13 @@ impl App {
                 let keys = std::mem::take(&mut self.config.settings.keys);
                 let terminal_keys = std::mem::take(&mut self.config.settings.terminal_keys);
                 self.config.settings = Settings { terminal_colors, terminal_history_completion, editor_in_tab, editor_in_sidebar, editor_syntax_hint_shown, keys, terminal_keys, ..settings };
+                for s in &mut self.sessions {
+                    s.apply_settings(
+                        self.config.settings.scrollback_lines,
+                        self.config.settings.show_timestamps,
+                        self.config.settings.terminal_history_completion,
+                    );
+                }
                 self.save_config();
             }
             Effect::OpenPuppet { name, focus } => {

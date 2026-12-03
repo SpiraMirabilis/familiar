@@ -16,14 +16,61 @@ struct SessionView: View {
                     onType: { typed(session.input, $0) { session.runMacro($0) } },
                     onCreate: { session.outputView = $0 }
                 )
-                if !session.statusText.isEmpty {
-                    Text(session.statusText)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 3)
+                if case .disconnected(let reason) = session.state, let reason, !reason.isEmpty, !session.bannerDismissed {
+                    HStack(spacing: 8) {
+                        Image(systemName: "wifi.slash")
+                            .foregroundStyle(.orange)
+                        Text(reason)
+                            .font(.caption)
+                            .lineLimit(1)
+                        Spacer()
+                        Button("Reconnect") { session.connect() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button { session.bannerDismissed = true } label: {
+                            Image(systemName: "xmark")
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.orange.opacity(0.12))
+                    Divider()
+                }
+                let showMcp = session.state == .connected && session.mcpActive
+                let showCounter = session.inputChars > 0
+                if showMcp || session.logging || !session.statusText.isEmpty || showCounter {
+                    HStack(spacing: 10) {
+                        if showMcp {
+                            Text("● MCP Connected")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.green)
+                                .help("MCP 2.1 handshake completed")
+                        }
+                        if session.logging {
+                            Text("⏺ Logging")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.red)
+                        }
+                        if !session.statusText.isEmpty {
+                            Text(session.statusText)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if showCounter {
+                            Text(session.inputBytes == session.inputChars
+                                 ? "\(session.inputChars) chars"
+                                 : "\(session.inputChars) chars · \(session.inputBytes) B")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .monospacedDigit()
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
                 }
                 Divider()
                 InputArea { session.input }
@@ -63,17 +110,40 @@ struct SideDock: View {
 
     var body: some View {
         let selected = session.selectedPanel ?? session.panels.first
+        let hasClosable = session.panels.contains { panel in
+            switch panel {
+            case .web, .spawn, .agent: return true
+            default: return false
+            }
+        }
         VStack(spacing: 0) {
-            if session.panels.count > 1 {
+            if session.panels.count > 1 || hasClosable {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 2) {
                         ForEach(session.panels) { panel in
-                            Button(panel.title) { session.selectedPanel = panel }
-                                .buttonStyle(.plain)
-                                .padding(.horizontal, 9)
-                                .padding(.vertical, 4)
-                                .background(panel == selected ? Color.accentColor.opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
-                                .accessibilityAddTraits(panel == selected ? .isSelected : [])
+                            let closable: Bool = {
+                                switch panel {
+                                case .web, .spawn, .agent: return true
+                                default: return false
+                                }
+                            }()
+                            HStack(spacing: 4) {
+                                Button(panel.title) { session.selectedPanel = panel }
+                                    .buttonStyle(.plain)
+                                if closable {
+                                    Button { session.closePanel(panel) } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityLabel("Close \(panel.title)")
+                                }
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 4)
+                            .background(panel == selected ? Color.accentColor.opacity(0.22) : Color.clear, in: RoundedRectangle(cornerRadius: 5))
+                            .accessibilityAddTraits(panel == selected ? .isSelected : [])
                         }
                     }
                     .padding(.horizontal, 6)
@@ -100,7 +170,7 @@ struct SideDock: View {
         case .web(let id):
             if let pane = session.webPanes[id] { WebPaneView(pane: pane) }
         case .agent:
-            if let pane = session.agent { AgentPaneView(pane: pane) }
+            if let pane = session.agent { AgentPaneView(pane: pane, onClose: { session.dismissAgent() }) }
         }
     }
 }

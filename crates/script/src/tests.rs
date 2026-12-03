@@ -68,8 +68,8 @@ fn line_and_send_hooks() {
     "#,
     )
     .unwrap();
-    assert!(js.on_line("hello"));
-    assert!(!js.on_line("[spam] buy now"));
+    assert!(!js.on_line("hello").gag);
+    assert!(js.on_line("[spam] buy now").gag);
     assert_eq!(js.on_send("n").as_deref(), Some("north"));
     assert_eq!(js.on_send("look").as_deref(), Some("look"));
     assert_eq!(js.on_send("secret"), None);
@@ -81,7 +81,7 @@ fn line_and_send_hooks() {
 fn handler_errors_are_reported_and_others_still_run() {
     let mut js = host();
     js.eval(r#"mu.on("LINE", t => { throw new Error("boom") }); mu.on("line", t => false);"#).unwrap();
-    assert!(!js.on_line("x"), "the second handler still ran");
+    assert!(js.on_line("x").gag, "the second handler still ran");
     let actions = js.take_actions();
     let errs = errors(&actions);
     assert_eq!(errs.len(), 1);
@@ -176,13 +176,13 @@ fn runaway_scripts_are_stopped() {
 fn hooks_that_keep_overrunning_are_turned_off() {
     let mut js = host();
     js.eval("mu.on('line', () => { for (;;) {} })").unwrap();
-    assert!(js.on_line("one"));
-    assert!(js.on_line("two"));
+    assert!(!js.on_line("one").gag);
+    assert!(!js.on_line("two").gag);
     let actions = js.take_actions();
     assert!(errors(&actions).iter().any(|e| e.contains("/script reload")), "{actions:?}");
     // No longer called, so this returns at once.
     let began = Instant::now();
-    assert!(js.on_line("three"));
+    assert!(!js.on_line("three").gag);
     assert!(began.elapsed() < TIME_LIMIT);
     assert!(js.take_actions().is_empty());
 }
@@ -221,8 +221,8 @@ fn beipmu_hooks_and_objects() {
         "#,
     )
     .unwrap();
-    assert!(js.on_line("a trigger here"));
-    assert!(!js.on_line("trigger again"), "handled lines are hidden");
+    assert!(!js.on_line("a trigger here").gag);
+    assert!(js.on_line("trigger again").gag, "handled lines are hidden");
     assert_eq!(js.on_send("@@practice"), None, "handled commands aren't sent");
     assert_eq!(js.on_send("look").as_deref(), Some("look"));
     assert_eq!(js.take_actions(), [ScriptAction::Display("<Triggered>trigger again".into()), ScriptAction::Display("handled".into())]);
@@ -308,4 +308,104 @@ fn hardening_timers_vars_listeners_and_beipmu() {
     js.eval("function spin() { Promise.resolve().then(spin); } spin();").unwrap();
     let actions = js.take_actions();
     assert!(errors(&actions).iter().any(|e| e.contains("promise jobs exceeded")), "{actions:?}");
+}
+
+#[test]
+fn mssp_and_subnegotiation_events_reach_scripts() {
+    let mut js = JsHost::new().unwrap();
+    js.eval(
+        r#"
+        var gotMssp = null;
+        var gotSub = null;
+        mu.on("mssp", (vars) => { gotMssp = vars; });
+        mu.on("subnegotiation", (opt, bytes) => { gotSub = [opt, bytes]; });
+        "#,
+    )
+    .unwrap();
+    js.on_mssp(&[("NAME".into(), vec!["TestMUD".into()]), ("PORT".into(), vec!["4000".into(), "4443".into()])]);
+    js.on_subnegotiation(69, &[1, 2, 3]);
+    assert_eq!(js.eval("gotMssp.NAME + ':' + gotMssp.PORT.join('/')").unwrap().as_deref(), Some("TestMUD:4000/4443"));
+    assert_eq!(js.eval("gotSub[0] + ':' + gotSub[1].join(',')").unwrap().as_deref(), Some("69:1,2,3"));
+}
+
+#[test]
+fn runtime_triggers_aliases_timers_store_gmcp_cache_and_line_restyle() {
+    let mut js = host();
+    js.set_store(r#"{"visits":3}"#);
+    js.set_context(&ScriptContext {
+        world: "Vale".into(),
+        connected: true,
+        mcp_active: true,
+        room: Some(familiar_engine::script::ScriptRoom {
+            id: 7,
+            name: "Town Square".into(),
+            area: "Vale".into(),
+            exits: vec!["n".into(), "s".into()],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    js.eval(
+        r##"
+        // Runtime trigger with restyle & one-shot
+        const t = mu.trigger(/^Alert: (.+)/, (m) => ({ text: "[!] " + m[1], fg: "#ff0000", bold: true }), { once: true });
+        // Runtime alias
+        mu.alias("gg", "say good game $*");
+        // Named timer replacement
+        let timerRuns = 0;
+        mu.setTimer("buff", 50, () => { timerRuns += 10; });
+        mu.setTimer("buff", 20, () => { timerRuns += 1; });
+        // mu.once & mu.offAll
+        let onceCount = 0;
+        mu.once("connect", () => { onceCount++; });
+        // mu.store
+        mu.store.set("visits", mu.store.get("visits", 0) + 1);
+        // Utility actions
+        mu.notify("Heads up", "Dragon spawned");
+        mu.clear();
+        mu.statusText("Ready");
+        mu.log("checkpoint");
+        mu.map.go("Inn");
+        "##,
+    )
+    .unwrap();
+
+    // Runtime trigger rewrites & restyles once, then auto-removes.
+    let eff = js.on_line("Alert: fire");
+    assert_eq!(eff.rewrite.as_deref(), Some("[!] fire"));
+    assert_eq!(eff.fg.as_deref(), Some("#ff0000"));
+    assert!(eff.bold);
+    assert!(js.on_line("Alert: fire").rewrite.is_none(), "once trigger should be removed");
+
+    // Runtime alias rewrites outgoing command.
+    assert_eq!(js.on_send("gg everyone").as_deref(), Some("say good game everyone"));
+
+    // Named timer ran only the replacement once.
+    js.tick(Instant::now() + Duration::from_millis(100));
+    assert_eq!(js.eval("timerRuns").unwrap().as_deref(), Some("1"));
+    assert_eq!(js.eval("mu.timers().length").unwrap().as_deref(), Some("0"));
+
+    // mu.once fires once.
+    js.on_event("connect");
+    js.on_event("connect");
+    assert_eq!(js.eval("onceCount").unwrap().as_deref(), Some("1"));
+
+    // GMCP state cache + disconnect clear.
+    js.on_gmcp("Char.Vitals", r#"{"hp":88}"#);
+    assert_eq!(js.eval("mu.getGmcp('char.vitals').hp").unwrap().as_deref(), Some("88"));
+    js.on_event("disconnect");
+    assert_eq!(js.eval("mu.getGmcp('char.vitals') === undefined").unwrap().as_deref(), Some("true"));
+
+    // Context room, mcpActive, stripAnsi, store, and status summary.
+    assert_eq!(js.eval("mu.map.room.name + ':' + mu.mcpActive + ':' + mu.store.get('visits')").unwrap().as_deref(), Some("Town Square:true:4"));
+    assert_eq!(js.eval(r#"mu.stripAnsi("\x1b[31mred\x1b[0m")"#).unwrap().as_deref(), Some("red"));
+    assert!(js.status_summary().unwrap().contains("Runtime aliases: 1"));
+
+    let actions = js.take_actions();
+    assert!(actions.contains(&ScriptAction::StoreSet { key: "visits".into(), value: Some(serde_json::json!(4)) }));
+    assert!(actions.contains(&ScriptAction::Notify { title: "Heads up".into(), body: "Dragon spawned".into() }));
+    assert!(actions.contains(&ScriptAction::ClearOutput));
+    assert!(actions.contains(&ScriptAction::StatusText("Ready".into())));
+    assert!(actions.contains(&ScriptAction::Log("checkpoint".into())));
+    assert!(actions.contains(&ScriptAction::MapGo("Inn".into())));
 }

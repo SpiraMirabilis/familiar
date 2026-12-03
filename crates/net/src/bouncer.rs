@@ -175,6 +175,9 @@ pub(crate) enum ClientMsg {
         password: String,
         client: String,
     },
+    Ping {
+        req: u64,
+    },
     List {
         req: u64,
     },

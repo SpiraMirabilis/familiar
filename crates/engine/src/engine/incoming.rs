@@ -10,6 +10,9 @@ impl Engine {
         let mut out = Vec::new();
         match event {
             SessionEvent::Connected { addr } => {
+                self.reconnect_at = None;
+                self.reconnect_attempts = 0;
+                self.connected_at = Some(Instant::now());
                 out.push(Output::Status(Status::Connected));
                 out.push(Output::Notice(format!("Connected to {addr}")));
                 let login = self.character.as_ref().map(|c| c.login.clone()).unwrap_or_default();
@@ -36,6 +39,15 @@ impl Engine {
                         }
                     }
                 }
+                let cmd = self.world.reconnect_command.trim().to_string();
+                let run_reconnect = !cmd.is_empty()
+                    && match self.world.reconnect_command_mode {
+                        familiar_config::ReconnectCommandMode::Always => true,
+                        familiar_config::ReconnectCommandMode::Bouncer => self.bouncer_resumed,
+                    };
+                if run_reconnect {
+                    out.extend(self.submit(&cmd, false));
+                }
                 self.start_autolog(&mut out);
                 self.start_restore(&mut out);
                 let on_connect: Vec<String> = self.puppets().filter(|p| p.open_on_connect).map(|p| p.name.clone()).collect();
@@ -58,30 +70,103 @@ impl Engine {
                 self.server_echo = on;
                 out.push(Output::PasswordMode(on));
             }
-            SessionEvent::EncodingChanged(e) => out.push(Output::Notice(format!("Server switched encoding to {}", e.name()))),
+            SessionEvent::EncodingChanged(e) => {
+                self.active_encoding = e;
+                out.push(Output::Notice(format!("Server switched encoding to {}", e.name())));
+            }
             SessionEvent::Notice(text) => out.push(Output::Notice(text)),
+            SessionEvent::BouncerResumed => self.bouncer_resumed = true,
+            SessionEvent::Backlog(on) => self.in_backlog = on,
             SessionEvent::Gmcp { package, data } => self.gmcp(package, data, &mut out),
-            SessionEvent::Mssp(_) | SessionEvent::Compression(_) => {}
+            SessionEvent::Mssp(vars) => {
+                self.mssp = vars.clone();
+                if self.telnet_debug {
+                    let summary: Vec<String> = vars.iter().map(|(k, v)| format!("{k}={}", v.join(","))).collect();
+                    out.push(Output::Notice(format!("Telnet MSSP: {}", summary.join("; "))));
+                }
+                if let Some(script) = self.script.as_mut() {
+                    script.on_mssp(&vars);
+                    self.drain_script(&mut out);
+                }
+            }
+            SessionEvent::TelnetOption { option, local, enabled } => {
+                if self.telnet_debug {
+                    let who = if local { "client" } else { "server" };
+                    let verb = if enabled { "WILL" } else { "WONT" };
+                    let name = familiar_net::option_name(option)
+                        .map_or_else(|| format!("opt {option}"), |n| format!("{n} ({option})"));
+                    out.push(Output::Notice(format!("Telnet: {who} {verb} {name}")));
+                }
+            }
+            SessionEvent::Subnegotiation { option, data } => {
+                if self.telnet_debug {
+                    let name = familiar_net::option_name(option)
+                        .map_or_else(|| format!("opt {option}"), |n| format!("{n} ({option})"));
+                    out.push(Output::Notice(format!("Telnet SB {name}: {} bytes", data.len())));
+                }
+                if !self.in_backlog
+                    && let Some(script) = self.script.as_mut()
+                {
+                    script.on_subnegotiation(option, &data);
+                    self.drain_script(&mut out);
+                }
+            }
+            SessionEvent::Compression(on) => {
+                self.compression_active = on;
+                if self.telnet_debug {
+                    out.push(Output::Notice(format!("Telnet: MCCP2 compression {}", if on { "started" } else { "ended" })));
+                }
+            }
             SessionEvent::Disconnected { error } => {
+                let mccp_failed = error.as_deref().is_some_and(|e| e.contains("MCCP decompression failed"));
+                if mccp_failed {
+                    self.skip_mccp_once = true;
+                }
                 let reason = match &error {
                     Some(e) => format!("Disconnected: {e}"),
                     None => "Disconnected".to_string(),
                 };
                 out.push(Output::Notice(format!("{reason}. {}", self.reconnect_hint())));
+                if mccp_failed {
+                    out.push(Output::Notice("The next reconnect will connect without MCCP compression.".into()));
+                }
                 self.log(&format!("--- {reason} ---"), &mut out);
-                out.push(Output::Status(Status::Disconnected(error)));
+                out.push(Output::Status(Status::Disconnected(error.clone())));
                 if self.server_echo {
                     self.server_echo = false;
                     out.push(Output::PasswordMode(false));
                 }
                 self.handle = None;
+                let was_mcp = self.mcp_was_active;
                 self.reset_connection_state();
+                if was_mcp {
+                    out.push(Output::McpActive(false));
+                }
                 // Commands waiting to be sent have nowhere to go, and shouldn't reach the next
                 // connection instead. Repeating ones the user set wait for it (see `tick`).
                 self.delays.retain(|d| d.every.is_some() && !d.secret);
                 self.agent_disconnected(&mut out);
                 if let Err(e) = self.save_map() {
                     out.push(Output::Notice(format!("Couldn't save the map: {e}")));
+                }
+                let auto = self.world.auto_reconnect.unwrap_or(self.settings.auto_reconnect);
+                const MAX_RECONNECT_ATTEMPTS: u32 = 8;
+                if auto && !self.user_disconnected && error.is_some() && self.reconnect_attempts < MAX_RECONNECT_ATTEMPTS {
+                    let base_secs = (2u64 << self.reconnect_attempts.min(5)).min(60);
+                    // Small jitter (0..25% of base) so simultaneous tabs don't hammer the server together.
+                    let jitter_ms = (std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .subsec_millis() as u64)
+                        % (base_secs * 250).max(1);
+                    let delay = Duration::from_secs(base_secs) + Duration::from_millis(jitter_ms);
+                    self.reconnect_attempts += 1;
+                    self.reconnect_at = Some(Instant::now() + delay);
+                    out.push(Output::Notice(format!(
+                        "Reconnecting in {}s (attempt {}/{MAX_RECONNECT_ATTEMPTS})...",
+                        delay.as_secs().max(1),
+                        self.reconnect_attempts
+                    )));
                 }
                 self.script_event("disconnect", &mut out);
             }
@@ -93,6 +178,10 @@ impl Engine {
     pub(super) fn gmcp(&mut self, package: String, data: String, out: &mut Vec<Output>) {
         if self.gmcp_debug {
             out.push(Output::Notice(format!("GMCP ← {package} {data}")));
+        }
+        // Historical bouncer backlog must not trigger live media, web views, map moves or scripts.
+        if self.in_backlog {
+            return;
         }
         let lower = package.to_ascii_lowercase();
         match lower.as_str() {
@@ -164,10 +253,19 @@ impl Engine {
                     if let Some(room) = self.map.apply_room_info(&info, self.current_room, last.as_deref()) {
                         self.current_room = Some(room);
                     }
+                    self.sync_script_context();
                     out.push(Output::MapChanged);
+                    self.advance_walk_queue(out);
                 }
                 None => out.push(Output::Notice("Room.Info: couldn't read it".into())),
             },
+            "room.wrongdir" => {
+                self.last_move = None;
+                if self.waiting_for_room {
+                    self.clear_send_queue();
+                    out.push(Output::Notice("Walk stopped (wrong direction)".into()));
+                }
+            }
             "webview.open" => match parse_webview_open(&data) {
                 Ok(open) => out.push(Output::WebView(WebViewCommand::Open(open))),
                 Err(e) => out.push(Output::Notice(e)),
@@ -251,15 +349,25 @@ impl Engine {
         let mcp_on = self.world.mcp && !self.injecting;
         let mcp_text = if mcp_on && text.contains('\x1b') {
             uncoloured = familiar_ansi::AnsiParser::new().parse_line(text).text;
-            if uncoloured.starts_with("#$") { uncoloured.trim_end() } else { text }
+            // Don't trim trailing spaces from #$* continuation lines: they may be intentional.
+            if uncoloured.starts_with("#$*") {
+                uncoloured.as_str()
+            } else if uncoloured.starts_with("#$") {
+                uncoloured.trim_end()
+            } else {
+                text
+            }
         } else {
             text
         };
+        if self.in_backlog && mcp_on && mcp_text.starts_with("#$") {
+            return;
+        }
         if mcp_on && self.mcp_debug && mcp_text.starts_with("#$") {
             // The raw line, with escape characters made visible.
             out.push(Output::Notice(format!("MCP ← {}", text.replace('\x1b', "␛"))));
         }
-        let text = if mcp_on {
+        let text = if mcp_on && !self.in_backlog {
             let mut events = Vec::new();
             let (disposition, sends) = self.mcp.on_line(mcp_text, &mut events);
             for line in sends {
@@ -286,6 +394,12 @@ impl Engine {
                     McpEvent::Notice(text) => Output::Notice(text),
                 });
             }
+            let now_active = self.is_mcp_active();
+            if now_active != self.mcp_was_active {
+                self.mcp_was_active = now_active;
+                out.push(Output::McpActive(now_active));
+                self.sync_script_context();
+            }
             match disposition {
                 Disposition::Hide => return,
                 Disposition::Quoted(text) => {
@@ -298,21 +412,26 @@ impl Engine {
         } else {
             text
         };
-        out.push(Output::Received(text.to_string()));
-        self.check_compile_error(text, out);
-        if let Some(script) = self.script.as_mut() {
-            script.on_receive(text);
-            self.drain_script(out);
+        if !self.in_backlog {
+            out.push(Output::Received(text.to_string()));
+            self.check_compile_error(text, out);
+            if let Some(script) = self.script.as_mut() {
+                script.on_receive(text);
+                self.drain_script(out);
+            }
         }
         let mut line = self.ansi.parse_line(text);
         line.linkify();
         let mut plain = line.text.clone();
-        if self.map_tracking && !self.room_info_seen
+        if !self.in_backlog
+            && self.map_tracking
+            && !self.room_info_seen
             && let Some(current) = self.current_room
             && let Some(next) = self.map.track(current, &plain, self.recent_move().as_deref())
         {
             self.current_room = Some(next);
             self.last_move = None;
+            self.sync_script_context();
             out.push(Output::MapChanged);
         }
 
@@ -341,108 +460,180 @@ impl Engine {
         let mut important = false;
         let mut spawns: Vec<String> = Vec::new();
         let mut sends: Vec<String> = Vec::new();
+        let mut client_sends: Vec<String> = Vec::new();
+        let mut var_sets: Vec<(String, String)> = Vec::new();
         let mut calls: Vec<(String, Vec<String>)> = Vec::new();
         let mut speech: Vec<String> = Vec::new();
 
-        for i in 0..self.rules.triggers.len() {
-            let t = &self.rules.triggers[i];
-            // A suspended trigger only stops sending: it still gags, highlights and the rest.
-            let suspended = t.suspended;
-            let matches: Vec<_> = t.regex.captures_iter(plain.as_str()).flatten().collect();
-            let Some(caps) = matches.first() else { continue };
-            let trigger = &t.trigger;
-            if let Some(h) = &trigger.highlight {
-                if h.whole_line {
-                    line.restyle(0, plain.len(), |s| apply_highlight(s, h));
-                } else if h.groups && t.regex.captures_len() > 1 {
-                    for c in &matches {
-                        for m in (1..c.len()).filter_map(|g| c.get(g)) {
-                            line.restyle(m.start(), m.end(), |s| apply_highlight(s, h));
+        let now = Instant::now();
+        if self.triggers_enabled {
+            for i in 0..self.rules.triggers.len() {
+                let t = &self.rules.triggers[i];
+                if t.spent {
+                    continue;
+                }
+                if t.trigger.prompt_only && prompt.is_none() {
+                    continue;
+                }
+                if !t.trigger.group.trim().is_empty()
+                    && self.disabled_groups.contains(&t.trigger.group.trim().to_ascii_lowercase())
+                {
+                    continue;
+                }
+                if t.trigger.cooldown_ms > 0
+                    && t.last_fired.is_some_and(|at| now.saturating_duration_since(at) < Duration::from_millis(t.trigger.cooldown_ms))
+                {
+                    continue;
+                }
+                // A suspended trigger only stops sending: it still gags, highlights and the rest.
+                let suspended = t.suspended;
+                let matches: Vec<_> = t.regex.captures_iter(plain.as_str()).flatten().collect();
+                let Some(caps) = matches.first() else { continue };
+                let trigger = &t.trigger;
+                if let Some(h) = &trigger.highlight {
+                    if h.whole_line {
+                        line.restyle(0, plain.len(), |s| apply_highlight(s, h));
+                    } else if h.groups && t.regex.captures_len() > 1 {
+                        for c in &matches {
+                            for m in (1..c.len()).filter_map(|g| c.get(g)) {
+                                line.restyle(m.start(), m.end(), |s| apply_highlight(s, h));
+                            }
+                        }
+                    } else {
+                        for c in &matches {
+                            if let Some(m) = c.get(0) {
+                                line.restyle(m.start(), m.end(), |s| apply_highlight(s, h));
+                            }
                         }
                     }
-                } else {
-                    for c in &matches {
-                        if let Some(m) = c.get(0) {
-                            line.restyle(m.start(), m.end(), |s| apply_highlight(s, h));
+                }
+                gag |= trigger.gag;
+                gag_log |= trigger.gag_log;
+                important |= trigger.important;
+                if !trigger.spawn.is_empty() && !spawns.contains(&trigger.spawn) {
+                    spawns.push(trigger.spawn.clone());
+                }
+                if !self.in_backlog {
+                    if !trigger.sound.is_empty() {
+                        out.push(Output::PlaySound(trigger.sound.clone()));
+                    }
+                    if trigger.notify {
+                        out.push(Output::Notify { title: self.title(), body: plain.clone() });
+                    }
+                }
+                let stop = trigger.stop;
+                let one_shot = trigger.one_shot;
+                if !self.in_backlog && !trigger.set_var.is_empty() {
+                    let c = Captures::from_regex(&t.regex, caps);
+                    for (k, tmpl) in &trigger.set_var {
+                        let val = expand(tmpl, &c, |name| self.variable(name)).replace(['\r', '\n'], "");
+                        var_sets.push((k.clone(), val));
+                    }
+                }
+                if !self.in_backlog && !trigger.speak.is_empty() {
+                    let caps = Captures::from_regex(&t.regex, caps);
+                    speech.push(expand(&trigger.speak, &caps, |name| self.variable(name)));
+                }
+                if !self.in_backlog && !trigger.script.is_empty() {
+                    let mut args = vec![plain.clone()];
+                    if trigger.script.starts_with("beipmu:") {
+                        // BeipMU passes match ranges (in UTF-16 units, as JavaScript counts).
+                        let utf16 = |byte: usize| plain[..byte].encode_utf16().count().to_string();
+                        for g in 0..caps.len() {
+                            match caps.get(g) {
+                                Some(m) => args.extend([utf16(m.start()), utf16(m.end())]),
+                                None => args.extend(["-1".to_string(), "-1".to_string()]),
+                            }
+                        }
+                    } else {
+                        args.extend((1..caps.len()).map(|i| caps.get(i).map_or(String::new(), |m| m.as_str().to_string())));
+                    }
+                    calls.push((trigger.script.clone(), args));
+                }
+                let mut edits: Vec<(usize, usize, String)> = Vec::new();
+                if let Some(replacement) = &trigger.replace {
+                    edits = matches
+                        .iter()
+                        .filter_map(|c| {
+                            let m = c.get(0).filter(|m| m.start() < m.end())?;
+                            Some((m.start(), m.end(), expand(replacement, &Captures::from_regex(&t.regex, c), |name| self.variable(name))))
+                        })
+                        .collect();
+                }
+                if !self.in_backlog && !trigger.send.is_empty() {
+                    let c = Captures::from_regex(&t.regex, caps);
+                    let template = trigger.send.clone();
+                    if !suspended && self.note_trigger_send(i, out) {
+                        for tmpl_line in template.lines() {
+                            // Inspect the unexpanded template so untrusted captures can never inject
+                            // client commands (e.g. /script). Only a safe allowlist runs locally.
+                            if let Some(cmd_tmpl) = safe_trigger_client_command(tmpl_line) {
+                                let expanded = expand(cmd_tmpl, &c, |name| self.variable(name)).replace(['\r', '\n'], "");
+                                client_sends.push(expanded);
+                            } else {
+                                let expanded = expand(tmpl_line, &c, |name| self.variable(name));
+                                sends.extend(expanded.lines().map(str::to_string));
+                            }
                         }
                     }
                 }
-            }
-            gag |= trigger.gag;
-            gag_log |= trigger.gag_log;
-            important |= trigger.important;
-            if !trigger.spawn.is_empty() && !spawns.contains(&trigger.spawn) {
-                spawns.push(trigger.spawn.clone());
-            }
-            if !trigger.sound.is_empty() {
-                out.push(Output::PlaySound(trigger.sound.clone()));
-            }
-            if trigger.notify {
-                out.push(Output::Notify { title: self.title(), body: plain.clone() });
-            }
-            let stop = trigger.stop;
-            if !trigger.speak.is_empty() {
-                let caps = Captures::from_regex(&t.regex, caps);
-                speech.push(expand(&trigger.speak, &caps, |name| self.variable(name)));
-            }
-            if !trigger.script.is_empty() {
-                let mut args = vec![plain.clone()];
-                if trigger.script.starts_with("beipmu:") {
-                    // BeipMU passes match ranges (in UTF-16 units, as JavaScript counts).
-                    let utf16 = |byte: usize| plain[..byte].encode_utf16().count().to_string();
-                    for g in 0..caps.len() {
-                        match caps.get(g) {
-                            Some(m) => args.extend([utf16(m.start()), utf16(m.end())]),
-                            None => args.extend(["-1".to_string(), "-1".to_string()]),
-                        }
+                let t_mut = &mut self.rules.triggers[i];
+                t_mut.matches += 1;
+                if !self.in_backlog {
+                    t_mut.last_fired = Some(now);
+                    if one_shot {
+                        t_mut.spent = true;
                     }
-                } else {
-                    args.extend((1..caps.len()).map(|i| caps.get(i).map_or(String::new(), |m| m.as_str().to_string())));
                 }
-                calls.push((trigger.script.clone(), args));
-            }
-            let mut edits: Vec<(usize, usize, String)> = Vec::new();
-            if let Some(replacement) = &trigger.replace {
-                edits = matches
-                    .iter()
-                    .filter_map(|c| {
-                        let m = c.get(0).filter(|m| m.start() < m.end())?;
-                        Some((m.start(), m.end(), expand(replacement, &Captures::from_regex(&t.regex, c), |name| self.variable(name))))
-                    })
-                    .collect();
-            }
-            if !trigger.send.is_empty() {
-                let caps = Captures::from_regex(&t.regex, caps);
-                let template = trigger.send.clone();
-                if !suspended && self.note_trigger_send(i, out) {
-                    let text = expand(&template, &caps, |name| self.variable(name));
-                    sends.extend(text.lines().map(str::to_string));
+                if !edits.is_empty() {
+                    for (start, end, text) in edits.into_iter().rev() {
+                        line.replace_range(start, end, &text);
+                    }
+                    // Later triggers see the changed line.
+                    plain = line.text.clone();
                 }
-            }
-            if !edits.is_empty() {
-                for (start, end, text) in edits.into_iter().rev() {
-                    line.replace_range(start, end, &text);
+                if stop {
+                    break;
                 }
-                // Later triggers see the changed line.
-                plain = line.text.clone();
-            }
-            if stop {
-                break;
             }
         }
+        for (name, val) in var_sets {
+            self.set_variable(&name, Some(&val), true, out);
+        }
 
-        if let Some(script) = self.script.as_mut() {
+        if !self.in_backlog
+            && let Some(script) = self.script.as_mut()
+        {
             for (function, args) in &calls {
                 script.call(function, args);
             }
-            if !script.on_line(&plain) {
+            let effect = script.on_line(&plain);
+            if effect.gag {
                 gag = true;
+            }
+            if let Some(rewrite) = effect.rewrite {
+                line = AnsiParser::new().parse_line(&rewrite);
+                line.linkify();
+                plain = line.text.clone();
+            }
+            if effect.fg.is_some() || effect.bg.is_some() || effect.bold || effect.italic || effect.underline {
+                let h = Highlight {
+                    fg: effect.fg,
+                    bg: effect.bg,
+                    bold: effect.bold,
+                    italic: effect.italic,
+                    underline: effect.underline,
+                    whole_line: true,
+                    groups: false,
+                };
+                let len = line.text.len();
+                line.restyle(0, len, |s| apply_highlight(s, &h));
             }
         }
         if !gag_log {
             self.log(&plain, out);
         }
-        if line.bell {
+        if !self.in_backlog && line.bell {
             out.push(Output::Bell);
         }
         let avatar = self.next_avatar.take();
@@ -455,7 +646,7 @@ impl Engine {
                         out.push(Output::LineAvatar(avatar));
                     }
                     out.push(Output::Line { line: line.clone(), target: Target::Main });
-                    if self.settings.speak_output && speech.is_empty() {
+                    if !self.in_backlog && self.settings.speak_output && speech.is_empty() {
                         speech.push(plain.clone());
                     }
                     if self.settings.inline_images {
@@ -471,11 +662,19 @@ impl Engine {
             out.push(Output::Line { line: line.clone(), target: Target::Spawn(name) });
         }
         out.extend(speech.into_iter().map(Output::Speak));
-        // A line nobody sees isn't activity.
-        if !gag || important || shown_elsewhere {
+        // A line nobody sees isn't activity, and historical backlog isn't new activity.
+        if !self.in_backlog && (!gag || important || shown_elsewhere) {
             out.push(Output::Activity { important });
         }
         self.drain_script(out);
+        for cmd in client_sends {
+            let (name, args) = cmd.split_once(char::is_whitespace).unwrap_or((cmd.as_str(), ""));
+            if name.eq_ignore_ascii_case("delay") {
+                self.delay_command_from_trigger(args.trim(), out);
+            } else {
+                self.client_command(&cmd, out);
+            }
+        }
         for command in sends {
             if self.send_raw(&command) {
                 out.push(Output::Sent(command.clone()));
@@ -485,6 +684,19 @@ impl Engine {
             }
         }
     }
+}
+
+/// If a trigger's *unexpanded* send line invokes a safe client command, returns the command
+/// without its leading `/`. Checking before expansion guarantees server text captured in `$1`
+/// can never inject `/script`, `/webview`, `/agent`, or other privileged commands.
+fn safe_trigger_client_command(template_line: &str) -> Option<&str> {
+    let rest = template_line.strip_prefix('/')?;
+    if rest.starts_with('/') {
+        return None;
+    }
+    let name = rest.split_whitespace().next()?.to_ascii_lowercase();
+    matches!(name.as_str(), "set" | "unset" | "echo" | "delay" | "speech" | "speak" | "stop" | "triggers" | "trigger" | "aliases" | "alias")
+        .then_some(rest)
 }
 
 /// Links in `text` that point at images, by file extension.

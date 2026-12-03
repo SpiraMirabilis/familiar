@@ -61,8 +61,12 @@ pub struct SessionView {
     side: gtk::Notebook,
     spawns: RefCell<HashMap<String, Rc<OutputView>>>,
     stats: RefCell<HashMap<String, StatsPane>>,
-    /// MCP status text, shown under the output.
+    /// Status bar under the output (MCP Connected badge, logging badge, server status text, input char/byte counter).
+    status_bar: gtk::Box,
+    mcp_badge: gtk::Label,
+    log_badge: gtk::Label,
     status: gtk::Label,
+    input_counter: gtk::Label,
     sounds: RefCell<Vec<crate::media_player::Clip>>,
     media: Rc<MediaPlayer>,
     map: RefCell<Option<Rc<crate::map_view::MapView>>>,
@@ -116,6 +120,7 @@ impl SessionView {
         let id = state.agents.new_id();
         let settings = state.config.borrow().settings.clone();
         let output = OutputView::new(Palette::default(), settings.scrollback_lines);
+        output.set_show_timestamps(settings.show_timestamps);
         let input = InputView::new(
             settings.input_history_size,
             settings.spellcheck,
@@ -125,21 +130,48 @@ impl SessionView {
         output.view.add_css_class(&font_class);
         input.view.add_css_class(&font_class);
 
+        let mcp_badge = gtk::Label::builder()
+            .label("● MCP Connected")
+            .tooltip_text("MCP 2.1 handshake completed")
+            .css_classes(["caption", "mu-mcp-connected"])
+            .visible(false)
+            .build();
+        let log_badge = gtk::Label::builder()
+            .label("⏺ Logging")
+            .css_classes(["caption", "mu-logging-badge"])
+            .visible(false)
+            .build();
         let status = gtk::Label::builder()
             .xalign(0.0)
+            .hexpand(true)
             .ellipsize(gtk::pango::EllipsizeMode::End)
+            .css_classes(["caption", "dim-label"])
+            .visible(false)
+            .build();
+        let input_counter = gtk::Label::builder()
+            .xalign(1.0)
+            .css_classes(["caption", "dim-label"])
+            .visible(false)
+            .build();
+        let status_bar = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(10)
             .margin_start(10)
             .margin_end(10)
             .margin_top(3)
             .margin_bottom(3)
-            .css_classes(["caption", "dim-label"])
             .visible(false)
             .build();
+        status_bar.append(&mcp_badge);
+        status_bar.append(&log_badge);
+        status_bar.append(&status);
+        status_bar.append(&input_counter);
+
         let find_bar = FindBar::new(output.clone());
         let main = gtk::Box::new(gtk::Orientation::Vertical, 0);
         main.append(&find_bar.bar);
-        main.append(&output.scrolled);
-        main.append(&status);
+        main.append(&output.root);
+        main.append(&status_bar);
         main.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
         main.append(&input.root);
 
@@ -167,7 +199,11 @@ impl SessionView {
             side,
             spawns: RefCell::default(),
             stats: RefCell::default(),
+            status_bar,
+            mcp_badge,
+            log_badge,
             status,
+            input_counter,
             sounds: RefCell::default(),
             media: Rc::default(),
             timer: RefCell::default(),
@@ -352,13 +388,34 @@ impl SessionView {
     pub fn reload(self: &Rc<Self>) {
         let config = self.state.config.borrow();
         let history_completion = config.settings.history_completion;
+        let scrollback = config.settings.scrollback_lines;
+        let show_timestamps = config.settings.show_timestamps;
+        let spellcheck = config.settings.spellcheck;
         let out = self.engine.borrow_mut().reload(&config);
         drop(config);
+        self.output.set_max_lines(scrollback);
+        self.output.set_show_timestamps(show_timestamps);
         self.input.set_history_completion(history_completion);
+        self.input.set_spellcheck(spellcheck);
+        for spawn in self.spawns.borrow().values() {
+            spawn.set_max_lines(scrollback);
+            spawn.set_show_timestamps(show_timestamps);
+        }
         for (puppet, _) in self.puppets.borrow().values() {
+            puppet.output.set_max_lines(scrollback);
+            puppet.output.set_show_timestamps(show_timestamps);
             puppet.input.set_history_completion(history_completion);
+            puppet.input.set_spellcheck(spellcheck);
         }
         self.apply(out);
+    }
+
+    fn refresh_status_bar(&self) {
+        let visible = self.mcp_badge.is_visible()
+            || self.log_badge.is_visible()
+            || self.status.is_visible()
+            || self.input_counter.is_visible();
+        self.status_bar.set_visible(visible);
     }
 
     fn setup(self: &Rc<Self>) {
@@ -369,6 +426,31 @@ impl SessionView {
                 let out = this.engine.borrow_mut().submit(&text, secret);
                 this.apply(out);
             }
+        });
+
+        let weak = Rc::downgrade(self);
+        self.input.connect_changed(move |text| {
+            if let Some(this) = weak.upgrade() {
+                if text.is_empty() {
+                    this.input_counter.set_visible(false);
+                } else {
+                    let chars = text.chars().count();
+                    let bytes = text.len();
+                    let label = if bytes == chars {
+                        format!("{chars} chars")
+                    } else {
+                        format!("{chars} chars · {bytes} B")
+                    };
+                    this.input_counter.set_label(&label);
+                    this.input_counter.set_visible(true);
+                }
+                this.refresh_status_bar();
+            }
+        });
+
+        let output_for_complete = Rc::downgrade(&self.output);
+        self.input.connect_complete(move |prefix| {
+            output_for_complete.upgrade().map(|o| o.words_matching(prefix)).unwrap_or_default()
         });
 
         let output = Rc::downgrade(&self.output);
@@ -515,6 +597,18 @@ impl SessionView {
         self.engine.borrow_mut().disconnect();
     }
 
+    /// Stops any server media and trigger sounds currently playing in this session.
+    pub fn stop_sounds(&self) {
+        self.media.run(familiar_engine::media::MediaCommand::Stop { name: None }, Rc::new(|_| {}));
+        for clip in self.sounds.borrow_mut().drain(..) {
+            clip.stop();
+        }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.engine.borrow().is_connected()
+    }
+
     /// Cleans up everything owned by this session tab (called on tab close and window close).
     pub fn close(self: &Rc<Self>) {
         self.save_map();
@@ -523,10 +617,7 @@ impl SessionView {
         if let Some((id, _)) = self.timer.borrow_mut().take() {
             id.remove();
         }
-        self.media.run(familiar_engine::media::MediaCommand::Stop { name: None }, Rc::new(|_| {}));
-        for clip in self.sounds.borrow_mut().drain(..) {
-            clip.stop();
-        }
+        self.stop_sounds();
         #[cfg(feature = "webview")]
         // Collected first: closing a window runs its close handler, which borrows the list again.
         let panes: Vec<_> = self.webviews.borrow_mut().drain(..).collect();
@@ -605,10 +696,16 @@ impl SessionView {
                         self.output.notice(&e);
                     }
                 }
-                Output::LoggingChanged(_) => {
+                Output::LoggingChanged(path) => {
+                    self.log_badge.set_visible(path.is_some());
+                    self.refresh_status_bar();
                     if let Some(f) = self.on_logging_changed.borrow().as_ref() {
                         f();
                     }
+                }
+                Output::McpActive(active) => {
+                    self.mcp_badge.set_visible(active);
+                    self.refresh_status_bar();
                 }
                 Output::MapChanged => {
                     let view = self.map.borrow().clone();
@@ -635,6 +732,7 @@ impl SessionView {
                     }
                 }
                 Output::Speak(text) => {
+                    self.output.view.announce(&text, gtk::AccessibleAnnouncementPriority::Medium);
                     self.state.speaker.say(&text);
                     self.report_speech_error();
                 }
@@ -667,6 +765,7 @@ impl SessionView {
                         let mut config = self.state.config.borrow_mut();
                         config.settings.inline_images = settings.inline_images;
                         config.settings.speak_output = settings.speak_output;
+                        config.settings.show_timestamps = settings.show_timestamps;
                     }
                     if let Err(e) = self.state.save() {
                         self.output.notice(&e);
@@ -706,6 +805,7 @@ impl SessionView {
                 Output::StatusText(text) => {
                     self.status.set_visible(!text.is_empty());
                     self.status.set_label(&text);
+                    self.refresh_status_bar();
                 }
                 Output::Edit(request) => self.open_editor(request),
                 Output::CompileError { reference, line, message } => {
@@ -1247,6 +1347,10 @@ impl SessionView {
     fn set_status(&self, status: &Status) {
         if let Some(page) = self.page.borrow().as_ref() {
             page.set_loading(*status == Status::Connecting);
+        }
+        if matches!(status, Status::Disconnected(_)) {
+            self.mcp_badge.set_visible(false);
+            self.refresh_status_bar();
         }
         *self.disconnected.borrow_mut() = match status {
             Status::Disconnected(reason) => Some(reason.clone().unwrap_or_else(|| "Disconnected".into())),

@@ -101,12 +101,14 @@ impl Session {
         engine.set_agents_supported(true);
         engine.set_keymap_platform(familiar_engine::keymap::Platform::Terminal);
         let s = &config.settings;
+        let mut output = Buffer::new(s.scrollback_lines);
+        output.show_timestamps = s.show_timestamps;
         (
             Self {
                 id,
                 engine,
                 generation: 0,
-                output: Buffer::new(s.scrollback_lines),
+                output,
                 input: Input::with_history_file(s.input_history_size, familiar_config::history_path(&history_key), s.terminal_history_completion),
                 prompt: None,
                 status: Status::Disconnected(None),
@@ -148,6 +150,20 @@ impl Session {
             self.spawns.push(Pane { name: name.to_string(), buffer: Buffer::new(2000), unread: false });
         }
         (self.spawns.iter_mut().find(|p| p.name == name).unwrap(), !existed)
+    }
+
+    pub fn apply_settings(&mut self, scrollback: usize, show_timestamps: bool, history_completion: bool) {
+        self.scrollback = scrollback;
+        self.output.set_max(scrollback);
+        self.output.show_timestamps = show_timestamps;
+        for s in &mut self.spawns {
+            s.buffer.show_timestamps = show_timestamps;
+        }
+        for p in &mut self.puppets {
+            p.buffer.set_max(scrollback);
+            p.buffer.show_timestamps = show_timestamps;
+        }
+        self.set_history_completion(history_completion);
     }
 
     pub fn set_history_completion(&mut self, enabled: bool) {
@@ -292,6 +308,7 @@ impl Session {
                 }
                 // Pictures, web views, tilemaps and web view traffic need the GUI.
                 Output::WebView(_)
+                | Output::McpActive(_)
                 | Output::LineAvatar(_)
                 | Output::AvatarUpdated(_)
                 | Output::Tilemap { .. }
@@ -323,5 +340,29 @@ impl familiar_agent::World for Session {
 
     fn agent_heard(&self, mark: u64) -> familiar_engine::AgentHeard {
         self.engine.agent_heard(mark)
+    }
+
+    fn world_name(&self) -> String {
+        self.engine.world().name.clone()
+    }
+
+    fn agent_policy(&self) -> familiar_agent::AgentPolicy {
+        familiar_agent::AgentPolicy::from_settings(self.engine.settings(), Some(self.engine.agent_read_only()))
+    }
+
+    fn session_info(&self) -> serde_json::Value {
+        self.engine.agent_session_info()
+    }
+
+    fn map_info(&self, query: Option<&str>, destination: Option<&str>) -> serde_json::Value {
+        self.engine.agent_map_info(query, destination)
+    }
+
+    fn stats_info(&self) -> serde_json::Value {
+        self.engine.agent_stats_info()
+    }
+
+    fn variables_info(&self) -> serde_json::Value {
+        self.engine.agent_variables_info()
     }
 }

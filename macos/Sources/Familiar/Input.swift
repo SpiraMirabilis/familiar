@@ -229,6 +229,9 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     var onKey: ((NSEvent) -> Bool)?
     /// Page Up (true) or Page Down, for scrolling the output.
     var onPage: ((Bool) -> Void)?
+    var onChanged: ((String) -> Void)?
+    var onComplete: ((String) -> [String])?
+    private var tabCycle: (matches: [String], index: Int)?
 
     var font: NSFont {
         didSet {
@@ -365,9 +368,11 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             if !updating {
                 history.reset()
                 recalled = false
+                tabCycle = nil
             }
             resize()
             updateGhost()
+            onChanged?(newValue)
         }
     }
 
@@ -408,6 +413,45 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         return true
     }
 
+    private func completeWord() -> Bool {
+        let sel = textView.selectedRange()
+        guard sel.length == 0 else { return false }
+        let ns = textView.string as NSString
+        guard sel.location <= ns.length else { return false }
+        let before = ns.substring(to: sel.location)
+        var startIdx = before.endIndex
+        while startIdx > before.startIndex {
+            let prev = before.index(before: startIdx)
+            let c = before[prev]
+            if c.isLetter || c.isNumber || c == "_" || c == "-" || c == "'" || c == "/" {
+                startIdx = prev
+            } else {
+                break
+            }
+        }
+        let word = String(before[startIdx...])
+        guard !word.isEmpty else { return false }
+        let replacement: String
+        if var cycle = tabCycle, !cycle.matches.isEmpty, cycle.matches[cycle.index] == word {
+            cycle.index = (cycle.index + 1) % cycle.matches.count
+            tabCycle = cycle
+            replacement = cycle.matches[cycle.index]
+        } else {
+            guard let matches = onComplete?(word), !matches.isEmpty else { return false }
+            tabCycle = (matches, 0)
+            replacement = matches[0]
+        }
+        let wordNSLen = (word as NSString).length
+        let replaceRange = NSRange(location: sel.location - wordNSLen, length: wordNSLen)
+        updating = true
+        textView.insertText(replacement, replacementRange: replaceRange)
+        updating = false
+        resize()
+        updateGhost()
+        onChanged?(textView.string)
+        return true
+    }
+
     /// Types text at the cursor (the user started typing with the output focused).
     func insert(_ text: String) {
         focus()
@@ -432,9 +476,11 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         if !updating {
             history.reset()
             recalled = false
+            tabCycle = nil
         }
         resize()
         updateGhost()
+        onChanged?(textView.string)
     }
 
     func textViewDidChangeSelection(_ notification: Notification) {
@@ -452,12 +498,22 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         onSubmit?(secret, true)
     }
 
+    private static func looksLikeLogin(_ text: String) -> Bool {
+        guard !text.contains("\n") else { return false }
+        let words = text.split(whereSeparator: \.isWhitespace)
+        guard words.count >= 3 else { return false }
+        let verb = words[0].lowercased()
+        return verb.count >= 2 && ("connect".hasPrefix(verb) || "create".hasPrefix(verb))
+    }
+
     private func submit() {
         let entered = textView.string
         text = ""
-        history.push(entered)
-        if _historyCompletion, let world = historyWorld {
-            Core.send("history.save", ["world": .of(world), "entries": .array(history.all.map { .string($0) })])
+        if !Self.looksLikeLogin(entered) {
+            history.push(entered)
+            if _historyCompletion, let world = historyWorld {
+                Core.send("history.save", ["world": .of(world), "entries": .array(history.all.map { .string($0) })])
+            }
         }
         onSubmit?(entered, false)
     }
@@ -485,7 +541,7 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
             submit()
             return true
         case kVK_Tab where !shift && !control && !flags.contains(.option):
-            return acceptHistorySuggestion()
+            return acceptHistorySuggestion() || completeWord()
         case kVK_UpArrow where control || cursorLine.0 == 0:
             let next = _historyCompletion ? history.olderMatching(current: textView.string) : history.older(current: textView.string)
             if let older = next { setRecalledText(older, browsing: history.isBrowsing) }

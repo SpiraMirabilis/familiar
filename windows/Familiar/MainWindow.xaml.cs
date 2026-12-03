@@ -206,12 +206,32 @@ public sealed partial class MainWindow : Window
         Title = Showing is { } view ? $"{view.Session.Title} – Familiar" : "Familiar";
     }
 
-    private void CloseTab(TabViewItem tab)
+    private async void CloseTab(TabViewItem tab)
     {
         if (tab.Content is SessionView view)
         {
             // Its editors couldn't send their text once it has closed.
             if (view.ShowUnsentEditors()) return;
+            if (view.Session.IsConnected)
+            {
+                var confirm = new ContentDialog
+                {
+                    XamlRoot = Content.XamlRoot,
+                    Title = $"Close {view.Session.Title}?",
+                    Content = new TextBlock { Text = "This tab is still connected to the server.", TextWrapping = TextWrapping.Wrap },
+                    PrimaryButtonText = "Disconnect & Close",
+                    CloseButtonText = "Cancel",
+                    DefaultButton = ContentDialogButton.Close,
+                };
+                try
+                {
+                    if (await confirm.ShowAsync() != ContentDialogResult.Primary) return;
+                }
+                catch (Exception)
+                {
+                    return;
+                }
+            }
             // Its puppets' tabs go with it.
             foreach (var puppet in Tabs.TabItems.OfType<TabViewItem>().Where(t => ReferenceEquals(t.Tag, view)).ToList()) Tabs.TabItems.Remove(puppet);
             view.Shut();
@@ -304,6 +324,12 @@ public sealed partial class MainWindow : Window
             case "new-world": await WorldDialog.Edit(Root.XamlRoot, NewWorld(), isNew: true); break;
             case "edit-world": await EditWorld(session); break;
             case "reconnect": session?.Connect(); break;
+            case "reconnect-all":
+                foreach (var v in Views)
+                {
+                    if (!v.Session.IsConnected) v.Session.Connect();
+                }
+                break;
             case "disconnect": session?.Disconnect(); break;
             case "close-tab":
                 if (Tabs.SelectedItem is TabViewItem tab) CloseTab(tab);
@@ -317,6 +343,16 @@ public sealed partial class MainWindow : Window
             case "find-next": ShownOutput?.FindAgain(1); break;
             case "find-previous": ShownOutput?.FindAgain(-1); break;
             case "clear": session?.Output.Clear(); break;
+            case "toggle-timestamps":
+                AppState.Update(cfg =>
+                {
+                    var s = cfg["settings"] as JsonObject ?? (JsonObject)(cfg["settings"] = new JsonObject());
+                    s["show_timestamps"] = !s.Bool("show_timestamps");
+                });
+                break;
+            case "zoom-in": AppState.AdjustZoom(1); break;
+            case "zoom-out": AppState.AdjustZoom(-1); break;
+            case "zoom-reset": AppState.ResetZoom(); break;
             case "toggle-log": session?.ToggleLog(); break;
             case "open-logs": OpenFolder(AppState.Start.Str("log_dir")); break;
             case "toggle-sidebar": view?.ToggleDock(); break;

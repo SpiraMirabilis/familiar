@@ -1175,3 +1175,364 @@ fn stat_panes_go_when_reconnecting() {
     let (_events, out) = e.connect();
     assert!(out.contains(&Output::Stats { pane: "Vitals".into(), data: None }), "{out:?}");
 }
+
+#[test]
+fn macro_expands_variables() {
+    let mut world = Rules::default();
+    world.variables.insert("target".into(), "orc".into());
+    world.macros.push(Macro { key: "F5".into(), command: "kill %target%".into(), insert: false });
+    let (mut e, mut rx) = engine(&config(Rules::default(), world, Rules::default()));
+    let chord = KeyChord::parse("F5").unwrap();
+    let out = e.run_macro(&chord).unwrap();
+    assert!(out.iter().any(|o| matches!(o, Output::Sent(s) if s == "kill orc")), "{out:?}");
+    assert!(matches!(rx.try_recv(), Ok(SessionCommand::SendLine(s)) if s == "kill orc"));
+}
+
+#[test]
+fn bouncer_backlog_suppresses_live_side_effects() {
+    let mut world = Rules::default();
+    world.triggers.push(Trigger {
+        matcher: Pattern { pattern: "attack".into(), ..Pattern::default() },
+        send: "flee".into(),
+        sound: "alarm.wav".into(),
+        notify: true,
+        speak: "danger".into(),
+        highlight: Some(Highlight { bold: true, ..Highlight::default() }),
+        ..Trigger::default()
+    });
+    let (mut e, mut rx) = engine(&config(Rules::default(), world, Rules::default()));
+    e.handle_event(SessionEvent::Backlog(true));
+    let out = e.handle_event(SessionEvent::Line("The orc attacks!\x07".into()));
+    // Visual highlight and display still work, but live side effects do not fire.
+    assert!(out.iter().any(|o| matches!(o, Output::Line { line, .. } if line.spans.iter().any(|s| s.style.bold))), "{out:?}");
+    assert!(!out.iter().any(|o| matches!(o, Output::Sent(_) | Output::PlaySound(_) | Output::Notify { .. } | Output::Speak(_) | Output::Bell | Output::Activity { .. })), "{out:?}");
+    assert!(rx.try_recv().is_err());
+
+    // GMCP during backlog is also suppressed.
+    let gmcp_out = e.handle_event(SessionEvent::Gmcp {
+        package: "Client.Media.Play".into(),
+        data: r#"{"name":"boom.wav","url":"https://example.com/"}"#.into(),
+    });
+    assert!(gmcp_out.is_empty(), "{gmcp_out:?}");
+
+    // Once backlog finishes, live triggers fire normally.
+    e.handle_event(SessionEvent::Backlog(false));
+    let live = e.handle_event(SessionEvent::Line("The orc attacks!".into()));
+    assert!(live.iter().any(|o| matches!(o, Output::Sent(s) if s == "flee")), "{live:?}");
+    assert!(live.iter().any(|o| matches!(o, Output::Notify { .. })), "{live:?}");
+}
+
+#[test]
+fn reconnect_command_respects_bouncer_and_always_modes() {
+    let addr = "127.0.0.1:7777".parse().unwrap();
+
+    // Default Bouncer mode: skipped on direct connect, sent when bouncer resumes a live session.
+    let mut cfg = config(Rules::default(), Rules::default(), Rules::default());
+    cfg.worlds[0].reconnect_command = "@mcp-init".into();
+    cfg.worlds[0].reconnect_command_mode = familiar_config::ReconnectCommandMode::Bouncer;
+    let (mut e, mut rx) = engine(&cfg);
+    e.handle_event(SessionEvent::Connected { addr });
+    assert!(rx.try_recv().is_err(), "bouncer-only reconnect command should not run on direct connect");
+
+    e.handle_event(SessionEvent::BouncerResumed);
+    e.handle_event(SessionEvent::Connected { addr });
+    assert!(matches!(rx.try_recv(), Ok(SessionCommand::SendLine(s)) if s == "@mcp-init"));
+
+    // Always mode: runs on direct connect too.
+    cfg.worlds[0].reconnect_command_mode = familiar_config::ReconnectCommandMode::Always;
+    let (mut e, mut rx) = engine(&cfg);
+    e.handle_event(SessionEvent::Connected { addr });
+    assert!(matches!(rx.try_recv(), Ok(SessionCommand::SendLine(s)) if s == "@mcp-init"));
+}
+
+#[test]
+fn auto_reconnect_schedules_backoff_and_cancels_on_user_disconnect() {
+    let mut cfg = config(Rules::default(), Rules::default(), Rules::default());
+    cfg.settings.auto_reconnect = true;
+    let (mut e, _rx) = engine(&cfg);
+
+    // Unexpected drop schedules a reconnect deadline.
+    let out = e.handle_event(SessionEvent::Disconnected { error: Some("connection reset".into()) });
+    assert!(out.iter().any(|o| matches!(o, Output::Notice(n) if n.contains("Reconnecting in"))), "{out:?}");
+    let deadline = e.next_deadline().expect("auto-reconnect deadline should be scheduled");
+    let tick_out = e.tick(deadline + Duration::from_millis(1));
+    assert!(tick_out.contains(&Output::Reconnect), "{tick_out:?}");
+
+    // User-initiated disconnect does NOT auto-reconnect.
+    e.disconnect();
+    let out = e.handle_event(SessionEvent::Disconnected { error: Some("closed".into()) });
+    assert!(!out.iter().any(|o| matches!(o, Output::Notice(n) if n.contains("Reconnecting in"))), "{out:?}");
+    assert!(e.next_deadline().is_none());
+}
+
+#[test]
+fn mccp_failure_sets_fallback_and_room_wrongdir_clears_last_move() {
+    let (mut e, _rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+
+    // Room.WrongDir clears last_move so a subsequent Room.Info doesn't link the failed exit.
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":1,"name":"Square","area":"Town"}"#.into() });
+    e.submit("north", false);
+    e.handle_event(SessionEvent::Gmcp { package: "Room.WrongDir".into(), data: r#""north""#.into() });
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Teleported","area":"Town"}"#.into() });
+    let square = e.map.find_by_server_id("1").and_then(|id| e.map.room(id)).unwrap();
+    assert!(square.exit("north").is_none());
+
+    // /telnet toggles telnet negotiation debug output.
+    let out = e.submit("/telnet", false);
+    assert!(out.iter().any(|o| matches!(o, Output::Notice(n) if n.contains("shown"))));
+    let out = e.handle_event(SessionEvent::TelnetOption { option: familiar_net::opt::GMCP, local: false, enabled: true });
+    assert!(out.iter().any(|o| matches!(o, Output::Notice(n) if n.contains("server WILL GMCP"))), "{out:?}");
+
+    // MCCP decompression failure notes that the next reconnect disables MCCP.
+    let out = e.handle_event(SessionEvent::Disconnected { error: Some("MCCP decompression failed: corrupt".into()) });
+    assert!(out.iter().any(|o| matches!(o, Output::Notice(n) if n.contains("without MCCP"))), "{out:?}");
+}
+
+#[test]
+fn speedwalk_waits_for_room_info_aborts_on_wrongdir_and_stops() {
+    let (mut e, mut rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":1,"name":"Start","area":"Town","exits":{"n":2}}"#.into() });
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Mid","area":"Town","exits":{"s":1,"e":3}}"#.into() });
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":3,"name":"End","area":"Town","exits":{"w":2}}"#.into() });
+    // Return to Start.
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":1,"name":"Start","area":"Town","exits":{"n":2}}"#.into() });
+    sent(&mut rx);
+
+    // Start walk from Start -> End: only step 1 ("n") should be sent immediately.
+    e.submit("/map go End", false);
+    assert_eq!(sent(&mut rx), ["n"]);
+
+    // Arriving at Mid sends step 2 ("e").
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Mid","area":"Town","exits":{"s":1,"e":3}}"#.into() });
+    assert_eq!(sent(&mut rx), ["e"]);
+
+    // Start another walk from Mid -> Start? Actually build a 2-step walk from End -> Start and abort via Room.WrongDir.
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":3,"name":"End","area":"Town","exits":{"w":2}}"#.into() });
+    e.submit("/map go Start", false);
+    assert_eq!(sent(&mut rx), ["w"]);
+    let out = e.handle_event(SessionEvent::Gmcp { package: "Room.WrongDir".into(), data: r#""w""#.into() });
+    assert!(notices(&out).iter().any(|n| n.contains("Walk stopped")), "{out:?}");
+    // Subsequent Room.Info should NOT send step 2.
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Mid","area":"Town"}"#.into() });
+    assert!(sent(&mut rx).is_empty());
+
+    // /stop cancels an in-progress queued walk.
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":3,"name":"End","area":"Town","exits":{"w":2}}"#.into() });
+    e.submit("/map go Start", false);
+    assert_eq!(sent(&mut rx), ["w"]);
+    let out = e.submit("/stop", false);
+    assert!(notices(&out).iter().any(|n| n.contains("cancelled 1")), "{out:?}");
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Mid","area":"Town"}"#.into() });
+    assert!(sent(&mut rx).is_empty());
+}
+
+#[test]
+fn typed_login_bypasses_echo_sent_and_script_on_send() {
+    let (mut e, mut rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    e.submit("/@ mu.on('send', (s) => { mu.echo('LEAKED:' + s); return s; })", false);
+    let out = e.submit("connect alice hunter2", false);
+    assert_eq!(sent(&mut rx), ["connect alice hunter2"]);
+    assert!(!out.iter().any(|o| matches!(o, Output::Sent(_) | Output::Echo(_))), "{out:?}");
+    assert!(main_lines(&out).is_empty(), "on_send hook must not see typed logins: {out:?}");
+}
+
+#[test]
+fn slash_commands_status_raw_sendfile_encoding_log_and_rule_toggles() {
+    let mut world = Rules::default();
+    world.aliases.push(Alias { matcher: pattern("hi"), replacement: "say hello".into(), ..Alias::default() });
+    world.triggers.push(Trigger {
+        name: "greet".into(),
+        group: "social".into(),
+        matcher: pattern("hello"),
+        send: "wave".into(),
+        ..Trigger::default()
+    });
+    let (mut e, mut rx) = engine(&config(Rules::default(), world, Rules::default()));
+
+    // /status reports session info.
+    let status = e.submit("/status", false);
+    assert!(notices(&status).iter().any(|n| n.contains("World:") && n.contains("Encoding:")), "{status:?}");
+
+    // /raw bypasses aliases.
+    e.submit("/raw hi", false);
+    assert_eq!(sent(&mut rx), ["hi"]);
+
+    // /aliases off & on.
+    e.submit("/aliases off", false);
+    e.submit("hi", false);
+    assert_eq!(sent(&mut rx), ["hi"]);
+    e.submit("/aliases on", false);
+    e.submit("hi", false);
+    assert_eq!(sent(&mut rx), ["say hello"]);
+
+    // /triggers groups / disable / enable / off / on.
+    assert!(notices(&e.submit("/triggers groups", false)).iter().any(|n| n.contains("social")));
+    e.submit("/triggers disable social", false);
+    e.handle_event(SessionEvent::Line("hello".into()));
+    assert!(sent(&mut rx).is_empty());
+    e.submit("/triggers enable social", false);
+    e.handle_event(SessionEvent::Line("hello".into()));
+    assert_eq!(sent(&mut rx), ["wave"]);
+    e.submit("/triggers off", false);
+    e.handle_event(SessionEvent::Line("hello".into()));
+    assert!(sent(&mut rx).is_empty());
+    e.submit("/triggers on", false);
+
+    // /encoding switches encoding and sends SetEncoding command.
+    let enc = e.submit("/encoding cp1252", false);
+    assert!(notices(&enc).iter().any(|n| n.contains("Windows-1252")), "{enc:?}");
+    assert!(matches!(rx.try_recv(), Ok(SessionCommand::SetEncoding(familiar_net::Encoding::Windows1252))));
+
+    // /log start, status, pause, note, resume, stop.
+    let dir = tempfile::tempdir().unwrap();
+    let log_path = dir.path().join("session.log");
+    e.submit(&format!("/log {}", log_path.display()), false);
+    assert!(notices(&e.submit("/log status", false)).iter().any(|n| n.contains("Logging to")));
+    e.submit("/log pause", false);
+    e.handle_event(SessionEvent::Line("paused line".into()));
+    e.submit("/log resume", false);
+    e.submit("/log note checkpoint", false);
+    e.handle_event(SessionEvent::Line("logged line".into()));
+    e.submit("/log", false);
+    let logged = std::fs::read_to_string(&log_path).unwrap();
+    assert!(!logged.contains("paused line"));
+    assert!(logged.contains("checkpoint"));
+    assert!(logged.contains("logged line"));
+
+    // /sendfile sends lines from a file, paced through the send queue.
+    let cmd_file = dir.path().join("cmds.txt");
+    std::fs::write(&cmd_file, "look\nscore\n").unwrap();
+    e.submit(&format!("/sendfile {}", cmd_file.display()), false);
+    assert_eq!(sent(&mut rx), ["look"]);
+    e.tick(Instant::now() + Duration::from_millis(100));
+    assert_eq!(sent(&mut rx), ["score"]);
+}
+
+#[test]
+fn map_editing_commands_and_undo_redo() {
+    let (mut e, _rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    e.submit("/map addroom Hall", false);
+    let hall = e.current_room().unwrap();
+    e.submit("/map addroom Vault", false);
+    let vault = e.current_room().unwrap();
+    e.submit("/map here Hall", false);
+
+    // Link, weight, door, lock, unlock, note, tag, color, avoid, find, undo, redo, export.
+    e.submit(&format!("/map link e #{vault}"), false);
+    assert_eq!(e.map.room(hall).unwrap().exit("e").and_then(|x| x.to), Some(vault));
+    e.submit("/map weight e 5", false);
+    assert_eq!(e.map.room(hall).unwrap().exit("e").unwrap().weight, 5);
+    e.submit("/map door e open oak door", false);
+    assert_eq!(e.map.room(hall).unwrap().exit("e").unwrap().door_cmd.as_deref(), Some("open oak door"));
+    e.submit("/map lock e", false);
+    assert!(e.map.room(hall).unwrap().exit("e").unwrap().locked);
+    e.submit("/map unlock e", false);
+    assert!(!e.map.room(hall).unwrap().exit("e").unwrap().locked);
+
+    e.submit("/map note Secret passage behind tapestry", false);
+    e.submit("/map tag safe", false);
+    e.submit("/map color #336699", false);
+    e.submit("/map avoid on", false);
+    assert!(e.map.room(hall).unwrap().avoid);
+    assert!(notices(&e.submit("/map find safe", false)).iter().any(|n| n.contains("Hall")));
+
+    // Undo/redo restores avoid flag.
+    e.submit("/map undo", false);
+    assert!(!e.map.room(hall).unwrap().avoid);
+    e.submit("/map redo", false);
+    assert!(e.map.room(hall).unwrap().avoid);
+
+    // Unlink and export.
+    e.submit("/map unlink e", false);
+    assert!(e.map.room(hall).unwrap().exit("e").is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let export_path = dir.path().join("map.json");
+    e.submit(&format!("/map export {}", export_path.display()), false);
+    let exported = std::fs::read_to_string(&export_path).unwrap();
+    assert!(exported.contains("Secret passage behind tapestry"));
+}
+
+#[test]
+fn trigger_set_var_one_shot_cooldown_prompt_only_and_safe_commands() {
+    let mut world = Rules::default();
+    let mut set_var = BTreeMap::new();
+    set_var.insert("hp".into(), "$1".into());
+    world.triggers.push(Trigger {
+        matcher: Pattern { pattern: r"^HP: (\d+)".into(), regex: true, ..Pattern::default() },
+        set_var,
+        prompt_only: true,
+        ..Trigger::default()
+    });
+    world.triggers.push(Trigger {
+        matcher: pattern("boss spawns"),
+        send: "/echo Boss is up!".into(),
+        one_shot: true,
+        ..Trigger::default()
+    });
+    world.triggers.push(Trigger {
+        matcher: pattern("tick"),
+        send: "pong".into(),
+        cooldown_ms: 60_000,
+        ..Trigger::default()
+    });
+    world.triggers.push(Trigger {
+        matcher: Pattern { pattern: r"^SAY (.*)".into(), regex: true, ..Pattern::default() },
+        send: "/script eval $1".into(),
+        ..Trigger::default()
+    });
+    world.triggers.push(Trigger {
+        matcher: Pattern { pattern: r"^LATER (.*)".into(), regex: true, ..Pattern::default() },
+        send: "/delay 1s $1".into(),
+        ..Trigger::default()
+    });
+    let (mut e, mut rx) = engine(&config(Rules::default(), world, Rules::default()));
+
+    // prompt_only ignores normal lines, matches prompts, and sets %hp%.
+    e.handle_event(SessionEvent::Line("HP: 99".into()));
+    assert_eq!(e.variable("hp"), None);
+    e.handle_event(SessionEvent::Prompt("HP: 42> ".into()));
+    assert_eq!(e.variable("hp").as_deref(), Some("42"));
+
+    // one_shot fires once and safe /echo client command executes locally (not sent to server).
+    let first = e.handle_event(SessionEvent::Line("boss spawns".into()));
+    assert!(notices(&first).contains(&"Boss is up!"), "{first:?}");
+    assert!(sent(&mut rx).is_empty());
+    let second = e.handle_event(SessionEvent::Line("boss spawns".into()));
+    assert!(!notices(&second).contains(&"Boss is up!"));
+
+    // cooldown_ms suppresses rapid repeats.
+    e.handle_event(SessionEvent::Line("tick".into()));
+    e.handle_event(SessionEvent::Line("tick".into()));
+    assert_eq!(sent(&mut rx), ["pong"]);
+
+    // Unsafe /script command from trigger send is NOT executed as a client command.
+    e.handle_event(SessionEvent::Line("SAY mu.setVar('pwned', '1')".into()));
+    assert_eq!(e.variable("pwned"), None);
+
+    // Trigger-scheduled /delay cannot execute /script injected through $1 either.
+    e.handle_event(SessionEvent::Line("LATER /script eval mu.setVar('delayed_pwn', '1')".into()));
+    e.tick(Instant::now() + Duration::from_secs(2));
+    assert_eq!(e.variable("delayed_pwn"), None);
+}
+
+#[test]
+fn mcp_active_event_and_timestamps_command() {
+    let mut cfg = config(Rules::default(), Rules::default(), Rules::default());
+    cfg.worlds[0].mcp = true;
+    let (mut e, mut rx) = engine(&cfg);
+    // MCP handshake becomes active once the server authenticates with the negotiated key,
+    // and disconnect emits Output::McpActive(false).
+    let init = e.handle_event(SessionEvent::Line("#$#mcp version: 2.1 to: 2.1".into()));
+    assert!(!init.contains(&Output::McpActive(true)), "{init:?}");
+    let key = sent(&mut rx)[0].split_whitespace().nth(2).unwrap().to_string();
+    let out = e.handle_event(SessionEvent::Line(format!("#$#mcp-negotiate-end {key}")));
+    assert!(out.contains(&Output::McpActive(true)), "{out:?}");
+    let dropped = e.handle_event(SessionEvent::Disconnected { error: None });
+    assert!(dropped.contains(&Output::McpActive(false)), "{dropped:?}");
+
+    // /timestamps toggles show_timestamps and emits SettingsChanged.
+    let on = e.submit("/timestamps on", false);
+    assert!(on.iter().any(|o| matches!(o, Output::SettingsChanged(s) if s.show_timestamps)), "{on:?}");
+    let off = e.submit("/timestamps", false);
+    assert!(off.iter().any(|o| matches!(o, Output::SettingsChanged(s) if !s.show_timestamps)), "{off:?}");
+}

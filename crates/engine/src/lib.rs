@@ -17,8 +17,8 @@ pub mod script;
 pub mod stats;
 pub mod tilemap;
 
-pub use engine::{AGENT_COMMAND, AgentHeard, Avatar, COMMANDS, EditRequest, Engine, Output, Status, Target, WebViewCommand, WebViewOpen};
-pub use history::History;
+pub use engine::{AGENT_COMMAND, AgentHeard, Avatar, COMMANDS, EditRequest, Engine, Output, Status, Target, WebViewCommand, WebViewOpen, search_lines, timestamp_rfc3339};
+pub use history::{History, looks_like_login};
 pub use keys::KeyChord;
 pub use keymap::Keymap;
 pub use log::Logger;

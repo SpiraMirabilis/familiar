@@ -43,7 +43,8 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
         50.0,
         settings.prompt_timeout_ms as f64,
     );
-    let spellcheck = switch("Check spelling", "Underline misspellings in the input. Applies to tabs opened from now on.", settings.spellcheck);
+    let spellcheck = switch("Check spelling", "Underline misspellings in the input", settings.spellcheck);
+    let show_timestamps = switch("Show line timestamps", "Prefix each displayed line with [HH:MM:SS]", settings.show_timestamps);
     let history = spin("Input history", "Commands remembered per tab. Applies to tabs opened from now on.", 10.0, 100_000.0, 100.0, settings.input_history_size as f64);
     let history_completion = switch(
         "History completion",
@@ -52,9 +53,22 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
     );
     let speak = switch("Speak output", "Read every line that arrives aloud", settings.speak_output);
     let timestamps = switch("Timestamps in logs", "Start each logged line with the time", settings.log_timestamps);
+    let auto_reconnect = switch(
+        "Auto-reconnect",
+        "Reconnect automatically with backoff when a connection drops unexpectedly",
+        settings.auto_reconnect,
+    );
+    let keepalive = spin(
+        "Keepalive (seconds)",
+        "Send a keepalive after this much silence (0 disables)",
+        0.0,
+        3600.0,
+        15.0,
+        settings.keepalive_secs as f64,
+    );
 
     let appearance = adw::PreferencesGroup::builder().title("Output").build();
-    for row in [font.row.upcast_ref::<gtk::Widget>(), local_echo.upcast_ref(), inline_images.upcast_ref(), scrollback.upcast_ref(), prompt_timeout.upcast_ref()] {
+    for row in [font.row.upcast_ref::<gtk::Widget>(), local_echo.upcast_ref(), show_timestamps.upcast_ref(), inline_images.upcast_ref(), scrollback.upcast_ref(), prompt_timeout.upcast_ref()] {
         appearance.add(row);
     }
     let input = adw::PreferencesGroup::builder().title("Input").build();
@@ -63,6 +77,9 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
     }
     input.add(&history);
     input.add(&history_completion);
+    let connection = adw::PreferencesGroup::builder().title("Connection").build();
+    connection.add(&auto_reconnect);
+    connection.add(&keepalive);
     let other = adw::PreferencesGroup::builder().title("Speech and Logs").build();
     other.add(&speak);
     other.add(&timestamps);
@@ -70,6 +87,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
     let general = adw::PreferencesPage::builder().name("general").title("General").icon_name("preferences-system-symbolic").build();
     general.add(&appearance);
     general.add(&input);
+    general.add(&connection);
     general.add(&other);
     let dialog = adw::PreferencesDialog::builder().title("Preferences").content_width(560).content_height(680).build();
     dialog.add(&general);
@@ -82,9 +100,10 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
         let dialog = dialog.downgrade();
         // Weak references to the rows: their handlers hold this, so holding them back would
         // keep every row alive after the dialog had gone.
-        let (font, local_echo, inline_images, scrollback, prompt_timeout, spellcheck, history, history_completion, speak, timestamps) = (
+        let (font, local_echo, show_timestamps, inline_images, scrollback, prompt_timeout, spellcheck, history, history_completion, speak, timestamps, auto_reconnect, keepalive) = (
             Rc::downgrade(&font),
             local_echo.downgrade(),
+            show_timestamps.downgrade(),
             inline_images.downgrade(),
             scrollback.downgrade(),
             prompt_timeout.downgrade(),
@@ -93,16 +112,24 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
             history_completion.downgrade(),
             speak.downgrade(),
             timestamps.downgrade(),
+            auto_reconnect.downgrade(),
+            keepalive.downgrade(),
         );
         Rc::new(move || {
-            let (Some(font), Some(local_echo), Some(inline_images), Some(scrollback), Some(prompt_timeout)) =
-                (font.upgrade(), local_echo.upgrade(), inline_images.upgrade(), scrollback.upgrade(), prompt_timeout.upgrade())
+            let (Some(font), Some(local_echo), Some(show_timestamps), Some(inline_images), Some(scrollback), Some(prompt_timeout)) =
+                (font.upgrade(), local_echo.upgrade(), show_timestamps.upgrade(), inline_images.upgrade(), scrollback.upgrade(), prompt_timeout.upgrade())
             else {
                 return;
             };
-            let (Some(spellcheck), Some(history), Some(history_completion), Some(speak), Some(timestamps)) =
-                (spellcheck.upgrade(), history.upgrade(), history_completion.upgrade(), speak.upgrade(), timestamps.upgrade())
-            else {
+            let (Some(spellcheck), Some(history), Some(history_completion), Some(speak), Some(timestamps), Some(auto_reconnect), Some(keepalive)) = (
+                spellcheck.upgrade(),
+                history.upgrade(),
+                history_completion.upgrade(),
+                speak.upgrade(),
+                timestamps.upgrade(),
+                auto_reconnect.upgrade(),
+                keepalive.upgrade(),
+            ) else {
                 return;
             };
             let chosen = font.font();
@@ -112,7 +139,10 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
                 local_echo: local_echo.is_active(),
                 input_history_size: history.value() as usize,
                 log_timestamps: timestamps.is_active(),
+                show_timestamps: show_timestamps.is_active(),
                 prompt_timeout_ms: prompt_timeout.value() as u64,
+                keepalive_secs: keepalive.value() as u64,
+                auto_reconnect: auto_reconnect.is_active(),
                 inline_images: inline_images.is_active(),
                 speak_output: speak.is_active(),
                 spellcheck: spellcheck.is_active(),
@@ -138,11 +168,11 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, page: Option<&s
         let apply = apply.clone();
         font.connect_changed(move || apply());
     }
-    for row in [&local_echo, &inline_images, &spellcheck, &history_completion, &speak, &timestamps] {
+    for row in [&local_echo, &show_timestamps, &inline_images, &spellcheck, &history_completion, &speak, &timestamps, &auto_reconnect] {
         let apply = apply.clone();
         row.connect_active_notify(move |_| apply());
     }
-    for row in [&scrollback, &prompt_timeout, &history] {
+    for row in [&scrollback, &prompt_timeout, &history, &keepalive] {
         let apply = apply.clone();
         row.connect_value_notify(move |_| apply());
     }

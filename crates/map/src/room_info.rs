@@ -23,7 +23,11 @@ pub struct RoomInfo {
     pub exits: Vec<(String, Option<String>)>,
     /// Position in map units.
     pub position: Option<(f64, f64)>,
+    /// Floor / elevation (e.g. IRE's 4th coordinate), when reported.
+    pub z: Option<i32>,
     pub size: Option<(f64, f64)>,
+    /// Terrain / environment name, when reported.
+    pub environment: Option<String>,
 }
 
 fn id_string(v: &Value) -> Option<String> {
@@ -69,11 +73,17 @@ impl RoomInfo {
             (_, Some(c)) => pair(c).map(|(x, y)| (x * GRID_X, y * GRID_Y)).filter(finite),
             _ => None,
         };
+        let z = match obj.get("coords") {
+            Some(Value::String(c)) => c.split(',').nth(3).and_then(|p| p.trim().parse::<i32>().ok()),
+            Some(Value::Object(c)) => c.get("z").and_then(Value::as_i64).and_then(|z| i32::try_from(z).ok()),
+            _ => obj.get("z").and_then(Value::as_i64).and_then(|z| i32::try_from(z).ok()),
+        };
+        let environment = s("environment").or_else(|| s("env"));
         let exits = match obj.get("exits") {
             Some(Value::Object(exits)) => exits.iter().map(|(dir, to)| (dir.clone(), id_string(to))).collect(),
             Some(Value::Array(exits)) => exits.iter().filter_map(Value::as_str).map(|d| (d.to_string(), None)).collect(),
             _ => Vec::new(),
         };
-        Some(Self { id, name: s("name"), area: s("area").or_else(|| s("zone")), exits, position, size })
+        Some(Self { id, name: s("name"), area: s("area").or_else(|| s("zone")), exits, position, z, size, environment })
     }
 }

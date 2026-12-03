@@ -316,16 +316,55 @@ pub struct Buffer {
     /// How many rows everything comes to at a width, so that each frame needn't add them up:
     /// (width, rows). Kept up as lines come and go.
     total: std::cell::Cell<Option<(u16, usize)>>,
+    pub show_timestamps: bool,
 }
 
 impl Buffer {
     pub fn new(max: usize) -> Self {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self { id, next_seq: 0, entries: VecDeque::new(), max: max.max(100), scroll: 0, unseen: 0, width: 80, total: std::cell::Cell::new(None) }
+        Self { id, next_seq: 0, entries: VecDeque::new(), max: max.max(100), scroll: 0, unseen: 0, width: 80, total: std::cell::Cell::new(None), show_timestamps: false }
     }
 
-    pub fn push(&mut self, line: StyledLine, kind: Kind) {
+    pub fn set_max(&mut self, max: usize) {
+        self.max = max.max(100);
+        let mut evicted = false;
+        while self.entries.len() > self.max {
+            self.entries.pop_front();
+            evicted = true;
+        }
+        if evicted {
+            self.total.set(None);
+            if self.scroll > 0 {
+                self.scroll = self.scroll.min(self.total_rows(self.width));
+            }
+        }
+    }
+
+    pub fn push(&mut self, mut line: StyledLine, kind: Kind) {
+        if self.show_timestamps && kind == Kind::Server {
+            let ts = familiar_engine::timestamp_rfc3339();
+            if let Some(hms) = ts.get(11..19) {
+                let prefix = format!("[{hms}] ");
+                let shift = prefix.len();
+                let mut text = String::with_capacity(shift + line.text.len());
+                text.push_str(&prefix);
+                text.push_str(&line.text);
+                let mut spans = Vec::with_capacity(line.spans.len() + 1);
+                spans.push(familiar_ansi::Span {
+                    start: 0,
+                    end: shift,
+                    style: familiar_ansi::Style { faint: true, ..familiar_ansi::Style::default() },
+                });
+                for mut sp in line.spans {
+                    sp.start += shift;
+                    sp.end += shift;
+                    spans.push(sp);
+                }
+                line.text = text;
+                line.spans = spans;
+            }
+        }
         let mut entry = Entry::new(line, kind);
         entry.seq = self.next_seq;
         self.next_seq += 1;
@@ -357,7 +396,9 @@ impl Buffer {
 
     pub fn notice(&mut self, text: &str) {
         for line in text.lines() {
-            self.push(StyledLine::plain(line), Kind::Notice);
+            let mut styled = StyledLine::plain(line);
+            styled.linkify();
+            self.push(styled, Kind::Notice);
         }
     }
 
@@ -616,6 +657,11 @@ mod tests {
         b.push(StyledLine::plain("Gimli waves."), Kind::Server);
         assert_eq!(b.words_starting("g", 50), ["Gimli", "Gandalf", "Galadriel"]);
         assert_eq!(b.words_starting("gal", 50), ["Galadriel"]);
+
+        b.show_timestamps = true;
+        b.push(StyledLine::plain("stamped"), Kind::Server);
+        let last = b.last_lines(1)[0];
+        assert!(last.starts_with('[') && last.ends_with("] stamped"), "{last}");
     }
 
     #[test]

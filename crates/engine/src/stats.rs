@@ -194,6 +194,10 @@ impl Stats {
         self.panes.get(name)
     }
 
+    pub fn panes(&self) -> &BTreeMap<String, StatPane> {
+        &self.panes
+    }
+
     pub fn clear(&mut self) {
         self.panes.clear();
     }

@@ -161,6 +161,25 @@ pub(crate) fn claim(path: PathBuf, old: PathBuf) -> PathBuf {
     path
 }
 
+/// Creates `path` (and any missing parent directories) and restricts `path` itself to its owner
+/// (`0700`) on Unix. Only call this on Familiar-owned directories, not shared parents like `~`.
+pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(path)?;
+        if let Ok(meta) = std::fs::metadata(path)
+            && meta.is_dir()
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(path)
+}
+
 /// Restricts a file to its owner (`0600`) on Unix, if it isn't already. Errors are ignored: it
 /// is a precaution for files written before they were made private from the start.
 pub fn make_private(path: &Path) {
@@ -198,6 +217,14 @@ fn write_atomic_impl(path: &Path, contents: &[u8], private: bool) -> std::io::Re
     let resolved = std::fs::symlink_metadata(path).ok().filter(|m| m.file_type().is_symlink()).and_then(|_| std::fs::canonicalize(path).ok());
     let path = resolved.as_deref().unwrap_or(path);
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        } else {
+            std::fs::create_dir_all(dir)?;
+        }
+        #[cfg(not(unix))]
         std::fs::create_dir_all(dir)?;
     }
     let mut name = path.file_name().unwrap_or_default().to_os_string();

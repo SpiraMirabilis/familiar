@@ -82,7 +82,7 @@ fn plural(n: usize, what: &str) -> String {
 /// rather than stopping the rest. Files are private to the user, as the config (which holds
 /// logins) and what's written beside it are.
 fn copy_dir(from: &Path, to: &Path, depth: usize, failed: &mut Vec<String>) -> std::io::Result<()> {
-    std::fs::create_dir_all(to)?;
+    paths::ensure_private_dir(to)?;
     for entry in std::fs::read_dir(from)? {
         let entry = entry?;
         let (source, target) = (entry.path(), to.join(entry.file_name()));
@@ -161,8 +161,15 @@ pub struct Settings {
     pub input_history_size: usize,
     /// Prefix each line in log files with the time.
     pub log_timestamps: bool,
+    /// Prefix each displayed output line with a dimmed `[HH:MM:SS]` timestamp.
+    #[serde(skip_serializing_if = "is_false")]
+    pub show_timestamps: bool,
     /// Milliseconds of silence before an unterminated line is shown as a prompt.
     pub prompt_timeout_ms: u64,
+    /// Seconds of silence before sending a keepalive (`IAC NOP` or bouncer ping). 0 disables.
+    pub keepalive_secs: u64,
+    /// Automatically reconnect with exponential backoff when a connection drops unexpectedly.
+    pub auto_reconnect: bool,
     /// Show a thumbnail under lines that link to images. Off by default: fetching an image
     /// someone posted tells that site your IP address.
     pub inline_images: bool,
@@ -193,10 +200,26 @@ pub struct Settings {
     /// ([`Agent::builtin`]). One with a built-in one's name replaces it.
     #[serde(rename = "agent", skip_serializing_if = "Vec::is_empty")]
     pub agents: Vec<Agent>,
+    /// Whether the default `[[settings.agent]]` entry for `agy` (with its startup `initial_input`)
+    /// has already been seeded into `config.toml`. Prevents re-adding it if the user later removes it.
+    #[serde(skip_serializing_if = "is_false")]
+    pub agy_initial_input_seeded: bool,
     /// Terminal client: the agents `/agent` tries, in order, when it isn't given a name. It runs
     /// the first one whose program is installed.
     #[serde(skip_serializing_if = "is_default_agent_order")]
     pub agent_order: Vec<String>,
+    /// Agents: when true, agents can only read output/map/stats/variables and cannot send commands.
+    #[serde(skip_serializing_if = "is_false")]
+    pub agent_read_only: bool,
+    /// Agents: if non-empty, `send_command` only allows commands starting with one of these prefixes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_allowed_commands: Vec<String>,
+    /// Agents: `send_command` rejects commands starting with any of these prefixes.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agent_denied_commands: Vec<String>,
+    /// Agents: maximum MCP tool/command calls per minute per agent session (0 = unlimited).
+    #[serde(skip_serializing_if = "is_default_agent_rate_limit")]
+    pub agent_rate_limit_per_min: u32,
     /// Desktop apps: keyboard shortcuts changed from their defaults, by action ("next-tab"),
     /// as key chords ("Ctrl+Page_Down"). An empty list leaves the action without a key.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
@@ -217,9 +240,18 @@ fn is_default_agent_order(order: &Vec<String>) -> bool {
     *order == default_agent_order()
 }
 
-/// An LLM agent (Claude Code, Codex, ...) the terminal client can run beside a world, with the
+const DEFAULT_AGENT_RATE_LIMIT: u32 = 60;
+
+fn is_default_agent_rate_limit(v: &u32) -> bool {
+    *v == DEFAULT_AGENT_RATE_LIMIT
+}
+
+/// Default startup input sent to `agy` so its lazy-loaded MCP tools finish loading on the first turn.
+pub const DEFAULT_AGY_INITIAL_INPUT: &str = "Loading MCP tools, say anything";
+
+/// An LLM agent (Claude Code, Codex, ...) the client can run beside a world, with the
 /// world's tools served to it over MCP (Model Context Protocol).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agent {
     pub name: String,
     /// The program and its arguments. `{url}` in them is replaced by the address of the MCP
@@ -231,12 +263,25 @@ pub struct Agent {
     /// address, or using `{endpoint}`: the address without the token, for an agent that can
     /// send the token itself as a bearer token, taking it from FAMILIAR_MCP_TOKEN in its
     /// environment.
+    ///
+    /// When overriding a built-in agent in `[[settings.agent]]`, leaving `command` empty keeps the
+    /// built-in command.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub command: Vec<String>,
     /// Files written into the agent's folder before it starts, by path within the folder, with
     /// `{url}` and `{world}` filled in as in `command`. This is for agents that read their MCP
     /// servers from a file in the project rather than from their command line.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub files: std::collections::BTreeMap<String, String>,
+    /// Optional text sent into the agent's terminal right after `/agent` starts it (followed by
+    /// Enter), e.g. to warm up a harness that lazy-loads MCP tools on its first turn.
+    /// Set to `""` in `[[settings.agent]]` to disable a built-in agent's default initial input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_input: Option<String>,
+    /// Milliseconds to wait before sending `initial_input` (defaults to 1500 ms so TUI harnesses
+    /// finish initializing their prompt).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_input_delay_ms: Option<u64>,
 }
 
 /// The file in the agent's folder that the built-in `claude` agent reads its MCP server from.
@@ -259,6 +304,8 @@ impl Agent {
             name: name.into(),
             command: command.iter().map(|s| s.to_string()).collect(),
             files: files.iter().map(|(path, text)| (path.to_string(), text.to_string())).collect(),
+            initial_input: None,
+            initial_input_delay_ms: None,
         };
         vec![
             // Neither puts the address's token on its command line: see `command`.
@@ -331,20 +378,61 @@ impl Agent {
     pub fn files_for(&self, url: &str, world: &str) -> Vec<(String, String)> {
         self.files.iter().map(|(path, text)| (path.clone(), self.fill(text, url, world))).collect()
     }
+
+    /// Initial input to send once the agent starts, with `{world}` filled in, if configured.
+    pub fn initial_input_for(&self, url: &str, world: &str) -> Option<String> {
+        self.initial_input.as_deref().filter(|s| !s.is_empty()).map(|s| self.fill(s, url, world))
+    }
+
+    /// Milliseconds to wait before sending `initial_input`.
+    pub fn initial_input_delay(&self) -> u64 {
+        self.initial_input_delay_ms.unwrap_or(1500)
+    }
 }
 
 impl Settings {
-    /// The agents `/agent` can run: the built-in ones, replaced or joined by the configured
-    /// ones.
+    /// The agents `/agent` can run: the built-in ones, customized or joined by the configured
+    /// ones. Overriding a built-in agent by name preserves its `command`/`files` when left empty.
     pub fn agents(&self) -> Vec<Agent> {
         let mut agents = Agent::builtin();
         for agent in &self.agents {
             match agents.iter_mut().find(|a| a.name.eq_ignore_ascii_case(&agent.name)) {
-                Some(builtin) => *builtin = agent.clone(),
+                Some(builtin) => {
+                    if !agent.command.is_empty() {
+                        builtin.command = agent.command.clone();
+                    }
+                    if !agent.files.is_empty() {
+                        builtin.files = agent.files.clone();
+                    }
+                    if agent.initial_input.is_some() {
+                        builtin.initial_input = agent.initial_input.clone();
+                    }
+                    if agent.initial_input_delay_ms.is_some() {
+                        builtin.initial_input_delay_ms = agent.initial_input_delay_ms;
+                    }
+                }
                 None => agents.push(agent.clone()),
             }
         }
         agents
+    }
+
+    /// Seeds the default `[[settings.agent]]` entry for `agy` (with its startup `initial_input`)
+    /// the first time the user launches `agy` without already having an `agy` entry in their
+    /// config. Returns `true` if `self` changed and should be saved.
+    pub fn seed_agent_defaults(&mut self, agent_name: &str) -> bool {
+        if !agent_name.eq_ignore_ascii_case("agy") || self.agy_initial_input_seeded {
+            return false;
+        }
+        self.agy_initial_input_seeded = true;
+        if !self.agents.iter().any(|a| a.name.eq_ignore_ascii_case("agy")) {
+            self.agents.push(Agent {
+                name: "agy".into(),
+                initial_input: Some(DEFAULT_AGY_INITIAL_INPUT.into()),
+                ..Agent::default()
+            });
+        }
+        true
     }
 }
 
@@ -364,7 +452,10 @@ impl Default for Settings {
             local_echo: true,
             input_history_size: 500,
             log_timestamps: true,
+            show_timestamps: false,
             prompt_timeout_ms: 250,
+            keepalive_secs: 60,
+            auto_reconnect: false,
             inline_images: false,
             speak_output: false,
             spellcheck: true,
@@ -375,7 +466,12 @@ impl Default for Settings {
             editor_in_sidebar: false,
             editor_syntax_hint_shown: false,
             agents: Vec::new(),
+            agy_initial_input_seeded: false,
             agent_order: default_agent_order(),
+            agent_read_only: false,
+            agent_allowed_commands: Vec::new(),
+            agent_denied_commands: Vec::new(),
+            agent_rate_limit_per_min: DEFAULT_AGENT_RATE_LIMIT,
             keys: BTreeMap::new(),
             terminal_keys: BTreeMap::new(),
         }
@@ -407,6 +503,23 @@ impl Bouncer {
     }
 }
 
+/// When to send [`World::reconnect_command`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconnectCommandMode {
+    /// Only when reattaching to an existing session through the bouncer.
+    #[default]
+    Bouncer,
+    /// On every connect/reconnect (direct or through the bouncer).
+    Always,
+}
+
+impl ReconnectCommandMode {
+    fn is_default(&self) -> bool {
+        *self == Self::Bouncer
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct World {
@@ -420,6 +533,21 @@ pub struct World {
     pub encoding: String,
     /// Speak MCP 2.1 if the server offers it (MOOs and MUCKs).
     pub mcp: bool,
+    /// Allow MCCP2 (zlib) compression if the server offers it.
+    #[serde(skip_serializing_if = "is_true")]
+    pub mccp: bool,
+    /// Allow GMCP if the server offers it.
+    #[serde(skip_serializing_if = "is_true")]
+    pub gmcp: bool,
+    /// Prefer IPv4 only when resolving this server's address.
+    #[serde(skip_serializing_if = "is_false")]
+    pub force_ipv4: bool,
+    /// Override global `auto_reconnect` for this world. None uses the global setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_reconnect: Option<bool>,
+    /// Extra GMCP packages advertised in `Core.Supports.Set` (e.g. `"IRE.Rift 1"`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gmcp_supports: Vec<String>,
     /// The language programs from this world are written in, for the code editor:
     /// "moo", "muf", "lua" or any GtkSourceView language id. Empty means MOO.
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -437,6 +565,13 @@ pub struct World {
     /// Connect through the bouncer in the config's `[bouncer]` section instead of directly.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bouncer: bool,
+    /// Command(s) sent after reconnecting — e.g. to ask a MOO to renegotiate MCP when
+    /// reattaching through the bouncer. Supports multiple lines and `/delay`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub reconnect_command: String,
+    /// When to send `reconnect_command`: `"bouncer"` (default) or `"always"`.
+    #[serde(skip_serializing_if = "ReconnectCommandMode::is_default")]
+    pub reconnect_command_mode: ReconnectCommandMode,
     #[serde(skip_serializing_if = "Rules::is_empty")]
     pub rules: Rules,
     #[serde(rename = "character", skip_serializing_if = "Vec::is_empty")]
@@ -453,11 +588,18 @@ impl Default for World {
             verify_certificate: true,
             encoding: "Auto".into(),
             mcp: true,
+            mccp: true,
+            gmcp: true,
+            force_ipv4: false,
+            auto_reconnect: None,
+            gmcp_supports: Vec::new(),
             program_language: String::new(),
             script: String::new(),
             font: String::new(),
             allow_webviews: None,
             bouncer: false,
+            reconnect_command: String::new(),
+            reconnect_command_mode: ReconnectCommandMode::Bouncer,
             rules: Rules::default(),
             characters: Vec::new(),
         }
@@ -490,6 +632,10 @@ pub struct Character {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+fn is_true(b: &bool) -> bool {
+    *b
 }
 
 /// A second character controlled through this one's connection (e.g. a MUCK zombie or a MUSH
@@ -557,10 +703,26 @@ pub fn history_path(world: &str) -> PathBuf {
     world_path("history", world, "world", ".txt")
 }
 
-/// Moves what's kept under a world's name (its map, history, agent folder) when the world is
-/// renamed, unless the new name already has its own. Open sessions should save their map first.
+/// Where a world's persistent script store (`mu.store`) is saved.
+pub fn store_path(world: &str) -> PathBuf {
+    world_path("store", world, "world", ".json")
+}
+
+/// Where the persistent JSONL audit log of agent actions is saved.
+pub fn agent_audit_path() -> PathBuf {
+    data_dir().join("agents").join("audit.jsonl")
+}
+
+/// Moves what's kept under a world's name (its map, history, script store, agent folder) when the
+/// world is renamed, unless the new name already has its own. Open sessions should save their map
+/// first.
 pub fn rename_world_files(from: &str, to: &str) {
-    for (old, new) in [(map_path(from), map_path(to)), (history_path(from), history_path(to)), (agent_dir(from), agent_dir(to))] {
+    for (old, new) in [
+        (map_path(from), map_path(to)),
+        (history_path(from), history_path(to)),
+        (store_path(from), store_path(to)),
+        (agent_dir(from), agent_dir(to)),
+    ] {
         if old != new && old.exists() && !new.exists() {
             let _ = std::fs::rename(old, new);
         }
@@ -795,6 +957,43 @@ mod tests {
         assert_eq!(config.settings, Settings::default());
         assert_eq!(config.worlds[0].port, 4000);
         assert!(config.worlds[0].verify_certificate);
+    }
+
+    #[test]
+    fn agy_initial_input_is_seeded_once_on_first_use() {
+        let mut config = Config::default();
+        // Other agents do not seed agy into config.toml.
+        assert!(!config.settings.seed_agent_defaults("claude"));
+        assert!(config.settings.agents.is_empty());
+        assert!(!config.settings.agy_initial_input_seeded);
+
+        // First agy launch seeds the config entry and persists cleanly to TOML.
+        assert!(config.settings.seed_agent_defaults("agy"));
+        assert!(config.settings.agy_initial_input_seeded);
+        let agy = config.settings.agents().into_iter().find(|a| a.name == "agy").unwrap();
+        assert_eq!(agy.initial_input_for("http://127.0.0.1:1/t/mcp", "W").as_deref(), Some(DEFAULT_AGY_INITIAL_INPUT));
+        let text = toml::to_string_pretty(&config).unwrap();
+        assert!(text.contains("[[settings.agent]]"), "{text}");
+        assert!(text.contains(DEFAULT_AGY_INITIAL_INPUT), "{text}");
+
+        // Removing the [[settings.agent]] block afterwards stays removed.
+        config.settings.agents.clear();
+        assert!(!config.settings.seed_agent_defaults("agy"));
+        let agy = config.settings.agents().into_iter().find(|a| a.name == "agy").unwrap();
+        assert_eq!(agy.initial_input_for("http://127.0.0.1:1/t/mcp", "W"), None);
+
+        // An existing user who already customized agy keeps their custom initial_input.
+        let mut custom: Config = toml::from_str(
+            r#"
+[[settings.agent]]
+name = "agy"
+initial_input = "Custom warmup"
+"#,
+        )
+        .unwrap();
+        assert!(custom.settings.seed_agent_defaults("agy"));
+        let agy = custom.settings.agents().into_iter().find(|a| a.name == "agy").unwrap();
+        assert_eq!(agy.initial_input_for("http://127.0.0.1:1/t/mcp", "W").as_deref(), Some("Custom warmup"));
     }
 
     #[test]

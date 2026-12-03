@@ -242,6 +242,23 @@ internal sealed class WebPane : UserControl
     {
         await view.EnsureCoreWebView2Async();
         var core = view.CoreWebView2;
+        core.Settings.AreDevToolsEnabled = false;
+        core.Settings.IsGeneralAutofillEnabled = false;
+        core.Settings.IsPasswordAutosaveEnabled = false;
+        core.Settings.IsStatusBarEnabled = false;
+        core.NavigationStarting += (_, e) =>
+        {
+            if (string.IsNullOrEmpty(e.Uri) || e.Uri == "about:blank" || e.Uri.StartsWith("data:", StringComparison.OrdinalIgnoreCase)) return;
+            if (!Uri.TryCreate(e.Uri, UriKind.Absolute, out var uri) || uri.Scheme is not ("http" or "https"))
+            {
+                e.Cancel = true;
+            }
+        };
+        core.DownloadStarting += (_, e) =>
+        {
+            e.Cancel = true;
+            e.Handled = true;
+        };
         // A per-pane secret injected only into the top frame prevents untrusted cross-origin
         // iframes from spoofing `window.chrome.webview.postMessage(...)` commands.
         var bridgeToken = Guid.NewGuid().ToString("N");
@@ -256,7 +273,9 @@ internal sealed class WebPane : UserControl
         await core.AddScriptToExecuteOnDocumentCreatedAsync(script);
         core.WebMessageReceived += (_, e) =>
         {
-            if (JsonNode.Parse(e.WebMessageAsJson) is { } message && message.OptStr("_token") == bridgeToken)
+            if (MayUseBridge(allowedUrl, e.Source)
+                && JsonNode.Parse(e.WebMessageAsJson) is { } message
+                && message.OptStr("_token") == bridgeToken)
             {
                 onMessage(message);
             }
@@ -269,6 +288,26 @@ internal sealed class WebPane : UserControl
         };
     }
 
+    private string? allowedUrl;
+
+    private static (string Scheme, string Host, int? Port)? ParseOrigin(string? address)
+    {
+        if (string.IsNullOrEmpty(address) || !Uri.TryCreate(address, UriKind.Absolute, out var uri)) return null;
+        var scheme = uri.Scheme.ToLowerInvariant();
+        if (scheme is not ("http" or "https") || string.IsNullOrEmpty(uri.Host)) return null;
+        return (scheme, uri.Host.ToLowerInvariant(), uri.IsDefaultPort ? null : uri.Port);
+    }
+
+    private static bool MayUseBridge(string? allowed, string? current)
+    {
+        if (allowed is null) return string.IsNullOrEmpty(current) || current == "about:blank";
+        if (ParseOrigin(allowed) is not { } a || ParseOrigin(current) is not { } c) return false;
+        static string Bare(string host) => host.StartsWith("www.", StringComparison.Ordinal) ? host[4..] : host;
+        if (Bare(a.Host) != Bare(c.Host)) return false;
+        if (a.Scheme == c.Scheme) return a.Port == c.Port;
+        return a.Scheme == "http" && c.Scheme == "https";
+    }
+
     public async void Load(JsonNode open)
     {
         try
@@ -279,6 +318,7 @@ internal sealed class WebPane : UserControl
                 && Uri.TryCreate(url, UriKind.Absolute, out var parsed)
                 && parsed.Scheme is "http" or "https")
             {
+                allowedUrl = url;
                 static string CleanHeader(string s) => s.Replace("\r", "").Replace("\n", "");
                 var headers = string.Join(
                     "\r\n",
@@ -290,6 +330,7 @@ internal sealed class WebPane : UserControl
             }
             else if (open.OptStr("source") is { } source)
             {
+                allowedUrl = null;
                 core.NavigateToString(source);
             }
         }
@@ -305,7 +346,8 @@ internal sealed class WebPane : UserControl
         try
         {
             await ready;
-            await view.CoreWebView2.ExecuteScriptAsync($"window.mu && window.mu._dispatch({message.ToJsonString()});");
+            if (view.CoreWebView2 is not { } core || !MayUseBridge(allowedUrl, core.Source)) return;
+            await core.ExecuteScriptAsync($"window.mu && window.mu._dispatch({message.ToJsonString()});");
         }
         catch (Exception)
         {

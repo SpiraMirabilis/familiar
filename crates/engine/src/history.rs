@@ -54,11 +54,12 @@ impl History {
         self.cursor.is_some()
     }
 
-    /// Records a sent line. Blank lines and repeats of the last entry are skipped.
+    /// Records a sent line. Blank lines, typed logins with passwords, and repeats of the last
+    /// entry are skipped.
     pub fn push(&mut self, line: &str) {
         self.cursor = None;
         self.draft.clear();
-        if line.trim().is_empty() || self.entries.last().is_some_and(|l| l == line) {
+        if line.trim().is_empty() || looks_like_login(line) || self.entries.last().is_some_and(|l| l == line) {
             return;
         }
         self.entries.push(line.to_string());
@@ -148,6 +149,16 @@ impl History {
     pub fn reset(&mut self) {
         self.cursor = None;
     }
+}
+
+/// Whether a typed line is a MOO/MUSH-style login with a password: `connect <name> <password>`
+/// or `create <name> <password>`, or a short form of either.
+pub fn looks_like_login(text: &str) -> bool {
+    let mut words = text.split_whitespace();
+    let Some(verb) = words.next() else { return false };
+    let verb = verb.to_ascii_lowercase();
+    let is_login = verb.len() >= 2 && ["connect", "create"].iter().any(|full| full.starts_with(&verb));
+    is_login && !text.contains('\n') && words.count() >= 2
 }
 
 /// Strips `prefix` from `entry` (exact match first, then ASCII case-insensitive).
@@ -280,10 +291,13 @@ mod tests {
     #[test]
     fn skips_blank_and_repeats_and_caps_size() {
         let mut h = History::new(2);
-        for line in ["a", "a", " ", "b", "c"] {
+        for line in ["a", "a", " ", "connect Bob hunter2", "b", "c"] {
             h.push(line);
         }
         assert_eq!(h.entries(), ["b", "c"]);
+        assert!(looks_like_login("connect Bob hunter2"));
+        assert!(looks_like_login("  CO bob hunter2"));
+        assert!(!looks_like_login("say connect red wire"));
     }
 
     #[test]

@@ -207,7 +207,7 @@ impl App {
             Err(e) => return Err((e, document)),
         };
         self.next_id += 1;
-        self.editors.push(EditorTab { id, title, term, job: job.clone(), document, agent, docked: dock, focused: true });
+        self.editors.push(EditorTab { id, title, term, job: job.clone(), document, agent, docked: dock, focused: true, exited: false });
         self.overlay = None;
         // Beside the tab it belongs to: inside it, or as the next tab.
         let owner = self.owner_tab(job).unwrap_or(self.active);
@@ -264,6 +264,21 @@ impl App {
                 }
             }
             PtyEvent::Exited(ok) => {
+                // Keep agent panes open after exit so startup/crash output can be read, while
+                // revoking the MCP endpoint token immediately.
+                if let Some(editor) = self.editors.iter_mut().find(|e| e.id == id && matches!(e.job, External::Agent { .. })) {
+                    if let Some(token) = editor.agent.take() {
+                        self.agents.close(&token);
+                    }
+                    editor.exited = true;
+                    let msg = if ok { format!("{} exited", editor.title) } else { format!("{} exited with an error", editor.title) };
+                    if !editor.title.ends_with(" (exited)") {
+                        editor.title.push_str(" (exited)");
+                    }
+                    editor.term.feed(format!("\r\n\x1b[2m[{msg} — press Esc or run /agent stop to close]\x1b[0m\r\n").as_bytes());
+                    self.toast(&format!("{msg} (pane kept open; press Esc or /agent stop to close)"));
+                    return;
+                }
                 let Some(editor) = self.remove_editor(id) else { return };
                 match editor.document {
                     Some(document) => {

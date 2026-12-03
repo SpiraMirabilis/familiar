@@ -45,6 +45,9 @@ internal sealed class InputBox : UserControl
     public event Action<bool>? Page;
     /// <summary>Ctrl+C with nothing selected here: copy what's selected in the output. True if it did.</summary>
     public Func<bool>? CopyOutput;
+    public event Action<string>? InputChanged;
+    public Func<string, List<string>>? CompleteWord;
+    private (List<string> Matches, int Index)? tabCycle;
 
     public InputBox(FontSpec font, int historySize, bool spellcheck, bool historyCompletion = false, string? historyWorld = null)
     {
@@ -70,8 +73,10 @@ internal sealed class InputBox : UserControl
             {
                 history.Reset();
                 recalled = false;
+                tabCycle = null;
             }
             UpdateGhost();
+            InputChanged?.Invoke(Text);
         };
         box.SelectionChanged += (_, _) => UpdateGhost();
         box.SizeChanged += (_, _) => UpdateGhost();
@@ -276,13 +281,25 @@ internal sealed class InputBox : UserControl
         ghost.Visibility = Visibility.Visible;
     }
 
+    private static bool LooksLikeLogin(string text)
+    {
+        if (text.Contains('\n') || text.Contains('\r')) return false;
+        var words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
+        if (words.Length < 3) return false;
+        var verb = words[0].ToLowerInvariant();
+        return verb.Length >= 2 && ("connect".StartsWith(verb, StringComparison.Ordinal) || "create".StartsWith(verb, StringComparison.Ordinal));
+    }
+
     private void Submit()
     {
         var entered = Text;
         ghost.Visibility = Visibility.Collapsed;
         Text = "";
-        history.Push(entered);
-        SaveHistory();
+        if (!LooksLikeLogin(entered))
+        {
+            history.Push(entered);
+            SaveHistory();
+        }
         Submitted?.Invoke(entered, false);
     }
 
@@ -295,6 +312,42 @@ internal sealed class InputBox : UserControl
             var before = text.AsSpan(0, Math.Min(box.SelectionStart, text.Length));
             return (before.Count('\r'), text.AsSpan().Count('\r') + 1);
         }
+    }
+
+    private bool TryCompleteWord()
+    {
+        if (box.SelectionLength != 0) return false;
+        var pos = Math.Min(box.SelectionStart, box.Text.Length);
+        var wordStart = pos;
+        while (wordStart > 0)
+        {
+            var c = box.Text[wordStart - 1];
+            if (char.IsLetterOrDigit(c) || c is '_' or '-' or '\'' or '/') wordStart--;
+            else break;
+        }
+        var word = box.Text[wordStart..pos];
+        if (word.Length == 0) return false;
+        string replacement;
+        if (tabCycle is { } cycle && cycle.Matches.Count > 0 && cycle.Matches[cycle.Index] == word)
+        {
+            var next = (cycle.Index + 1) % cycle.Matches.Count;
+            tabCycle = (cycle.Matches, next);
+            replacement = cycle.Matches[next];
+        }
+        else
+        {
+            var matches = CompleteWord?.Invoke(word);
+            if (matches is null || matches.Count == 0) return false;
+            tabCycle = (matches, 0);
+            replacement = matches[0];
+        }
+        updating = true;
+        box.Text = string.Concat(box.Text.AsSpan(0, wordStart), replacement, box.Text.AsSpan(pos));
+        box.Select(wordStart + replacement.Length, 0);
+        updating = false;
+        UpdateGhost();
+        InputChanged?.Invoke(Text);
+        return true;
     }
 
     private void OnKeyDown(object sender, KeyRoutedEventArgs e)
@@ -318,7 +371,7 @@ internal sealed class InputBox : UserControl
                 Submit();
                 e.Handled = true;
                 break;
-            case VirtualKey.Tab when !Keys.Shift && !Keys.Alt && !control && AcceptHistorySuggestion():
+            case VirtualKey.Tab when !Keys.Shift && !Keys.Alt && !control && (AcceptHistorySuggestion() || TryCompleteWord()):
                 e.Handled = true;
                 break;
             case VirtualKey.Up when control || CursorLine.Line == 0:

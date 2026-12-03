@@ -53,6 +53,20 @@
     <content_attribute id="social-chat">intense</content_attribute>
     <content_attribute id="social-info">mild</content_attribute>
   </content_rating>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The GTK client with stat bars</caption>
+      <image type="source" width="1001" height="721">https://raw.githubusercontent.com/SpiraMirabilis/familiar/main/docs/screenshots/gui.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The terminal client with the map and command completion</caption>
+      <image type="source" width="1280" height="646">https://raw.githubusercontent.com/SpiraMirabilis/familiar/main/docs/screenshots/tui.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>The terminal client with a MOO verb open in vim beside the world's output</caption>
+      <image type="source" width="1920" height="1172">https://raw.githubusercontent.com/SpiraMirabilis/familiar/main/docs/screenshots/tui-editor.png</image>
+    </screenshot>
+  </screenshots>
   <releases>
     <release version="0.7.5" date="2026-12-02">
       <description>

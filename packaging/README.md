@@ -34,8 +34,7 @@ flatpak-builder --user --force-clean --repo=repo build-dir packaging/flatpak/io.
 flatpak build-bundle repo familiar.flatpak io.github.SpiraMirabilis.Familiar
 ```
 
-For Flathub, change the `dir` source to a `git` source pinned to a release tag, and add
-screenshots to the metainfo (Flathub requires them).
+For Flathub, change the `dir` source to a `git` source pinned to a release tag.
 
 Inside the Flatpak, settings live in `~/.var/app/io.github.SpiraMirabilis.Familiar/config/familiar/`,
 separate from a native install. Text to speech uses the host's speech-dispatcher socket.

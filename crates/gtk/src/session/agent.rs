@@ -92,22 +92,51 @@ impl familiar_agent::World for World<'_> {
     fn agent_heard(&self, mark: u64) -> familiar_engine::AgentHeard {
         self.engine.agent_heard(mark)
     }
+
+    fn world_name(&self) -> String {
+        self.engine.world().name.clone()
+    }
+
+    fn agent_policy(&self) -> familiar_agent::AgentPolicy {
+        familiar_agent::AgentPolicy::from_settings(self.engine.settings(), Some(self.engine.agent_read_only()))
+    }
+
+    fn session_info(&self) -> serde_json::Value {
+        self.engine.agent_session_info()
+    }
+
+    fn map_info(&self, query: Option<&str>, destination: Option<&str>) -> serde_json::Value {
+        self.engine.agent_map_info(query, destination)
+    }
+
+    fn stats_info(&self) -> serde_json::Value {
+        self.engine.agent_stats_info()
+    }
+
+    fn variables_info(&self) -> serde_json::Value {
+        self.engine.agent_variables_info()
+    }
 }
 
-/// A running agent: its terminal, in the side dock.
+/// A running (or exited, kept open to inspect) agent: its terminal, in the side dock.
 pub struct AgentPane {
-    root: gtk::ScrolledWindow,
+    root: gtk::Box,
     terminal: vte4::Terminal,
+    banner: gtk::Box,
+    banner_label: gtk::Label,
     token: String,
     name: String,
     cancellable: gio::Cancellable,
+    exited: bool,
 }
 
 impl SessionView {
-    /// `/agent [name]`, `/agent stop`, `/agent list`.
+    /// `/agent [name]`, `/agent stop`, `/agent list`, `/agent readonly [on|off]`.
     pub(super) fn agent_command(self: &Rc<Self>, args: &str) {
         let settings = self.state.config.borrow().settings.clone();
-        match args.trim() {
+        let trimmed = args.trim();
+        let (sub, rest) = trimmed.split_once(char::is_whitespace).unwrap_or((trimmed, ""));
+        match sub.to_ascii_lowercase().as_str() {
             "list" => {
                 let names = familiar_agent::names(&settings);
                 self.output.notice(&format!("Agents: {names} ([[settings.agent]] in the config adds more)"));
@@ -117,14 +146,45 @@ impl SessionView {
                     self.output.notice("There's no agent working on this world");
                 }
             }
-            wanted => {
-                if let Some(pane) = self.agent.borrow().as_ref() {
+            "readonly" | "ro" => {
+                let mut engine = self.engine.borrow_mut();
+                match rest.trim().to_ascii_lowercase().as_str() {
+                    "" => {
+                        let on = engine.agent_read_only();
+                        self.output.notice(&format!("Agent read-only mode is {} (/agent readonly on|off)", if on { "on" } else { "off" }));
+                    }
+                    "on" | "true" | "1" => {
+                        engine.set_agent_read_only(true);
+                        self.output.notice("Agent read-only mode is on (commands and world tools are blocked)");
+                    }
+                    "off" | "false" | "0" => {
+                        engine.set_agent_read_only(false);
+                        self.output.notice("Agent read-only mode is off");
+                    }
+                    _ => self.output.notice("Usage: /agent readonly [on|off]"),
+                }
+            }
+            _ => {
+                let existing_exited = self.agent.borrow().as_ref().is_some_and(|p| p.exited);
+                if existing_exited {
+                    if let Some(pane) = self.agent.borrow_mut().take() {
+                        self.close_agent_pane(pane);
+                    }
+                } else if let Some(pane) = self.agent.borrow().as_ref() {
                     self.select_side_tab(&pane.root);
                     pane.terminal.grab_focus();
                     return self.output.notice("This world has an agent already (/agent stop stops it)");
                 }
-                match familiar_agent::choose(&settings, wanted) {
-                    Ok(agent) => self.start_agent(&agent),
+                match familiar_agent::choose(&settings, trimmed) {
+                    Ok(mut agent) => {
+                        if self.state.config.borrow_mut().settings.seed_agent_defaults(&agent.name) {
+                            let _ = self.state.save();
+                            if let Ok(updated) = familiar_agent::choose(&self.state.config.borrow().settings, &agent.name) {
+                                agent = updated;
+                            }
+                        }
+                        self.start_agent(&agent);
+                    }
                     Err(e) => self.output.notice(&e),
                 }
             }
@@ -141,13 +201,16 @@ impl SessionView {
             Ok(launch) => launch,
             Err(e) => return self.output.notice(&e),
         };
+        for warning in &launch.warnings {
+            self.output.notice(warning);
+        }
         let pane = self.agent_pane(&launch);
         self.add_side_tab(&pane.root, &format!("✦ {}", launch.name));
         self.select_side_tab(&pane.root);
         pane.terminal.grab_focus();
         *self.agent.borrow_mut() = Some(pane);
         if self.engine.borrow().agent_tools().is_none() {
-            self.output.notice("This world offers no tools (its MOO needs the dns-com-familiar-agent package), so the agent can only read its output");
+            self.output.notice("This world offers no tools (its MOO needs the dns-com-familiar-agent package), so the agent can only read its output and send commands");
         }
     }
 
@@ -157,13 +220,37 @@ impl SessionView {
         terminal.set_font(Some(&monospace_font(&terminal, &font)));
         terminal.set_scrollback_lines(10_000);
         copy_and_paste_keys(&terminal);
-        let root = gtk::ScrolledWindow::builder().child(&terminal).hscrollbar_policy(gtk::PolicyType::Never).build();
+        let scroller = gtk::ScrolledWindow::builder().child(&terminal).hscrollbar_policy(gtk::PolicyType::Never).hexpand(true).vexpand(true).build();
+
+        let banner_label = gtk::Label::builder().xalign(0.0).hexpand(true).ellipsize(gtk::pango::EllipsizeMode::End).build();
+        let close_btn = gtk::Button::builder().label("Close").css_classes(["flat"]).build();
+        let weak_close = Rc::downgrade(self);
+        close_btn.connect_clicked(move |_| {
+            if let Some(this) = weak_close.upgrade() {
+                this.stop_agent();
+            }
+        });
+        let banner = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(4)
+            .margin_bottom(4)
+            .visible(false)
+            .build();
+        banner.append(&banner_label);
+        banner.append(&close_btn);
+
+        let root = gtk::Box::new(gtk::Orientation::Vertical, 0);
+        root.append(&banner);
+        root.append(&scroller);
 
         let weak = Rc::downgrade(self);
         let token = launch.token.clone();
-        terminal.connect_child_exited(move |_, _| {
+        terminal.connect_child_exited(move |_, status| {
             if let Some(this) = weak.upgrade() {
-                this.agent_ended(&token);
+                this.agent_ended(&token, Some(status));
             }
         });
 
@@ -172,7 +259,11 @@ impl SessionView {
         let env: Vec<&str> = env.iter().map(String::as_str).collect();
         let weak = Rc::downgrade(self);
         let (token, program) = (launch.token.clone(), launch.program.clone());
+        let initial_input = launch.initial_input.clone();
+        let initial_delay = launch.initial_input_delay_ms;
         let cancellable = gio::Cancellable::new();
+        let cancel_for_input = cancellable.clone();
+        let term_for_input = terminal.downgrade();
         terminal.spawn_async(
             vte4::PtyFlags::DEFAULT,
             launch.dir.to_str(),
@@ -182,32 +273,68 @@ impl SessionView {
             || {},
             -1,
             Some(&cancellable),
-            move |result| {
-                if let (Err(e), Some(this)) = (result, weak.upgrade()) {
-                    this.output.notice(&format!("Couldn't run {program}: {e}"));
-                    this.agent_ended(&token);
+            move |result| match result {
+                Ok(_) => {
+                    if let Some(text) = initial_input.clone() {
+                        let bytes = format!("{text}\r").into_bytes();
+                        let cancel = cancel_for_input.clone();
+                        let term = term_for_input.clone();
+                        glib::timeout_add_local_once(std::time::Duration::from_millis(initial_delay), move || {
+                            if !cancel.is_cancelled()
+                                && let Some(term) = term.upgrade()
+                            {
+                                term.feed_child(&bytes);
+                            }
+                        });
+                    }
+                }
+                Err(e) => {
+                    if let Some(this) = weak.upgrade() {
+                        this.output.notice(&format!("Couldn't run {program}: {e}"));
+                        this.agent_ended(&token, None);
+                    }
                 }
             },
         );
-        AgentPane { root, terminal, token: launch.token.clone(), name: launch.name.clone(), cancellable }
+        AgentPane { root, terminal, banner, banner_label, token: launch.token.clone(), name: launch.name.clone(), cancellable, exited: false }
     }
 
-    /// The agent's program ended, or never started: its tab goes.
-    fn agent_ended(&self, token: &str) {
-        let pane = self.agent.borrow_mut().take_if(|pane| pane.token == token);
-        if let Some(pane) = pane {
-            let name = pane.name.clone();
-            self.close_agent_pane(pane);
-            self.output.notice(&format!("{name} stopped"));
+    /// The agent's program ended: revoke its MCP endpoint immediately, but keep the pane open so
+    /// startup or crash output can be read. If it failed to spawn at all, close the pane.
+    fn agent_ended(&self, token: &str, status: Option<i32>) {
+        self.state.agents.agents.borrow().close(token);
+        if status.is_none() {
+            if let Some(pane) = self.agent.borrow_mut().take_if(|pane| pane.token == token) {
+                self.close_agent_pane(pane);
+            }
+            return;
         }
+        let mut slot = self.agent.borrow_mut();
+        let Some(pane) = slot.as_mut().filter(|p| p.token == token) else { return };
+        if pane.exited {
+            return;
+        }
+        pane.exited = true;
+        pane.cancellable.cancel();
+        let code = status.unwrap_or(0);
+        let msg = if code == 0 { format!("{} exited", pane.name) } else { format!("{} exited (status {code})", pane.name) };
+        pane.banner_label.set_text(&msg);
+        pane.banner.set_visible(true);
+        pane.terminal.feed(format!("\r\n\x1b[2m[{msg} — click Close or run /agent stop to dismiss]\x1b[0m\r\n").as_bytes());
+        let name = pane.name.clone();
+        drop(slot);
+        self.output.notice(&format!("{name} stopped (pane kept open; /agent stop closes it)"));
     }
 
-    /// Stops the agent, if there is one.
+    /// Stops (or dismisses an exited) agent, if there is one.
     pub fn stop_agent(&self) -> bool {
         let Some(pane) = self.agent.borrow_mut().take() else { return false };
         let name = pane.name.clone();
+        let was_exited = pane.exited;
         self.close_agent_pane(pane);
-        self.output.notice(&format!("Stopped {name}"));
+        if !was_exited {
+            self.output.notice(&format!("Stopped {name}"));
+        }
         true
     }
 

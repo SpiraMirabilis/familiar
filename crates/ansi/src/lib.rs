@@ -269,7 +269,9 @@ impl AnsiParser {
                 // in UTF-8 either, and servers that strip ESC from what players write mostly let
                 // these through, which would let one player put a link that sends a command, or
                 // a string that hides the rest of the line, on another's screen.
-                c if c.is_control() => State::Ground,
+                // Unicode bidirectional override/isolate controls are dropped for the same reason:
+                // otherwise another player can visually reverse or spoof text on screen.
+                c if c.is_control() || matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}') => State::Ground,
                 c => {
                     line.push(c, &self.style);
                     State::Ground
@@ -708,5 +710,11 @@ mod tests {
         let huge = format!("\x1b[{}mhi", "38;5;1;".repeat(5000));
         let l = parse(&huge);
         assert_eq!(l.text, "hi");
+    }
+
+    #[test]
+    fn bidi_override_and_isolate_controls_are_stripped() {
+        let l = parse("safe \u{202E}desrever\u{202C} \u{2066}iso\u{2069} שלום");
+        assert_eq!(l.text, "safe desrever iso שלום");
     }
 }

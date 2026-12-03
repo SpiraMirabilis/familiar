@@ -1,6 +1,6 @@
 //! Shared application state and styling.
 
-use std::cell::{Ref, RefCell};
+use std::cell::{Cell, Ref, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -33,6 +33,8 @@ pub struct AppState {
     renames: RefCell<Vec<(String, String)>>,
     /// A write of the config that [`AppState::save_soon`] has put off.
     pending_write: RefCell<Option<glib::SourceId>>,
+    /// Session-local font zoom delta in points (Ctrl+= / Ctrl+- / Ctrl+0).
+    zoom: Cell<f64>,
     /// LLM agents beside worlds (/agent): the MCP server, and the worlds it answers for.
     #[cfg(feature = "agents")]
     pub agents: std::rc::Rc<crate::session::AgentHost>,
@@ -56,6 +58,7 @@ impl AppState {
             on_worlds_edited: RefCell::default(),
             renames: RefCell::default(),
             pending_write: RefCell::default(),
+            zoom: Cell::new(0.0),
             config: RefCell::new(config),
             speaker: familiar_speech::Speaker::new(crate::APP_NAME),
             path,
@@ -70,7 +73,18 @@ impl AppState {
 
     /// Restyles every output and input view from the fonts in the config.
     pub fn apply_css(&self) {
-        self.css.load_from_string(&css(&Palette::default(), &self.config.borrow(), &self.renames.borrow()));
+        self.css.load_from_string(&css_with_zoom(&Palette::default(), &self.config.borrow(), &self.renames.borrow(), self.zoom.get()));
+    }
+
+    pub fn adjust_zoom(&self, delta: f64) {
+        let next = (self.zoom.get() + delta).clamp(-6.0, 24.0);
+        self.zoom.set(next);
+        self.apply_css();
+    }
+
+    pub fn reset_zoom(&self) {
+        self.zoom.set(0.0);
+        self.apply_css();
     }
 
     pub fn load_error(&self) -> Option<&str> {
@@ -196,14 +210,22 @@ impl AppState {
 ///
 /// `renames` are worlds renamed while the app has been open, as (old name, new name): a tab
 /// opened under the old name keeps that name's class, so the world's rule covers it too.
+#[cfg(test)]
 pub fn css(palette: &Palette, config: &Config, renames: &[(String, String)]) -> String {
+    css_with_zoom(palette, config, renames, 0.0)
+}
+
+pub fn css_with_zoom(palette: &Palette, config: &Config, renames: &[(String, String)], zoom: f64) -> String {
     let mut css = format!(
         "textview.mu-output, textview.mu-output > text {{ background-color: {bg}; color: {fg}; }}\n\
-         textview.mu-output, textview.mu-input {{ {font} }}\n\
-         textview.mu-input label.mu-ghost {{ opacity: 0.45; }}\n",
+         textview.mu-output, textview.mu-input, textview.mu-code {{ {font} }}\n\
+         textview.mu-input label.mu-ghost {{ opacity: 0.45; }}\n\
+         .mu-mcp-connected {{ color: #2ec27e; font-weight: 600; }}\n\
+         .mu-logging-badge {{ color: #e01b24; font-weight: 600; }}\n\
+         button.mu-jump-bottom {{ margin: 10px; border-radius: 999px; opacity: 0.92; }}\n",
         bg = palette.background.to_hex(),
         fg = palette.foreground.to_hex(),
-        font = font_css(&config.settings.font),
+        font = font_css(&config.settings.font, zoom),
     );
     // After the default, so they win.
     for world in config.worlds.iter().filter(|w| !w.font.trim().is_empty()) {
@@ -211,16 +233,17 @@ pub fn css(palette: &Palette, config: &Config, renames: &[(String, String)]) -> 
         // Unless another world has taken the old name since.
         selectors.extend(renames.iter().filter(|(was, now)| *now == world.name && config.world(was).is_none()).map(|(was, _)| format!("textview.{}", world_class(was))));
         selectors.dedup();
-        css.push_str(&format!("{} {{ {} }}\n", selectors.join(", "), font_css(&world.font)));
+        css.push_str(&format!("{} {{ {} }}\n", selectors.join(", "), font_css(&world.font, zoom)));
     }
     css
 }
 
 /// A Pango font description ("Fira Mono Bold 12") as CSS declarations.
-fn font_css(font: &str) -> String {
+fn font_css(font: &str, zoom: f64) -> String {
     let desc = pango::FontDescription::from_string(font);
     let family = desc.family().map(|f| f.replace(['"', '\\'], "")).unwrap_or_else(|| "monospace".into());
-    let size = if desc.size() > 0 { desc.size() as f64 / pango::SCALE as f64 } else { 11.0 };
+    let base_size = if desc.size() > 0 { desc.size() as f64 / pango::SCALE as f64 } else { 11.0 };
+    let size = (base_size + zoom).clamp(6.0, 48.0);
     let unit = if desc.is_size_absolute() { "px" } else { "pt" };
     let style = match desc.style() {
         pango::Style::Italic => "italic",

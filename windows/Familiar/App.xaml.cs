@@ -12,10 +12,25 @@ public partial class App : Application
     public App()
     {
         InitializeComponent();
-#if DEBUG
-        // A debug build says why it died, since there's no console to say it on.
-        UnhandledException += (_, e) => File.AppendAllText(Path.Combine(Path.GetTempPath(), "familiar-crash.txt"), $"{DateTime.Now}: {e.Exception}\n\n");
-#endif
+        UnhandledException += (_, e) => LogCrash(e.Exception);
+        AppDomain.CurrentDomain.UnhandledException += (_, e) =>
+        {
+            if (e.ExceptionObject is Exception ex) LogCrash(ex);
+        };
+    }
+
+    private static void LogCrash(Exception ex)
+    {
+        try
+        {
+            var dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Familiar");
+            Directory.CreateDirectory(dir);
+            File.AppendAllText(Path.Combine(dir, "crash.log"), $"{DateTime.Now:O}: {ex}\n\n");
+        }
+        catch (Exception)
+        {
+            // Never throw from the crash logger.
+        }
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)

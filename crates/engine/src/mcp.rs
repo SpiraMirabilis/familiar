@@ -130,8 +130,10 @@ pub struct Mcp {
     confirmed: bool,
     /// Start lines answered since the server last used a key of ours.
     unconfirmed_starts: u32,
-    /// Multiline messages waiting for their end, by data tag.
-    pending: HashMap<String, Message>,
+    /// Multiline messages waiting for their end, by data tag, with insertion order so abandoned
+    /// tags can be evicted once the table fills.
+    pending: HashMap<String, (u64, Message)>,
+    next_pending_seq: u64,
     /// Packages the server says it supports, with their max version.
     server_packages: HashMap<String, String>,
     next_tag: u32,
@@ -146,7 +148,7 @@ pub struct Mcp {
 #[derive(Debug)]
 struct Session {
     key: String,
-    pending: HashMap<String, Message>,
+    pending: HashMap<String, (u64, Message)>,
     server_packages: HashMap<String, String>,
 }
 
@@ -331,7 +333,7 @@ impl Mcp {
                 let rest = rest.trim_start_matches(' ');
                 // An empty value is "key: ", but the space may not survive the trip: take "key:" too.
                 if let Some((key, value)) = rest.split_once(": ").or_else(|| Some((rest.strip_suffix(':')?, "")))
-                    && let Some(message) = self.pending.get_mut(tag)
+                    && let Some((_, message)) = self.pending.get_mut(tag)
                     && let Some((_, list)) = message.lists.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(key))
                     && list.len() < MAX_PENDING_LINES
                 {
@@ -340,7 +342,7 @@ impl Mcp {
             }
         } else if let Some(tag) = body.strip_prefix(": ") {
             // Multiline end: "#$#: <tag>"
-            if let Some(message) = self.pending.remove(tag.trim()) {
+            if let Some((_, message)) = self.pending.remove(tag.trim()) {
                 self.dispatch(&message, events, &mut sends);
             }
         } else if let Some((name, rest)) = body.split_once(' ') {
@@ -376,10 +378,15 @@ impl Mcp {
             }
             if message.lists.is_empty() {
                 self.dispatch(&message, events, &mut sends);
-            } else if let Some(tag) = message.get("_data-tag").map(str::to_string)
-                && (self.pending.contains_key(&tag) || self.pending.len() < MAX_PENDING_MESSAGES)
-            {
-                self.pending.insert(tag, message);
+            } else if let Some(tag) = message.get("_data-tag").map(str::to_string) {
+                if !self.pending.contains_key(&tag)
+                    && self.pending.len() >= MAX_PENDING_MESSAGES
+                    && let Some(oldest) = self.pending.iter().min_by_key(|(_, (seq, _))| *seq).map(|(k, _)| k.clone())
+                {
+                    self.pending.remove(&oldest);
+                }
+                self.next_pending_seq += 1;
+                self.pending.insert(tag, (self.next_pending_seq, message));
             }
         }
         (Disposition::Hide, sends)
@@ -389,7 +396,22 @@ impl Mcp {
         match m.name.as_str() {
             "mcp-negotiate-can" => {
                 if let Some(package) = m.get("package") {
-                    self.server_packages.insert(package.to_ascii_lowercase(), m.get("max-version").unwrap_or("").to_string());
+                    let pkg = package.to_ascii_lowercase();
+                    let min = m.get("min-version").and_then(version);
+                    let max = m.get("max-version").and_then(version);
+                    // If we know this package, check that the server's version range overlaps ours.
+                    let compatible = match PACKAGES.iter().find(|(name, _, _)| *name == pkg) {
+                        Some((_, our_min, our_max)) => match (min, max, version(our_min), version(our_max)) {
+                            (Some(smin), Some(smax), Some(omin), Some(omax)) => smin <= smax && smin <= omax && omin <= smax,
+                            // Be lenient if a server omits version numbers on a known package.
+                            (None, None, _, _) => true,
+                            _ => false,
+                        },
+                        None => true,
+                    };
+                    if compatible {
+                        self.server_packages.insert(pkg, m.get("max-version").unwrap_or("").to_string());
+                    }
                 }
             }
             "mcp-negotiate-end" => {
@@ -658,5 +680,29 @@ mod tests {
         );
         assert_eq!(parse_keyvals("a 1"), None);
         assert_eq!(parse_keyvals(r#"a: "unterminated"#), None);
+    }
+
+    #[test]
+    fn abandoned_multiline_messages_do_not_wedge_mcp() {
+        let (mut mcp, key, _) = started();
+        let mut ev = Vec::new();
+        for i in 0..MAX_PENDING_MESSAGES + 10 {
+            mcp.on_line(&format!("#$#dns-org-mud-moo-simpleedit-content {key} reference: \"#{i}\" name: \"a\" type: string-list content*: \"\" _data-tag: abandoned-{i}"), &mut ev);
+        }
+        mcp.on_line(&format!("#$#dns-org-mud-moo-simpleedit-content {key} reference: \"#999\" name: \"ok\" type: string-list content*: \"\" _data-tag: live"), &mut ev);
+        mcp.on_line("#$#* live content: hello", &mut ev);
+        mcp.on_line("#$#: live", &mut ev);
+        assert_eq!(ev.len(), 1);
+        assert!(matches!(&ev[0], McpEvent::Edit { reference, content, .. } if reference == "#999" && content == "hello"));
+    }
+
+    #[test]
+    fn negotiate_can_checks_version_overlap() {
+        let (mut mcp, key, _) = started();
+        let mut ev = Vec::new();
+        mcp.on_line(&format!("#$#mcp-negotiate-can {key} package: dns-com-vmoo-client min-version: 2.0 max-version: 3.0"), &mut ev);
+        assert!(!mcp.server_supports("dns-com-vmoo-client"));
+        mcp.on_line(&format!("#$#mcp-negotiate-can {key} package: dns-com-vmoo-client min-version: 1.0 max-version: 2.0"), &mut ev);
+        assert!(mcp.server_supports("dns-com-vmoo-client"));
     }
 }

@@ -14,7 +14,11 @@ internal sealed class SessionView : UserControl
     public OutputView Output { get; }
     public InputBox Input { get; }
 
-    private readonly TextBlock status = new() { Visibility = Visibility.Collapsed, Margin = new Thickness(4, 6, 4, 0), TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly Grid statusBar = new() { Visibility = Visibility.Collapsed, Margin = new Thickness(4, 6, 4, 0), ColumnSpacing = 10 };
+    private readonly TextBlock mcpBadge = new() { Text = "● MCP Connected", Visibility = Visibility.Collapsed, Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0x2e, 0xc2, 0x7e)), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+    private readonly TextBlock logBadge = new() { Text = "⏺ Logging", Visibility = Visibility.Collapsed, Foreground = new SolidColorBrush(Windows.UI.Color.FromArgb(255, 0xe0, 0x1b, 0x24)), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold };
+    private readonly TextBlock status = new() { Visibility = Visibility.Collapsed, TextTrimming = TextTrimming.CharacterEllipsis };
+    private readonly TextBlock inputCounter = new() { Visibility = Visibility.Collapsed, HorizontalAlignment = HorizontalAlignment.Right };
     private readonly InfoBar dropped = new() { Severity = InfoBarSeverity.Warning, Title = "Disconnected", IsOpen = false, Margin = new Thickness(0, 8, 0, 0) };
     private bool dismissed;
     private readonly TabView dock = new() { VerticalAlignment = VerticalAlignment.Stretch, IsAddTabButtonVisible = false, TabWidthMode = TabViewWidthMode.SizeToContent, CanReorderTabs = true, CloseButtonOverlayMode = TabViewCloseButtonOverlayMode.OnPointerOver };
@@ -48,8 +52,27 @@ internal sealed class SessionView : UserControl
         var settings = AppState.Settings;
         Output = new OutputView(session.Output, session.Font);
         Input = new InputBox(session.Font, settings.Int("input_history_size"), settings.Bool("spellcheck"), settings.Bool("history_completion"), HistoryKey);
-        status.Style = Form.Style("CaptionTextBlockStyle");
-        status.Foreground = Form.Brush("TextFillColorSecondaryBrush");
+        var caption = Form.Style("CaptionTextBlockStyle");
+        var secondary = Form.Brush("TextFillColorSecondaryBrush");
+        mcpBadge.Style = caption;
+        ToolTipService.SetToolTip(mcpBadge, "MCP 2.1 handshake completed");
+        logBadge.Style = caption;
+        status.Style = caption;
+        status.Foreground = secondary;
+        inputCounter.Style = caption;
+        inputCounter.Foreground = secondary;
+        statusBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        statusBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        statusBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        statusBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(mcpBadge, 0);
+        Grid.SetColumn(logBadge, 1);
+        Grid.SetColumn(status, 2);
+        Grid.SetColumn(inputCounter, 3);
+        statusBar.Children.Add(mcpBadge);
+        statusBar.Children.Add(logBadge);
+        statusBar.Children.Add(status);
+        statusBar.Children.Add(inputCounter);
 
         var main = new Grid();
         main.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -57,7 +80,7 @@ internal sealed class SessionView : UserControl
         main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         main.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         Grid.SetRow(dropped, 1);
-        Grid.SetRow(status, 2);
+        Grid.SetRow(statusBar, 2);
         Grid.SetRow(Input, 3);
         // When the connection ends, a bar says why and offers to reconnect.
         var reconnect = new Button { Content = "Reconnect" };
@@ -67,7 +90,7 @@ internal sealed class SessionView : UserControl
         main.Children.Add(dropped);
         Input.Margin = new Thickness(0, 8, 0, 0);
         main.Children.Add(Card(Output));
-        main.Children.Add(status);
+        main.Children.Add(statusBar);
         main.Children.Add(Input);
 
         var root = new Grid { Padding = new Thickness(8) };
@@ -110,6 +133,22 @@ internal sealed class SessionView : UserControl
             Output.Copy();
             return true;
         };
+        Input.CompleteWord = prefix => session.Output.WordsMatching(prefix);
+        Input.InputChanged += text =>
+        {
+            if (text.Length == 0)
+            {
+                inputCounter.Visibility = Visibility.Collapsed;
+            }
+            else
+            {
+                var chars = text.EnumerateRunes().Count();
+                var bytes = System.Text.Encoding.UTF8.GetByteCount(text);
+                inputCounter.Text = bytes == chars ? $"{chars} chars" : $"{chars} chars · {bytes} B";
+                inputCounter.Visibility = Visibility.Visible;
+            }
+            UpdateStatusBarVisibility();
+        };
         session.PasswordMode += Input.SetPasswordMode;
         session.SetInput += text =>
         {
@@ -146,6 +185,9 @@ internal sealed class SessionView : UserControl
         dropped.IsOpen = Session.Dropped && !dismissed;
         status.Text = Session.StatusText;
         status.Visibility = Session.StatusText.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        mcpBadge.Visibility = Session.State == ConnectionState.Connected && Session.McpActive ? Visibility.Visible : Visibility.Collapsed;
+        logBadge.Visibility = Session.Logging ? Visibility.Visible : Visibility.Collapsed;
+        UpdateStatusBarVisibility();
         Output.Font = font;
         foreach (var spawn in spawnViews) spawn.Font = font;
         Input.Font = font;
@@ -153,6 +195,15 @@ internal sealed class SessionView : UserControl
         Input.HistorySize = settings.Int("input_history_size");
         Input.HistoryWorldName = HistoryKey;
         Input.HistoryCompletion = settings.Bool("history_completion");
+    }
+
+    private void UpdateStatusBarVisibility()
+    {
+        var any = mcpBadge.Visibility == Visibility.Visible
+            || logBadge.Visibility == Visibility.Visible
+            || status.Visibility == Visibility.Visible
+            || inputCounter.Visibility == Visibility.Visible;
+        statusBar.Visibility = any ? Visibility.Visible : Visibility.Collapsed;
     }
 
     /// <summary>Closes the windows that belong to this session. The session itself is the caller's to close.</summary>
@@ -306,6 +357,13 @@ internal sealed class SessionView : UserControl
                 {
                     dock.SelectedItem = agentTab;
                     agent.FocusTerminal();
+                }
+                break;
+            case "agent_exited":
+                var exitToken = o.OptStr("token");
+                if (agent is not null && (exitToken is null || agent.Token == exitToken) && panels.TryGetValue("agent", out var exitedTab))
+                {
+                    exitedTab.Header = $"✦ {agent.AgentName} (exited)";
                 }
                 break;
             case "agent_stop":

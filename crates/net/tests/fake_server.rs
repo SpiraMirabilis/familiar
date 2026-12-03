@@ -10,7 +10,12 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 async fn next_event(rx: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
-    tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out").expect("closed")
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out").expect("closed");
+        if !matches!(ev, SessionEvent::TelnetOption { .. }) {
+            return ev;
+        }
+    }
 }
 
 /// Reads from the client until `needle` shows up, and returns everything read.
@@ -238,4 +243,21 @@ async fn a_server_that_is_not_reading_does_not_stall_the_session() {
     handle.disconnect();
     assert_eq!(next_event(&mut rx).await, SessionEvent::Disconnected { error: None });
     server.abort();
+}
+
+#[tokio::test]
+async fn idle_session_sends_iac_nop_keepalive() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_until(&mut sock, &[IAC, NOP]).await;
+    });
+
+    let mut opts = SessionOptions::new(ConnectOptions::new("127.0.0.1", port));
+    opts.keepalive = Some(Duration::from_millis(60));
+    let (handle, mut rx) = spawn_session(opts);
+    assert!(matches!(next_event(&mut rx).await, SessionEvent::Connected { .. }));
+    server.await.unwrap();
+    handle.disconnect();
 }

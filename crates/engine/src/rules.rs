@@ -28,6 +28,12 @@ pub struct CompiledTrigger {
     /// Turned off for this session because it fired too often.
     pub suspended: bool,
     pub recent_sends: std::collections::VecDeque<std::time::Instant>,
+    /// How many times this trigger has matched in this session.
+    pub matches: u64,
+    /// When this trigger last fired (for `cooldown_ms`).
+    pub last_fired: Option<std::time::Instant>,
+    /// True once a `one_shot` trigger has fired in this session.
+    pub spent: bool,
 }
 
 impl CompiledTrigger {
@@ -112,6 +118,9 @@ impl CompiledRules {
                         regex,
                         suspended: false,
                         recent_sends: Default::default(),
+                        matches: 0,
+                        last_fired: None,
+                        spent: false,
                     }),
                     Err(e) => errors.push(format!("Trigger \"{}\" was skipped: {e}", trigger.matcher.pattern)),
                 }

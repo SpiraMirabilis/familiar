@@ -20,6 +20,7 @@ internal sealed partial class Session
     /// <summary>MCP status text, shown under the output.</summary>
     public string StatusText { get; private set; } = "";
     public bool Logging { get; private set; }
+    public bool McpActive { get; private set; }
     /// <summary>The connection ended (rather than never having started), and why, if the engine knows.</summary>
     public bool Dropped { get; private set; }
     public string? DropReason { get; private set; }
@@ -60,7 +61,10 @@ internal sealed partial class Session
         var opened = Core.Call("session.open", Json.Args(("world", world), ("character", character), ("agents", "pty")))!;
         Id = opened.Long("id");
         Info = opened;
-        Output = new OutputBuffer(AppState.Settings.Int("scrollback_lines"));
+        Output = new OutputBuffer(AppState.Settings.Int("scrollback_lines"))
+        {
+            ShowTimestamps = AppState.Settings.Bool("show_timestamps"),
+        };
         sounds = new SoundPlayer(Id);
         AppState.Sessions[Id] = this;
         Apply(opened.Arr("outputs"));
@@ -170,7 +174,12 @@ internal sealed partial class Session
         if (closed) return;
         Info = Core.Send("session.info", Json.Args(("id", Id))) ?? Info;
         Output.MaxLines = AppState.Settings.Int("scrollback_lines");
-        foreach (var spawn in Spawns.Values) spawn.MaxLines = Output.MaxLines;
+        Output.ShowTimestamps = AppState.Settings.Bool("show_timestamps");
+        foreach (var spawn in Spawns.Values)
+        {
+            spawn.MaxLines = Output.MaxLines;
+            spawn.ShowTimestamps = Output.ShowTimestamps;
+        }
         Changed?.Invoke();
     }
 
@@ -213,7 +222,10 @@ internal sealed partial class Session
     {
         if (!Spawns.TryGetValue(name, out var buffer))
         {
-            buffer = new OutputBuffer(AppState.Settings.Int("scrollback_lines"));
+            buffer = new OutputBuffer(AppState.Settings.Int("scrollback_lines"))
+            {
+                ShowTimestamps = AppState.Settings.Bool("show_timestamps"),
+            };
             Spawns[name] = buffer;
             ToView(Json.Args(("t", "spawn"), ("name", name)));
         }
@@ -252,6 +264,10 @@ internal sealed partial class Session
                 case "clear": Output.Clear(); break;
                 case "logging":
                     Logging = !o.IsNull("path");
+                    Changed?.Invoke();
+                    break;
+                case "mcp_active":
+                    McpActive = o.Bool("active");
                     Changed?.Invoke();
                     break;
                 case "speak":
@@ -309,6 +325,7 @@ internal sealed partial class Session
                 break;
             default:
                 State = ConnectionState.Disconnected;
+                McpActive = false;
                 Dropped = true;
                 DropReason = status.OptStr("reason");
                 SaveMap();

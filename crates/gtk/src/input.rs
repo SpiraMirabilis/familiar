@@ -18,7 +18,7 @@ pub struct InputView {
     ghost: gtk::Label,
     /// Keeps spellchecking running for as long as the input exists.
     #[cfg(feature = "spelling")]
-    _spelling: Option<libspelling::TextBufferAdapter>,
+    spelling: RefCell<Option<libspelling::TextBufferAdapter>>,
     password: gtk::PasswordEntry,
     history: RefCell<History>,
     history_path: RefCell<Option<PathBuf>>,
@@ -32,6 +32,9 @@ pub struct InputView {
     on_submit: RefCell<Option<Box<dyn Fn(String, bool)>>>,
     on_page: RefCell<Option<Box<dyn Fn(bool)>>>,
     on_key: RefCell<Option<Box<dyn Fn(&KeyChord) -> bool>>>,
+    on_changed: RefCell<Option<Box<dyn Fn(&str)>>>,
+    on_complete: RefCell<Option<Box<dyn Fn(&str) -> Vec<String>>>>,
+    tab_cycle: RefCell<Option<(String, Vec<String>, usize)>>,
 }
 
 impl InputView {
@@ -101,7 +104,7 @@ impl InputView {
             view,
             ghost,
             #[cfg(feature = "spelling")]
-            _spelling: spelling,
+            spelling: RefCell::new(spelling),
             password,
             history: RefCell::new(history),
             history_path: RefCell::new(history_path),
@@ -112,6 +115,9 @@ impl InputView {
             on_submit: RefCell::default(),
             on_page: RefCell::default(),
             on_key: RefCell::default(),
+            on_changed: RefCell::default(),
+            on_complete: RefCell::default(),
+            tab_cycle: RefCell::default(),
         });
         this.setup_keys();
         this.setup_ghost();
@@ -147,6 +153,32 @@ impl InputView {
 
     pub fn set_history_path(&self, path: PathBuf) {
         *self.history_path.borrow_mut() = Some(path);
+    }
+
+    pub fn set_spellcheck(&self, enabled: bool) {
+        #[cfg(not(feature = "spelling"))]
+        let _ = enabled;
+        #[cfg(feature = "spelling")]
+        {
+            let mut slot = self.spelling.borrow_mut();
+            if let Some(adapter) = slot.as_ref() {
+                adapter.set_enabled(enabled);
+            } else if enabled && let Some(buffer) = self.view.buffer().downcast_ref::<sourceview5::Buffer>() {
+                let adapter = libspelling::TextBufferAdapter::new(buffer, &libspelling::Checker::default());
+                adapter.set_enabled(true);
+                self.view.set_extra_menu(Some(&adapter.menu_model()));
+                self.view.insert_action_group("spelling", Some(&adapter));
+                *slot = Some(adapter);
+            }
+        }
+    }
+
+    pub fn connect_changed<F: Fn(&str) + 'static>(&self, f: F) {
+        *self.on_changed.borrow_mut() = Some(Box::new(f));
+    }
+
+    pub fn connect_complete<F: Fn(&str) -> Vec<String> + 'static>(&self, f: F) {
+        *self.on_complete.borrow_mut() = Some(Box::new(f));
     }
 
     /// `f(text, secret)` is called when the user presses Enter. `secret` is true for password
@@ -222,10 +254,64 @@ impl InputView {
         buffer.text(&buffer.start_iter(), &buffer.end_iter(), false).to_string()
     }
 
-    fn cursor_line(&self) -> (i32, i32) {
+    fn on_first_visual_row(&self) -> bool {
         let buffer = self.view.buffer();
+        let mut iter = buffer.iter_at_mark(&buffer.get_insert());
+        !self.view.backward_display_line(&mut iter)
+    }
+
+    fn on_last_visual_row(&self) -> bool {
+        let buffer = self.view.buffer();
+        let mut iter = buffer.iter_at_mark(&buffer.get_insert());
+        !self.view.forward_display_line(&mut iter)
+    }
+
+    fn complete_word(self: &Rc<Self>) -> bool {
+        let buffer = self.view.buffer();
+        if buffer.has_selection() {
+            return false;
+        }
         let cursor = buffer.iter_at_mark(&buffer.get_insert());
-        (cursor.line(), buffer.line_count())
+        let before = buffer.text(&buffer.start_iter(), &cursor, false);
+        let word_start_byte = before
+            .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '\'' | '/')))
+            .map_or(0, |i| i + before[i..].chars().next().map_or(1, char::len_utf8));
+        let current_word = &before[word_start_byte..];
+        if current_word.is_empty() {
+            return false;
+        }
+        let replacement = {
+            let mut cycle = self.tab_cycle.borrow_mut();
+            if let Some((_prefix, list, idx)) = cycle.as_mut()
+                && !list.is_empty()
+                && list[*idx] == current_word
+            {
+                *idx = (*idx + 1) % list.len();
+                list[*idx].clone()
+            } else {
+                let cb = self.on_complete.borrow();
+                let Some(f) = cb.as_ref() else { return false };
+                let list = f(current_word);
+                if list.is_empty() {
+                    return false;
+                }
+                let first = list[0].clone();
+                *cycle = Some((current_word.to_string(), list, 0));
+                first
+            }
+        };
+        let char_start = before[..word_start_byte].chars().count() as i32;
+        let mut start = buffer.iter_at_offset(char_start);
+        let mut end = buffer.iter_at_mark(&buffer.get_insert());
+        self.updating.set(true);
+        buffer.delete(&mut start, &mut end);
+        buffer.insert(&mut start, &replacement);
+        self.updating.set(false);
+        self.update_ghost();
+        if let Some(f) = self.on_changed.borrow().as_ref() {
+            f(&self.text());
+        }
+        true
     }
 
     fn history_suggestion(&self) -> Option<String> {
@@ -262,8 +348,12 @@ impl InputView {
             if !this.updating.get() {
                 this.history.borrow_mut().reset();
                 this.recalled.set(false);
+                *this.tab_cycle.borrow_mut() = None;
             }
             this.update_ghost();
+            if let Some(f) = this.on_changed.borrow().as_ref() {
+                f(&this.text());
+            }
         });
         let weak = Rc::downgrade(self);
         buffer.connect_cursor_position_notify(move |_| {
@@ -319,7 +409,7 @@ impl InputView {
         self.view.buffer().set_text("");
         // A login typed by hand has a password in it: it isn't kept, so it's neither written to
         // the history file nor offered back as a suggestion.
-        if !looks_like_login(&text) {
+        if !familiar_engine::looks_like_login(&text) {
             let mut history = self.history.borrow_mut();
             history.push(&text);
             if self.history_completion.get()
@@ -360,10 +450,14 @@ impl InputView {
                     this.submit();
                     glib::Propagation::Stop
                 }
-                gdk::Key::Tab if !shift && !ctrl && !alt && this.accept_history_suggestion() => {
-                    glib::Propagation::Stop
+                gdk::Key::Tab if !shift && !ctrl && !alt => {
+                    if this.accept_history_suggestion() || this.complete_word() {
+                        glib::Propagation::Stop
+                    } else {
+                        glib::Propagation::Proceed
+                    }
                 }
-                gdk::Key::Up if ctrl || this.cursor_line().0 == 0 => {
+                gdk::Key::Up if ctrl || this.on_first_visual_row() => {
                     let current = this.text();
                     let next = {
                         let mut h = this.history.borrow_mut();
@@ -375,11 +469,7 @@ impl InputView {
                     }
                     glib::Propagation::Stop
                 }
-                gdk::Key::Down if ctrl || {
-                    let (line, count) = this.cursor_line();
-                    line == count - 1
-                } =>
-                {
+                gdk::Key::Down if ctrl || this.on_last_visual_row() => {
                     let next = {
                         let mut h = this.history.borrow_mut();
                         if this.history_completion.get() { h.newer_matching() } else { h.newer() }
@@ -409,19 +499,9 @@ impl InputView {
     }
 }
 
-/// Whether a typed line is a MOO/MUSH-style login with a password: `connect <name> <password>`
-/// or `create <name> <password>`, or a short form of either.
-pub fn looks_like_login(text: &str) -> bool {
-    let mut words = text.split_whitespace();
-    let Some(verb) = words.next() else { return false };
-    let verb = verb.to_ascii_lowercase();
-    let is_login = verb.len() >= 2 && ["connect", "create"].iter().any(|full| full.starts_with(&verb));
-    is_login && !text.contains('\n') && words.count() >= 2
-}
-
 #[cfg(test)]
 mod tests {
-    use super::looks_like_login;
+    use familiar_engine::looks_like_login;
 
     #[test]
     fn logins_are_recognised() {

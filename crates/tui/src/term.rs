@@ -253,6 +253,17 @@ impl Term {
         }
     }
 
+    /// Sends `bytes` to the running PTY after `delay` (no-op if the terminal closes first).
+    pub fn send_delayed(&self, bytes: Vec<u8>, delay: std::time::Duration) {
+        let writer = self.writer.clone();
+        std::thread::spawn(move || {
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
+            let _ = writer.send(bytes);
+        });
+    }
+
     pub fn screen(&self) -> &vt100::Screen {
         self.parser.screen()
     }

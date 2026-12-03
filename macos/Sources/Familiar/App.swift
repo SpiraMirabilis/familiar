@@ -169,6 +169,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     }
 
     @objc func reconnect(_ sender: Any?) { current?.connect() }
+    @objc func reconnectAll(_ sender: Any?) {
+        for session in AppState.shared.sessions.values {
+            if case .disconnected = session.state { session.connect() }
+        }
+    }
     @objc func disconnect(_ sender: Any?) { current?.disconnect() }
     @objc func clearOutput(_ sender: Any?) { current?.clearOutput() }
     @objc func toggleLog(_ sender: Any?) { current?.toggleLog() }
@@ -275,10 +280,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     private static let actions: [String: Selector] = [
         "connect": #selector(AppDelegate.showConnect(_:)), "new-world": #selector(AppDelegate.newWorld(_:)),
         "edit-world": #selector(AppDelegate.editWorld(_:)), "reconnect": #selector(AppDelegate.reconnect(_:)),
+        "reconnect-all": #selector(AppDelegate.reconnectAll(_:)),
         "disconnect": #selector(AppDelegate.disconnect(_:)), "close-tab": #selector(AppDelegate.closeTab(_:)),
         "next-tab": #selector(AppDelegate.nextTab(_:)), "prev-tab": #selector(AppDelegate.previousTab(_:)),
         "find": #selector(AppDelegate.find(_:)), "find-next": #selector(AppDelegate.findNext(_:)),
         "find-previous": #selector(AppDelegate.findPrevious(_:)), "clear": #selector(AppDelegate.clearOutput(_:)),
+        "toggle-timestamps": #selector(AppDelegate.toggleTimestamps(_:)),
+        "zoom-in": #selector(AppDelegate.zoomIn(_:)), "zoom-out": #selector(AppDelegate.zoomOut(_:)), "zoom-reset": #selector(AppDelegate.resetZoom(_:)),
         "toggle-log": #selector(AppDelegate.toggleLog(_:)), "open-logs": #selector(AppDelegate.openLogs(_:)),
         "toggle-sidebar": #selector(AppDelegate.toggleDock(_:)), "next-panel": #selector(AppDelegate.nextPanel(_:)),
         "prev-panel": #selector(AppDelegate.previousPanel(_:)), "show-map": #selector(AppDelegate.showMap(_:)),
@@ -367,6 +375,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
     @objc func toggleDock(_ sender: Any?) { current?.toggleDock() }
     @objc func nextPanel(_ sender: Any?) { current?.cyclePanel(by: 1) }
     @objc func previousPanel(_ sender: Any?) { current?.cyclePanel(by: -1) }
+    @objc func zoomIn(_ sender: Any?) { AppState.shared.adjustZoom(1) }
+    @objc func zoomOut(_ sender: Any?) { AppState.shared.adjustZoom(-1) }
+    @objc func resetZoom(_ sender: Any?) { AppState.shared.resetZoom() }
+    @objc func toggleTimestamps(_ sender: Any?) {
+        AppState.shared.update { config in
+            config["settings"]["show_timestamps"] = .bool(!config["settings"]["show_timestamps"].bool)
+        }
+    }
 
     // MARK: Finding
 
@@ -417,6 +433,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
                 continue
             }
             items.append(ListPicker.Item(group: "Commands", label: action["label"].string, detail: shortcuts.display(id)) { [weak self] in self?.perform(id) })
+        }
+        if let tabs {
+            for (idx, tabWin) in tabs.windows.enumerated() {
+                let title = tabWin.title.isEmpty ? "Tab \(idx + 1)" : tabWin.title
+                items.append(ListPicker.Item(group: "Open Tabs", label: title, detail: idx == tabs.selected ? "Current" : "Tab \(idx + 1)") { [weak tabWin] in
+                    tabWin?.makeKeyAndOrderFront(nil)
+                })
+            }
         }
         for world in AppState.shared.worlds {
             let name = world["name"].string
@@ -557,6 +581,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
             item("Command Palette…", #selector(showPalette), id: "palette"),
             .separator(),
             item("Clear Output", #selector(clearOutput), id: "clear"),
+            item("Show Line Timestamps", #selector(toggleTimestamps), id: "toggle-timestamps"),
+            item("Zoom In", #selector(zoomIn), id: "zoom-in"),
+            item("Zoom Out", #selector(zoomOut), id: "zoom-out"),
+            item("Reset Zoom", #selector(resetZoom), id: "zoom-reset"),
+            .separator(),
             item("Show Map", #selector(showMap), id: "show-map"),
             item("Hide Side Dock", #selector(toggleDock), id: "toggle-sidebar"),
             item("Next Side Dock Tab", #selector(nextPanel), id: "next-panel"),
@@ -566,6 +595,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation, 
         ]))
         main.addItem(menu("World", [
             item("Reconnect", #selector(reconnect), id: "reconnect"),
+            item("Reconnect All", #selector(reconnectAll), id: "reconnect-all"),
             item("Disconnect", #selector(disconnect), id: "disconnect"),
             .separator(),
             item("Edit World…", #selector(editWorld), id: "edit-world"),

@@ -14,6 +14,7 @@ type OnConnect = Rc<dyn Fn(World, Option<Character>)>;
 struct ConnectDialog {
     dialog: adw::Dialog,
     page: adw::PreferencesPage,
+    filter: RefCell<String>,
     worlds_group: RefCell<Option<adw::PreferencesGroup>>,
     directory_group: RefCell<Option<adw::PreferencesGroup>>,
     state: Rc<AppState>,
@@ -38,6 +39,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, on_connect: imp
     let this = Rc::new(ConnectDialog {
         dialog,
         page,
+        filter: RefCell::default(),
         worlds_group: RefCell::default(),
         directory_group: RefCell::default(),
         state,
@@ -45,6 +47,7 @@ pub fn show(parent: &impl IsA<gtk::Widget>, state: Rc<AppState>, on_connect: imp
         toasts,
     });
     this.build_quick_connect();
+    this.build_search();
     this.rebuild_worlds();
     this.build_directory();
 
@@ -109,6 +112,20 @@ impl ConnectDialog {
         });
     }
 
+    fn build_search(self: &Rc<Self>) {
+        let search = gtk::SearchEntry::builder().placeholder_text("Filter saved worlds…").build();
+        let group = adw::PreferencesGroup::new();
+        group.add(&search);
+        self.page.add(&group);
+        let weak = Rc::downgrade(self);
+        search.connect_search_changed(move |entry| {
+            if let Some(this) = weak.upgrade() {
+                *this.filter.borrow_mut() = entry.text().trim().to_lowercase();
+                this.rebuild_worlds();
+            }
+        });
+    }
+
     fn rebuild_worlds(self: &Rc<Self>) {
         if let Some(old) = self.worlds_group.borrow_mut().take() {
             self.page.remove(&old);
@@ -144,11 +161,23 @@ impl ConnectDialog {
         });
 
         let worlds = self.state.config.borrow().worlds.clone();
+        let filter = self.filter.borrow().clone();
         if worlds.is_empty() {
             group.set_description(Some("No saved worlds yet. Add one with +, or pick one from the directory below."));
         }
+        let mut shown = 0;
         for (index, world) in worlds.into_iter().enumerate() {
+            if !filter.is_empty() {
+                let hay = format!("{} {} {}", world.name, world.host, world.characters.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" ")).to_lowercase();
+                if !hay.contains(&filter) {
+                    continue;
+                }
+            }
             group.add(&self.world_row(index, world));
+            shown += 1;
+        }
+        if !filter.is_empty() && shown == 0 {
+            group.set_description(Some("No saved worlds match your filter."));
         }
 
         self.page.add(&group);

@@ -324,6 +324,7 @@ impl RulesDialog {
             "Add trigger",
             |this| this.edit_trigger(None),
         );
+        let len = rules.triggers.len();
         for (i, t) in rules.triggers.iter().enumerate() {
             let title = if t.name.is_empty() { &t.matcher.pattern } else { &t.name };
             let toggle: Box<dyn Fn(&Rc<Self>, bool)> = Box::new(move |this, on| {
@@ -333,7 +334,9 @@ impl RulesDialog {
                     }
                 })
             });
-            group.add(&self.list_row(title, &summary(t), Some((t.enabled, toggle)), move |this| this.edit_trigger(Some(i))));
+            let row = self.list_row(title, &summary(t), Some((t.enabled, toggle)), move |this| this.edit_trigger(Some(i)));
+            self.add_reorder_buttons(&row, i, len, |r, a, b| r.triggers.swap(a, b));
+            group.add(&row);
         }
         group
     }
@@ -345,6 +348,7 @@ impl RulesDialog {
             "Add alias",
             |this| this.edit_alias(None),
         );
+        let len = rules.aliases.len();
         for (i, a) in rules.aliases.iter().enumerate() {
             let toggle: Box<dyn Fn(&Rc<Self>, bool)> = Box::new(move |this, on| {
                 this.update(|r| {
@@ -354,9 +358,45 @@ impl RulesDialog {
                 })
             });
             let subtitle = a.replacement.replace('\n', " ⏎ ");
-            group.add(&self.list_row(&a.matcher.pattern, &subtitle, Some((a.enabled, toggle)), move |this| this.edit_alias(Some(i))));
+            let row = self.list_row(&a.matcher.pattern, &subtitle, Some((a.enabled, toggle)), move |this| this.edit_alias(Some(i)));
+            self.add_reorder_buttons(&row, i, len, |r, a, b| r.aliases.swap(a, b));
+            group.add(&row);
         }
         group
+    }
+
+    fn add_reorder_buttons(
+        self: &Rc<Self>,
+        row: &adw::ActionRow,
+        index: usize,
+        len: usize,
+        swap: fn(&mut Rules, usize, usize),
+    ) {
+        if len < 2 {
+            return;
+        }
+        let up = icon_button("go-up-symbolic", "Move up");
+        up.set_sensitive(index > 0);
+        let weak = Rc::downgrade(self);
+        up.connect_clicked(move |_| {
+            if index > 0
+                && let Some(this) = weak.upgrade()
+            {
+                this.update(|r| swap(r, index, index - 1));
+            }
+        });
+        let down = icon_button("go-down-symbolic", "Move down");
+        down.set_sensitive(index + 1 < len);
+        let weak = Rc::downgrade(self);
+        down.connect_clicked(move |_| {
+            if index + 1 < len
+                && let Some(this) = weak.upgrade()
+            {
+                this.update(|r| swap(r, index, index + 1));
+            }
+        });
+        row.add_suffix(&up);
+        row.add_suffix(&down);
     }
 
     fn macro_list(self: &Rc<Self>, rules: &Rules) -> adw::PreferencesGroup {
@@ -472,19 +512,47 @@ impl RulesDialog {
         let t = index.and_then(|i| self.rules().triggers.get(i).cloned()).unwrap_or_default();
 
         let name = adw::EntryRow::builder().title("Name (optional)").text(&t.name).build();
+        let group = adw::EntryRow::builder().title("Group (optional)").text(&t.group).build();
         let pattern = adw::EntryRow::builder().title("Pattern").text(&t.matcher.pattern).build();
         let regex = adw::SwitchRow::builder().title("Regular expression").active(t.matcher.regex).build();
         let case = adw::SwitchRow::builder().title("Match case").active(t.matcher.case_sensitive).build();
         let whole = adw::SwitchRow::builder().title("Whole words only").active(t.matcher.whole_word).build();
         regex.bind_property("active", &whole, "sensitive").invert_boolean().sync_create().build();
         let enabled = adw::SwitchRow::builder().title("Enabled").active(t.enabled).build();
+        let prompt_only = adw::SwitchRow::builder()
+            .title("Prompts only")
+            .subtitle("Match only game prompts instead of regular output lines")
+            .active(t.prompt_only)
+            .build();
+        let one_shot = adw::SwitchRow::builder()
+            .title("Fire once")
+            .subtitle("Disable for this session after the first match")
+            .active(t.one_shot)
+            .build();
+        let cooldown = adw::SpinRow::builder()
+            .title("Cooldown (ms)")
+            .subtitle("Ignore repeat matches for this many milliseconds")
+            .adjustment(&gtk::Adjustment::new(t.cooldown_ms as f64, 0.0, 3_600_000.0, 100.0, 1000.0, 0.0))
+            .build();
         let stop = adw::SwitchRow::builder()
             .title("Stop here")
             .subtitle("Don't run later triggers on lines this one matches")
             .active(t.stop)
             .build();
         let matching = adw::PreferencesGroup::builder().title("Match").build();
-        for row in [name.upcast_ref::<gtk::Widget>(), pattern.upcast_ref(), regex.upcast_ref(), case.upcast_ref(), whole.upcast_ref(), enabled.upcast_ref(), stop.upcast_ref()] {
+        for row in [
+            name.upcast_ref::<gtk::Widget>(),
+            group.upcast_ref(),
+            pattern.upcast_ref(),
+            regex.upcast_ref(),
+            case.upcast_ref(),
+            whole.upcast_ref(),
+            enabled.upcast_ref(),
+            prompt_only.upcast_ref(),
+            one_shot.upcast_ref(),
+            cooldown.upcast_ref(),
+            stop.upcast_ref(),
+        ] {
             matching.add(row);
         }
 
@@ -601,8 +669,10 @@ impl RulesDialog {
         let watched_switches = [regex.clone(), case.clone(), whole.clone()];
         let send_buffer = send.buffer();
 
+        let set_var = t.set_var.clone();
         let build = Rc::new(move || Trigger {
             name: name.text().trim().to_string(),
+            group: group.text().trim().to_string(),
             enabled: enabled.is_active(),
             matcher: Pattern {
                 pattern: pattern.text().to_string(),
@@ -630,6 +700,10 @@ impl RulesDialog {
             important: important.is_active(),
             script: script.text().trim().to_string(),
             speak: speak.text().trim().to_string(),
+            set_var: set_var.clone(),
+            one_shot: one_shot.is_active(),
+            cooldown_ms: cooldown.value().max(0.0) as u64,
+            prompt_only: prompt_only.is_active(),
         });
 
         // Update the test result whenever the line or the pattern changes.

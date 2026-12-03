@@ -284,11 +284,30 @@ struct WorldEditor: View {
                     .help("Turn off for servers with self-signed certificates")
                 Toggle("Connect through the bouncer", isOn: world.flag("bouncer"))
                     .help("The bouncer set up in config.toml keeps the character connected while you're away")
+                TextField("Reconnect command", text: world.str("reconnect_command"), prompt: Text("Optional (e.g. @mcp-init)"))
+                    .help("Sent after reconnecting, e.g. to renegotiate MCP (supports /delay)")
+                Picker("Send reconnect command", selection: Binding<String>(
+                    get: { draft.world["reconnect_command_mode"].string == "always" ? "always" : "bouncer" },
+                    set: { draft.world["reconnect_command_mode"] = .string($0) }
+                )) {
+                    Text("Only when resuming via bouncer").tag("bouncer")
+                    Text("Always").tag("always")
+                }
+                .disabled(draft.world["reconnect_command"].string.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 Picker("Encoding", selection: world.str("encoding")) {
                     ForEach(["Auto", "UTF-8", "Windows-1252", "CP437"], id: \.self) { Text($0).tag($0) }
                 }
                 .help("Auto reads UTF-8 and falls back to Windows-1252")
                 Toggle("Use MCP if the server offers it", isOn: world.flag("mcp"))
+                Toggle("Use MCCP compression", isOn: Binding<Bool>(
+                    get: { draft.world["mccp"].isNull ? true : draft.world["mccp"].bool },
+                    set: { draft.world["mccp"] = .bool($0) }
+                ))
+                Toggle("Use GMCP", isOn: Binding<Bool>(
+                    get: { draft.world["gmcp"].isNull ? true : draft.world["gmcp"].bool },
+                    set: { draft.world["gmcp"] = .bool($0) }
+                ))
+                Toggle("Force IPv4", isOn: world.flag("force_ipv4"))
             }
             Section("Programs and Scripts") {
                 Picker("Program language", selection: world.str("program_language")) {
@@ -475,6 +494,10 @@ struct PreferencesView: View {
                 Toggle("Speak lines as they arrive", isOn: flag("speak_output"))
                 TextField("Wait for a prompt (milliseconds)", value: number("prompt_timeout_ms"), format: .number.grouping(.never))
                     .help("How long a line without an ending sits before it’s shown as a prompt")
+            }
+            Section("Connection") {
+                Toggle("Auto-reconnect on dropped connections", isOn: flag("auto_reconnect"))
+                TextField("Keepalive (seconds, 0 disables)", value: number("keepalive_secs"), format: .number.grouping(.never))
             }
             Section("Logs") {
                 Toggle("Put the time before each line", isOn: flag("log_timestamps"))

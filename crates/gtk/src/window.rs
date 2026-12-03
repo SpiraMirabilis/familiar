@@ -154,6 +154,41 @@ impl MainWindow {
                     view.close_page_finish(page, false);
                     return glib::Propagation::Stop;
                 }
+                let live_session = this.sessions.borrow().iter().find(|(p, _)| p == page).map(|(_, s)| s.clone());
+                if let Some(session) = live_session.filter(|s| s.is_connected()) {
+                    let dialog = adw::AlertDialog::builder()
+                        .heading(format!("Close {}?", session.title()))
+                        .body("This tab is still connected to the server.")
+                        .build();
+                    dialog.add_response("cancel", "Cancel");
+                    dialog.add_response("close", "Disconnect & Close");
+                    dialog.set_response_appearance("close", adw::ResponseAppearance::Destructive);
+                    dialog.set_default_response(Some("cancel"));
+                    dialog.set_close_response("cancel");
+                    let view_clone = view.clone();
+                    let page_clone = page.clone();
+                    let this_weak = Rc::downgrade(&this);
+                    dialog.choose(Some(&this.window), None::<&gio::Cancellable>, move |resp| {
+                        if resp == "close"
+                            && let Some(this) = this_weak.upgrade()
+                        {
+                            let removed = {
+                                let mut sessions = this.sessions.borrow_mut();
+                                sessions.iter().position(|(p, _)| *p == page_clone).map(|pos| sessions.remove(pos).1)
+                            };
+                            if let Some(session) = removed {
+                                session.close();
+                                for puppet in session.puppet_pages() {
+                                    view_clone.close_page(&puppet);
+                                }
+                            }
+                            view_clone.close_page_finish(&page_clone, true);
+                        } else {
+                            view_clone.close_page_finish(&page_clone, false);
+                        }
+                    });
+                    return glib::Propagation::Stop;
+                }
                 let removed = {
                     let mut sessions = this.sessions.borrow_mut();
                     sessions.iter().position(|(p, _)| p == page).map(|pos| sessions.remove(pos).1)
@@ -341,7 +376,7 @@ impl MainWindow {
         };
         let about = format!("About {}", crate::APP_NAME);
         let menu = gio::Menu::new();
-        menu.append_section(None, &section(&[("New World…", "new-world"), ("Edit World…", "edit-world"), ("Reconnect", "reconnect"), ("Disconnect", "disconnect")]));
+        menu.append_section(None, &section(&[("New World…", "new-world"), ("Edit World…", "edit-world"), ("Reconnect", "reconnect"), ("Reconnect All", "reconnect-all"), ("Disconnect", "disconnect")]));
         menu.append_section(None, &section(&[("Find…", "find"), ("Clear Output", "clear"), ("Log to File", "toggle-log"), ("Open Log Folder", "open-logs")]));
         menu.append_section(
             None,
@@ -392,6 +427,18 @@ impl MainWindow {
                 None => self.new_world(),
             },
             "reconnect" => session.into_iter().for_each(|s| s.connect()),
+            "reconnect-all" => {
+                let disconnected: Vec<_> = self
+                    .sessions
+                    .borrow()
+                    .iter()
+                    .filter(|(_, s)| !s.is_connected())
+                    .map(|(_, s)| s.clone())
+                    .collect();
+                for s in disconnected {
+                    s.connect();
+                }
+            }
             "disconnect" => session.into_iter().for_each(|s| s.disconnect()),
             "close-tab" => {
                 if let Some(page) = self.tab_view.selected_page() {
@@ -404,6 +451,21 @@ impl MainWindow {
             "find-next" => session.into_iter().for_each(|s| s.find_again(false)),
             "find-previous" => session.into_iter().for_each(|s| s.find_again(true)),
             "clear" => session.into_iter().for_each(|s| s.clear()),
+            "toggle-timestamps" => {
+                let on = {
+                    let mut cfg = self.state.config.borrow_mut();
+                    cfg.settings.show_timestamps = !cfg.settings.show_timestamps;
+                    cfg.settings.show_timestamps
+                };
+                if let Err(e) = self.state.save() {
+                    self.toast(&e);
+                }
+                self.reload_sessions();
+                self.toast(if on { "Line timestamps on" } else { "Line timestamps off" });
+            }
+            "zoom-in" => self.state.adjust_zoom(1.0),
+            "zoom-out" => self.state.adjust_zoom(-1.0),
+            "zoom-reset" => self.state.reset_zoom(),
             "toggle-log" => {
                 if let Some(s) = session {
                     s.toggle_log();
@@ -443,7 +505,12 @@ impl MainWindow {
                 }
             }
             "restart-scripts" => session.into_iter().for_each(|s| s.restart_scripts()),
-            "stop-speech" => self.state.speaker.stop(),
+            "stop-speech" => {
+                self.state.speaker.stop();
+                for (_, s) in self.sessions.borrow().iter() {
+                    s.stop_sounds();
+                }
+            }
             "import-beipmu" => {
                 let weak = Rc::downgrade(self);
                 crate::import::choose_and_import(self.window.upcast_ref(), self.state.clone(), move || {
@@ -646,8 +713,11 @@ impl MainWindow {
                 detail: description.to_string(),
                 run: Rc::new(move || {
                     let Some(this) = weak.upgrade() else { return };
-                    match this.current() {
+                    match this.current().or_else(|| this.current_puppet().map(|(s, _)| s)) {
                         Some(session) => {
+                            if let Some((page, _)) = this.sessions.borrow().iter().find(|(_, s)| Rc::ptr_eq(s, &session)) {
+                                this.tab_view.set_selected_page(page);
+                            }
                             session.input.set_text(&text);
                             session.input.grab_focus();
                         }

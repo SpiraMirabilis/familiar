@@ -31,6 +31,7 @@ impl Logger {
 
     /// Opens (appending) today's log for `name` in `dir`, creating the directory if needed.
     pub fn open(dir: &Path, name: &str, timestamps: bool) -> io::Result<Self> {
+        familiar_config::paths::ensure_private_dir(dir)?;
         let base = dir.join(format!("{}.log", familiar_config::paths::file_name(name, "log")));
         Self::open_path(&base, true, timestamps)
     }
@@ -54,7 +55,19 @@ impl Logger {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;
         }
-        Ok(BufWriter::new(OpenOptions::new().create(true).append(true).open(path)?))
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        let file = {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            options.mode(0o600);
+            let file = options.open(path)?;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+            file
+        };
+        #[cfg(not(unix))]
+        let file = options.open(path)?;
+        Ok(BufWriter::new(file))
     }
 
     pub fn path(&self) -> &Path {

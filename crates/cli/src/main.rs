@@ -101,10 +101,15 @@ async fn main() -> Result<()> {
                         out.prompt(&ansi.clone().parse_line(&text), false)
                     }
                     SessionEvent::Gmcp { package, data } if args.gmcp => {
-                        out.notice(&format!("GMCP {package} {data}"))
+                        eprintln!("[GMCP {package} {data}]");
                     }
-                    SessionEvent::Mssp(vars) if args.gmcp => out.notice(&format!("MSSP {vars:?}")),
-                    SessionEvent::Gmcp { .. } | SessionEvent::Mssp(_) => {}
+                    SessionEvent::Mssp(vars) if args.gmcp => eprintln!("[MSSP {vars:?}]"),
+                    SessionEvent::Gmcp { .. }
+                    | SessionEvent::Mssp(_)
+                    | SessionEvent::TelnetOption { .. }
+                    | SessionEvent::Subnegotiation { .. }
+                    | SessionEvent::BouncerResumed
+                    | SessionEvent::Backlog(_) => {}
                     SessionEvent::ServerEcho(on) => {
                         out.notice(if on { "Server echo on (input is not hidden here)" } else { "Server echo off" })
                     }

@@ -40,6 +40,7 @@ Copy-Item target\release\familiar-tui.exe $out
 New-Item -ItemType Directory -Force "$out\licenses" | Out-Null
 Copy-Item LICENSE "$out\licenses\Familiar.txt"
 Copy-Item THIRD-PARTY.md "$out\licenses\"
+Copy-Item crates\config\LICENSE-BeipMU "$out\licenses\BeipMU.txt"
 
 $zip = "dist\familiar-$version-x86_64-windows.zip"
 Remove-Item $zip -ErrorAction SilentlyContinue

@@ -137,6 +137,8 @@ pub enum Output {
     /// Variables at `scope` changed and should be saved.
     VariablesChanged { scope: Scope, variables: BTreeMap<String, String> },
     LoggingChanged(Option<PathBuf>),
+    /// MCP 2.1 handshake became active (true) or ended/reset (false).
+    McpActive(bool),
     /// The server reported a compile error in a program that was just sent from an editor.
     /// `line` counts from 1.
     CompileError { reference: String, line: u32, message: String },
@@ -195,6 +197,11 @@ pub struct Engine {
     bouncer: Bouncer,
     /// The current connection goes through the bouncer, which logs in by itself.
     via_bouncer: bool,
+    /// The bouncer resumed an already-connected world session on this attach.
+    bouncer_resumed: bool,
+    /// Replaying historical bouncer backlog: suppress live side effects (trigger sends, sounds,
+    /// notifications, speech, scripts, MCP/GMCP actions).
+    in_backlog: bool,
     /// Most specific first. Index 0 is where `/set` stores variables.
     scopes: Vec<Scope>,
     variables: Vec<BTreeMap<String, String>>,
@@ -215,16 +222,55 @@ pub struct Engine {
     next_avatar: Option<Avatar>,
     media: Media,
     mcp: Mcp,
+    mcp_was_active: bool,
     /// Show GMCP traffic as notices.
     gmcp_debug: bool,
     /// Show MCP traffic as notices.
     mcp_debug: bool,
+    /// Show Telnet option negotiation and subnegotiations as notices.
+    telnet_debug: bool,
+    /// Latest MSSP variables reported by the server.
+    mssp: Vec<(String, Vec<String>)>,
+    /// True after the user asked to disconnect, so auto-reconnect won't fight them.
+    user_disconnected: bool,
+    /// Scheduled auto-reconnect deadline, if a drop triggered backoff.
+    reconnect_at: Option<Instant>,
+    /// Consecutive auto-reconnect attempts since the last successful connect.
+    reconnect_attempts: u32,
+    /// Last disconnect was a corrupt MCCP stream: connect once without MCCP2.
+    skip_mccp_once: bool,
+    /// When the current connection was established (for `/status` uptime).
+    connected_at: Option<Instant>,
+    /// Currently active session encoding.
+    active_encoding: Encoding,
+    /// Whether MCCP2 compression is currently active.
+    compression_active: bool,
+    /// Temporarily pause writing to the active session log (`/log pause`).
+    log_paused: bool,
+    /// Master switches for triggers and aliases (`/triggers on|off`, `/aliases on|off`).
+    triggers_enabled: bool,
+    aliases_enabled: bool,
+    /// Trigger groups disabled at runtime (`/triggers disable <group>`), lowercased.
+    disabled_groups: std::collections::HashSet<String>,
+    /// Paced outgoing command queue (used for multi-step walks, `/sendfile`, and large pastes).
+    send_queue: std::collections::VecDeque<QueuedSend>,
+    /// Next time `send_queue` should pop, or the timeout while `waiting_for_room`.
+    send_queue_next: Option<Instant>,
+    /// True while a walk step is waiting for `Room.Info` before sending the next step.
+    waiting_for_room: bool,
+    /// Undo/redo history for manual map edits.
+    map_undo: Vec<Atlas>,
+    map_redo: Vec<Atlas>,
     webviews_supported: bool,
     agents_supported: bool,
     /// Whose shortcuts to mention in notices: the desktop app's, unless the terminal client
     /// says otherwise.
     keymap_platform: keymap::Platform,
     script: Option<Box<dyn ScriptHost>>,
+    /// Persisted per-world JSON store for scripts (`mu.store`), saved to `<data_dir>/store/<world>.json`.
+    script_store: BTreeMap<String, serde_json::Value>,
+    /// Script files loaded in this session (for `/script status`).
+    loaded_scripts: Vec<PathBuf>,
     puppets: Vec<(Puppet, Option<fancy_regex::Regex>)>,
     /// Puppets whose tabs are open.
     open_puppets: std::collections::HashSet<String>,
@@ -241,6 +287,8 @@ pub struct Engine {
     compile_watch: Option<(String, Instant)>,
     /// Tools the server offers an LLM agent.
     agent_tools: Vec<AgentTool>,
+    /// Runtime read-only override for agents (`None` follows `settings.agent_read_only`).
+    agent_read_only: Option<bool>,
     /// Agent tool calls waiting for results, by id.
     agent_calls: std::collections::HashMap<u64, agent::AgentCall>,
     next_agent_call: u64,
@@ -267,6 +315,8 @@ impl Engine {
             settings: config.settings.clone(),
             bouncer: config.bouncer.clone(),
             via_bouncer: false,
+            bouncer_resumed: false,
+            in_backlog: false,
             world,
             character,
             scopes: Vec::new(),
@@ -285,12 +335,33 @@ impl Engine {
             next_avatar: None,
             media: Media::default(),
             mcp: Mcp::default(),
+            mcp_was_active: false,
             gmcp_debug: false,
             mcp_debug: false,
+            telnet_debug: false,
+            mssp: Vec::new(),
+            user_disconnected: false,
+            reconnect_at: None,
+            reconnect_attempts: 0,
+            skip_mccp_once: false,
+            connected_at: None,
+            active_encoding: Encoding::default(),
+            compression_active: false,
+            log_paused: false,
+            triggers_enabled: true,
+            aliases_enabled: true,
+            disabled_groups: Default::default(),
+            send_queue: Default::default(),
+            send_queue_next: None,
+            waiting_for_room: false,
+            map_undo: Vec::new(),
+            map_redo: Vec::new(),
             webviews_supported: false,
             agents_supported: false,
             keymap_platform: keymap::Platform::desktop(),
             script: None,
+            script_store: BTreeMap::new(),
+            loaded_scripts: Vec::new(),
             puppets: Vec::new(),
             open_puppets: Default::default(),
             map: Atlas::default(),
@@ -301,6 +372,7 @@ impl Engine {
             room_info_seen: false,
             compile_watch: None,
             agent_tools: Vec::new(),
+            agent_read_only: None,
             agent_calls: Default::default(),
             next_agent_call: 1,
             heard: Default::default(),
@@ -369,7 +441,9 @@ impl Engine {
         let (rules, errors) = CompiledRules::compile(layers);
         self.rules = rules;
         let merged = self.merged_variables();
+        let ctx = self.script_context();
         if let Some(script) = self.script.as_mut() {
+            script.set_context(&ctx);
             script.set_variables(&merged);
         }
         notices.extend(errors.into_iter().map(Output::Notice));
@@ -402,6 +476,10 @@ impl Engine {
         &self.world
     }
 
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
     /// A world was renamed in the config, from `from` to `to`: has the sessions open on it (those
     /// of `engines` that are) follow it, and moves its files. Call this before reloading them.
     pub fn world_renamed<'a>(engines: impl IntoIterator<Item = &'a mut Engine>, from: &str, to: &str) {
@@ -423,6 +501,10 @@ impl Engine {
         self.world.name = name.to_string();
         if self.map_path.is_some() {
             self.map_path = Some(familiar_config::map_path(name));
+        }
+        let ctx = self.script_context();
+        if let Some(script) = self.script.as_mut() {
+            script.set_context(&ctx);
         }
     }
 
@@ -456,6 +538,14 @@ impl Engine {
 
     /// Resets per-connection state and unsuspends runaway triggers.
     pub(super) fn reset_connection_state(&mut self) {
+        self.bouncer_resumed = false;
+        self.in_backlog = false;
+        self.mssp.clear();
+        self.connected_at = None;
+        self.compression_active = false;
+        self.send_queue.clear();
+        self.send_queue_next = None;
+        self.waiting_for_room = false;
         self.next_avatar = None;
         self.avatars.clear();
         self.avatars_requested.clear();
@@ -464,9 +554,12 @@ impl Engine {
         self.compile_watch = None;
         self.media = Media::default();
         self.mcp = Mcp::new(self.agents_supported);
+        self.mcp_was_active = false;
         for t in &mut self.rules.triggers {
             t.suspended = false;
             t.recent_sends.clear();
+            t.spent = false;
+            t.last_fired = None;
         }
         self.script_sends.clear();
         self.script_sends_off = false;
@@ -489,6 +582,10 @@ impl Engine {
         }
     }
 
+    pub fn mssp(&self) -> &[(String, Vec<String>)] {
+        &self.mssp
+    }
+
     pub fn is_logging(&self) -> bool {
         self.logger.is_some()
     }
@@ -505,19 +602,43 @@ impl Engine {
     /// Opens the connection. Must be called inside a tokio runtime. The UI should feed every
     /// event from the returned receiver to [`Engine::handle_event`].
     pub fn connect(&mut self) -> (UnboundedReceiver<SessionEvent>, Vec<Output>) {
+        self.user_disconnected = false;
+        self.reconnect_at = None;
         let mut connect = ConnectOptions::new(&self.world.host, self.world.port);
         connect.tls = self.world.tls;
         connect.verify_certificate = self.world.verify_certificate;
+        connect.force_ipv4 = self.world.force_ipv4;
         let mut opts = SessionOptions::new(connect);
         opts.encoding = Encoding::from_name(&self.world.encoding).unwrap_or_default();
+        self.active_encoding = opts.encoding;
         opts.prompt_timeout = Some(Duration::from_millis(self.settings.prompt_timeout_ms));
+        opts.keepalive = (self.settings.keepalive_secs > 0).then(|| Duration::from_secs(self.settings.keepalive_secs));
         opts.telnet.client_name = familiar_config::APP_NAME.into();
-        // Room and Char are asked for by name: servers that honour Core.Supports (IRE's, for
-        // one) send only the modules on the list, and the map draws itself from Room.Info.
-        opts.telnet.gmcp_supports = vec!["Beip.Stats 1".into(), "Client.Media 1".into(), "Room 1".into(), "Char 1".into()];
-        if self.webviews_supported {
-            opts.telnet.gmcp_supports.push("WebView 1".into());
+        opts.telnet.enable_mccp2 = self.world.mccp && !self.skip_mccp_once;
+        opts.telnet.enable_gmcp = self.world.gmcp;
+        if self.settings.speak_output {
+            opts.telnet.mtts |= familiar_net::mtts::SCREEN_READER;
         }
+        // Advertise every GMCP package we handle, plus Room/Char for automap/scripts and any
+        // extra packages configured for the world.
+        let mut supports: Vec<String> = vec![
+            "Beip.Stats 1".into(),
+            "Beip.Tilemap 1".into(),
+            "Beip.IDs 1".into(),
+            "Client.Media 1".into(),
+            "Room 1".into(),
+            "Char 1".into(),
+        ];
+        if self.webviews_supported {
+            supports.push("WebView 1".into());
+        }
+        for extra in &self.world.gmcp_supports {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() && !supports.iter().any(|s| s.eq_ignore_ascii_case(trimmed)) {
+                supports.push(trimmed.to_string());
+            }
+        }
+        opts.telnet.gmcp_supports = supports;
         self.reset_connection_state();
         // A server on this machine or network may serve its own sounds and pictures.
         crate::media::allow_host(&self.world.host);
@@ -564,6 +685,10 @@ impl Engine {
     }
 
     pub fn disconnect(&mut self) {
+        self.user_disconnected = true;
+        self.reconnect_at = None;
+        self.reconnect_attempts = 0;
+        self.skip_mccp_once = false;
         if let Some(handle) = &self.handle {
             handle.disconnect();
         }
@@ -720,12 +845,94 @@ impl Engine {
     }
 
     fn log(&mut self, text: &str, out: &mut Vec<Output>) {
+        if self.log_paused {
+            return;
+        }
         if let Some(log) = self.logger.as_mut()
             && let Err(e) = log.line(text)
         {
             self.logger = None;
+            self.log_paused = false;
             out.push(Output::Notice(format!("Logging stopped: {e}")));
             out.push(Output::LoggingChanged(None));
+        }
+    }
+
+    pub(super) fn log_raw(&mut self, text: &str, out: &mut Vec<Output>) {
+        if let Some(log) = self.logger.as_mut()
+            && let Err(e) = log.line(text)
+        {
+            self.logger = None;
+            self.log_paused = false;
+            out.push(Output::Notice(format!("Logging stopped: {e}")));
+            out.push(Output::LoggingChanged(None));
+        }
+    }
+
+    pub(super) fn clear_send_queue(&mut self) -> usize {
+        let n = self.send_queue.len();
+        self.send_queue.clear();
+        self.send_queue_next = None;
+        self.waiting_for_room = false;
+        n
+    }
+
+    /// Sends the first queued item immediately and schedules any remainder.
+    pub(super) fn enqueue_commands(&mut self, items: Vec<QueuedSend>, out: &mut Vec<Output>) {
+        if items.is_empty() {
+            return;
+        }
+        let was_empty = self.send_queue.is_empty() && !self.waiting_for_room && self.send_queue_next.is_none();
+        self.send_queue.extend(items);
+        if was_empty {
+            self.send_next_queued(Instant::now(), out);
+        }
+    }
+
+    pub(super) fn send_next_queued(&mut self, now: Instant, out: &mut Vec<Output>) {
+        let Some(item) = self.send_queue.pop_front() else {
+            self.send_queue_next = None;
+            self.waiting_for_room = false;
+            return;
+        };
+        self.send_command(&item.command, out);
+        if self.send_queue.is_empty() {
+            self.send_queue_next = None;
+            self.waiting_for_room = false;
+        } else if item.wait_for_room {
+            self.waiting_for_room = true;
+            // Fallback timeout so a walk doesn't hang forever if Room.Info doesn't arrive.
+            self.send_queue_next = Some(now + Duration::from_secs(5));
+        } else {
+            self.waiting_for_room = false;
+            self.send_queue_next = Some(now + item.delay);
+        }
+    }
+
+    pub(super) fn pump_send_queue(&mut self, now: Instant, out: &mut Vec<Output>) {
+        if let Some(due) = self.send_queue_next
+            && due <= now
+        {
+            self.waiting_for_room = false;
+            self.send_queue_next = None;
+            if self.is_connected() {
+                self.send_next_queued(now, out);
+            } else {
+                self.send_queue.clear();
+            }
+        }
+    }
+
+    /// Called when `Room.Info` arrives during a wait-for-arrival walk to send the next step right away.
+    pub(super) fn advance_walk_queue(&mut self, out: &mut Vec<Output>) {
+        if self.waiting_for_room {
+            self.waiting_for_room = false;
+            self.send_queue_next = None;
+            if self.is_connected() {
+                self.send_next_queued(Instant::now(), out);
+            } else {
+                self.send_queue.clear();
+            }
         }
     }
 
@@ -805,6 +1012,7 @@ impl Engine {
 
     /// Starts logging to the default log folder, or stops it.
     pub fn toggle_log(&mut self) -> Vec<Output> {
+        self.log_paused = false;
         if let Some(log) = self.logger.take() {
             let mut out = vec![Output::LoggingChanged(None), Output::Notice("Logging stopped".into())];
             if let Err(e) = log.close() {
@@ -829,10 +1037,17 @@ struct Delay {
     every: Option<std::time::Duration>,
     command: String,
     secret: bool,
+    from_trigger: bool,
+}
+
+pub(super) struct QueuedSend {
+    pub command: String,
+    pub wait_for_room: bool,
+    pub delay: Duration,
 }
 
 mod agent;
-pub use agent::AgentHeard;
+pub use agent::{AgentHeard, search_lines, timestamp_rfc3339};
 mod commands;
 mod incoming;
 mod map;
