@@ -5,13 +5,28 @@ The feature runs MCP 2.1 for each player who has it: the session, negotiation, m
 messages and sending. It handles dns-org-mud-moo-simpleedit itself, and passes the messages of
 other packages to the objects registered with :set_handler (moo/familiar-agent is one)."""
 
-CONFUNC = r'''
-"Starts MCP 2.1 when a player with this feature connects. MCP clients answer with an";
-"authentication key (see :handle_line); other clients just show this one line.";
+START_SESSION = r'''
+"Starts MCP 2.1 for a player. MCP clients answer with an authentication key (see :handle_line);";
+"other clients just show this one line.";
+{who} = args;
+if (caller != this && !caller_perms().wizard && caller_perms() != who)
+  return E_PERM;
+endif
 sessions = this:_sessions();
-sessions[player] = ["key" -> "", "pending" -> [], "packages" -> []];
+sessions[who] = ["key" -> "", "pending" -> [], "packages" -> []];
 this.sessions = sessions;
-notify(player, "#$#mcp version: 2.1 to: 2.1");
+notify(who, "#$#mcp version: 2.1 to: 2.1");
+'''
+
+CONFUNC = r'''
+"Starts MCP 2.1 when a player with this feature connects.";
+this:start_session(player);
+'''
+
+REFRESH_MCP = r'''
+"Usage:  @refresh-mcp";
+"Restarts your MCP 2.1 session and renegotiates packages with your client.";
+this:start_session(player);
 '''
 
 DISFUNC = r'''
@@ -521,8 +536,10 @@ endif
 '''
 
 VERBS = [
+    ("start_session", "this", "none", "this", START_SESSION),
     ("confunc", "this", "none", "this", CONFUNC),
     ("disfunc", "this", "none", "this", DISFUNC),
+    ("@refresh-mcp*-session", "any", "any", "any", REFRESH_MCP),
     ("_sessions", "this", "none", "this", SESSIONS),
     ("#$#*", "any", "any", "any", OOB_COMMAND),
     ("handle_line", "this", "none", "this", HANDLE_LINE),

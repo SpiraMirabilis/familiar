@@ -15,16 +15,17 @@ def body(code):
 out = []
 # Only commands: a line starting with " would be `say` on a LambdaCore MOO.
 out += [
-    "@create #65 named MCP,mcpedit",
+    "@create $feature named MCP,mcpedit",
     '@property mcpedit.sessions 0 ""',
     '@property mcpedit.handle_map 0 ""',
-    '@set mcpedit.feature_verbs to {"@sedit"}',
+    '@set mcpedit.feature_verbs to {"@sedit", "@refresh-mcp"}',
 ]
 for names, dobj, prep, iobj, code in VERBS:
     first = names.split()[0]
+    prog_name = first.split("*")[0] if "*" in first and not first.endswith("*") else first
     quoted = f'"{names}"' if " " in names or "#" in names else names
     out.append(f"@verb mcpedit:{quoted} {dobj} {prep} {iobj} rxd")
-    out.append(f"@program mcpedit:{first}")
+    out.append(f"@program mcpedit:{prog_name}")
     out += body(code)
     out.append(".")
 out += ["@fix-commands mcpedit"]
@@ -50,8 +51,9 @@ test = [
 ]
 for names, dobj, prep, iobj, code in VERBS:
     first = names.split()[0]
+    prog_name = first.split("*")[0] if "*" in first and not first.endswith("*") else first
     test.append(f';add_verb({F}, {{player, "rxd", "{names}"}}, {{"{dobj}", "{prep}", "{iobj}"}})')
-    test.append(f"program {F}:{first}")
+    test.append(f"program {F}:{prog_name}")
     test += body(code)
     test.append(".")
 # A handler for another package, as moo/familiar-agent is one.

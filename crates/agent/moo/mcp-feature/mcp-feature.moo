@@ -1,15 +1,24 @@
-@create #65 named MCP,mcpedit
+@create $feature named MCP,mcpedit
 @property mcpedit.sessions 0 ""
 @property mcpedit.handle_map 0 ""
-@set mcpedit.feature_verbs to {"@sedit"}
+@set mcpedit.feature_verbs to {"@sedit", "@refresh-mcp"}
+@verb mcpedit:start_session this none this rxd
+@program mcpedit:start_session
+"Starts MCP 2.1 for a player. MCP clients answer with an authentication key (see :handle_line);";
+"other clients just show this one line.";
+{who} = args;
+if (caller != this && !caller_perms().wizard && caller_perms() != who)
+  return E_PERM;
+endif
+sessions = this:_sessions();
+sessions[who] = ["key" -> "", "pending" -> [], "packages" -> []];
+this.sessions = sessions;
+notify(who, "#$#mcp version: 2.1 to: 2.1");
+.
 @verb mcpedit:confunc this none this rxd
 @program mcpedit:confunc
-"Starts MCP 2.1 when a player with this feature connects. MCP clients answer with an";
-"authentication key (see :handle_line); other clients just show this one line.";
-sessions = this:_sessions();
-sessions[player] = ["key" -> "", "pending" -> [], "packages" -> []];
-this.sessions = sessions;
-notify(player, "#$#mcp version: 2.1 to: 2.1");
+"Starts MCP 2.1 when a player with this feature connects.";
+this:start_session(player);
 .
 @verb mcpedit:disfunc this none this rxd
 @program mcpedit:disfunc
@@ -18,6 +27,12 @@ sessions = this:_sessions();
 if (player in mapkeys(sessions))
   this.sessions = mapdelete(sessions, player);
 endif
+.
+@verb mcpedit:@refresh-mcp*-session any any any rxd
+@program mcpedit:@refresh-mcp
+"Usage:  @refresh-mcp";
+"Restarts your MCP 2.1 session and renegotiates packages with your client.";
+this:start_session(player);
 .
 @verb mcpedit:_sessions this none this rxd
 @program mcpedit:_sessions
