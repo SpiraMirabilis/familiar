@@ -81,8 +81,8 @@ impl familiar_agent::World for World<'_> {
         self.engine.agent_call(tool, args)
     }
 
-    fn last_lines(&self, n: usize) -> Vec<String> {
-        self.output.last_lines(n)
+    fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
+        self.output.last_lines(n, include_notices)
     }
 
     fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {

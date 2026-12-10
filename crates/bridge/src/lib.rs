@@ -68,6 +68,60 @@ impl Inbox {
     }
 }
 
+/// Recent lines of the world's window for agents (`world_output` / `search_output`).
+/// World/echo lines and client notices are capped separately so notice spam (e.g. `/mcp debug`)
+/// can't evict world output.
+#[derive(Default)]
+struct RecentOutput {
+    lines: VecDeque<(u64, String)>,
+    notices: VecDeque<(u64, String)>,
+    next_seq: u64,
+}
+
+impl RecentOutput {
+    fn push(&mut self, text: &str, notice: bool) {
+        let target = if notice { &mut self.notices } else { &mut self.lines };
+        for line in text.lines() {
+            if target.len() == familiar_agent::MAX_OUTPUT_LINES {
+                target.pop_front();
+            }
+            let seq = self.next_seq;
+            self.next_seq += 1;
+            target.push_back((seq, line.to_string()));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.lines.clear();
+        self.notices.clear();
+    }
+
+    fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
+        if !include_notices {
+            return self.lines.iter().skip(self.lines.len().saturating_sub(n)).map(|(_, l)| l.clone()).collect();
+        }
+        let mut out = Vec::with_capacity(n.min(self.lines.len() + self.notices.len()));
+        let mut a = self.lines.iter().rev().peekable();
+        let mut b = self.notices.iter().rev().peekable();
+        while out.len() < n {
+            match (a.peek(), b.peek()) {
+                (Some((sa, _)), Some((sb, _))) => {
+                    if sa >= sb {
+                        out.push(a.next().unwrap().1.clone());
+                    } else {
+                        out.push(b.next().unwrap().1.clone());
+                    }
+                }
+                (Some(_), None) => out.push(a.next().unwrap().1.clone()),
+                (None, Some(_)) => out.push(b.next().unwrap().1.clone()),
+                (None, None) => break,
+            }
+        }
+        out.reverse();
+        out
+    }
+}
+
 struct Session {
     engine: Engine,
     /// Bumped on each connect, so events from an old connection are dropped.
@@ -84,7 +138,7 @@ struct Session {
     /// The agent's terminal, when we run it.
     tty: Option<tty::Tty>,
     /// The last lines of the world's window as plain text, for agents (world_output).
-    recent: VecDeque<String>,
+    recent: RecentOutput,
 }
 
 struct State {
@@ -121,8 +175,8 @@ impl familiar_agent::World for AgentWorld<'_> {
         self.0.engine.agent_call(tool, args)
     }
 
-    fn last_lines(&self, n: usize) -> Vec<String> {
-        self.0.recent.iter().skip(self.0.recent.len().saturating_sub(n)).cloned().collect()
+    fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
+        self.0.recent.last_lines(n, include_notices)
     }
 
     fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {
@@ -295,7 +349,7 @@ impl State {
             let v = match output {
                 Output::Line { line, target } => {
                     if target == Target::Main {
-                        self.remember(id, &line.text);
+                        self.remember(id, &line.text, false);
                     }
                     let target = match target {
                         Target::Main => Value::Null,
@@ -305,11 +359,11 @@ impl State {
                 }
                 Output::Prompt { line, terminated } => json!({ "t": "prompt", "line": json::line(&line, &self.palette), "terminated": terminated }),
                 Output::Notice(text) => {
-                    self.remember(id, &text);
+                    self.remember(id, &text, true);
                     json!({ "t": "notice", "text": text })
                 }
                 Output::Echo(text) => {
-                    self.remember(id, &text);
+                    self.remember(id, &text, false);
                     json!({ "t": "echo", "text": text })
                 }
                 Output::Bell => json!({ "t": "bell" }),
@@ -320,7 +374,12 @@ impl State {
                 Output::PlaySound(path) => json!({ "t": "sound", "path": familiar_config::paths::expand(&path).to_string_lossy() }),
                 Output::OpenUri(uri) => json!({ "t": "open_uri", "uri": uri }),
                 Output::SetInput(text) => json!({ "t": "set_input", "text": text }),
-                Output::ClearOutput => json!({ "t": "clear" }),
+                Output::ClearOutput => {
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        session.recent.clear();
+                    }
+                    json!({ "t": "clear" })
+                }
                 Output::Reconnect => {
                     queue.extend(self.connect(id));
                     continue;
@@ -435,14 +494,9 @@ impl State {
     }
 
     /// Keeps a line of the world's window for agents, as plain text.
-    fn remember(&mut self, id: u64, text: &str) {
+    fn remember(&mut self, id: u64, text: &str, notice: bool) {
         let Some(session) = self.sessions.get_mut(&id) else { return };
-        for line in text.lines() {
-            if session.recent.len() == familiar_agent::MAX_OUTPUT_LINES {
-                session.recent.pop_front();
-            }
-            session.recent.push_back(line.to_string());
-        }
+        session.recent.push(text, notice);
     }
 
     /// `/agent [name]`, `/agent stop`, `/agent list`: what to show, and outputs to run through.
@@ -610,7 +664,7 @@ impl State {
         engine.set_agents_supported(flag(args, "agents") || run_agents);
         let inbox = Arc::new(Inbox { events: Mutex::default(), woken: AtomicBool::new(false), agent: Mutex::default() });
         self.inboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(id, inbox.clone());
-        let session = Session { engine, generation: 0, inbox, pending: Vec::new(), timer: None, agent: None, run_agents, tty: None, recent: VecDeque::new() };
+        let session = Session { engine, generation: 0, inbox, pending: Vec::new(), timer: None, agent: None, run_agents, tty: None, recent: RecentOutput::default() };
         self.sessions.insert(id, session);
         out.extend(self.start_scripting(id));
         let outputs = self.finish(id, out);
@@ -1212,6 +1266,41 @@ mod tests {
         let ended = call("agent.ended", &json!({ "id": id, "token": "old" })).unwrap();
         assert_eq!(ended["outputs"], json!([]));
         call("session.close", &json!({ "id": id })).unwrap();
+    }
+
+    #[test]
+    fn recent_output_excludes_notices_by_default_and_resists_flooding() {
+        let mut r = RecentOutput::default();
+        r.push("Welcome to the MOO.", false);
+        r.push("[agent] → look", true);
+        r.push("look", false); // echo
+        r.push("MCP ← #$#dns-com-familiar-agent-result id: 1", true);
+        r.push("You are in a room.", false);
+
+        assert_eq!(r.last_lines(10, false), ["Welcome to the MOO.", "look", "You are in a room."]);
+        assert_eq!(
+            r.last_lines(10, true),
+            [
+                "Welcome to the MOO.",
+                "[agent] → look",
+                "look",
+                "MCP ← #$#dns-com-familiar-agent-result id: 1",
+                "You are in a room.",
+            ]
+        );
+        assert_eq!(r.last_lines(2, false), ["look", "You are in a room."]);
+        assert_eq!(r.last_lines(2, true), ["MCP ← #$#dns-com-familiar-agent-result id: 1", "You are in a room."]);
+
+        // Heavy notice spam (e.g. /mcp debug) must not evict world/echo lines.
+        for i in 0..(familiar_agent::MAX_OUTPUT_LINES + 50) {
+            r.push(&format!("MCP ← line {i}"), true);
+        }
+        assert_eq!(r.last_lines(10, false), ["Welcome to the MOO.", "look", "You are in a room."]);
+        assert_eq!(r.last_lines(1, true), [format!("MCP ← line {}", familiar_agent::MAX_OUTPUT_LINES + 49)]);
+
+        r.clear();
+        assert!(r.last_lines(10, false).is_empty());
+        assert!(r.last_lines(10, true).is_empty());
     }
 
     #[test]

@@ -52,6 +52,8 @@ pub struct OutputView {
     /// How many style tags there may be before the ones no text uses are looked for.
     tag_limit: Cell<usize>,
     notice_tag: gtk::TextTag,
+    /// Unstyled marker applied only to client notices (unlike `notice_tag`, which also styles timestamps).
+    notice_line_tag: gtk::TextTag,
     echo_tag: gtk::TextTag,
     /// Start of the current prompt, including the newline before it.
     prompt_mark: gtk::TextMark,
@@ -99,8 +101,10 @@ impl OutputView {
             .foreground_rgba(&rgba(palette.foreground.blend(palette.background, 0.45)))
             .style(pango::Style::Italic)
             .build();
+        let notice_line_tag = gtk::TextTag::builder().build();
         let echo_tag = gtk::TextTag::builder().foreground_rgba(&rgba(palette.ansi[3])).build();
         buffer.tag_table().add(&notice_tag);
+        buffer.tag_table().add(&notice_line_tag);
         buffer.tag_table().add(&echo_tag);
         let prompt_mark = buffer.create_mark(None, &buffer.end_iter(), true);
 
@@ -118,6 +122,7 @@ impl OutputView {
             links: RefCell::default(),
             tag_limit: Cell::new(MIN_TAG_LIMIT),
             notice_tag,
+            notice_line_tag,
             echo_tag,
             prompt_mark,
             prompt: Cell::new(Prompt::None),
@@ -167,7 +172,7 @@ impl OutputView {
         let needle = prefix.to_lowercase();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for line in self.last_lines(200).into_iter().rev() {
+        for line in self.last_lines(200, true).into_iter().rev() {
             for word in line.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '\''))) {
                 if word.len() > prefix.len() && word.to_lowercase().starts_with(&needle) {
                     let key = word.to_lowercase();
@@ -494,7 +499,10 @@ impl OutputView {
 
     /// A client message, shown dimmed.
     pub fn notice(&self, text: &str) {
-        self.append_tagged(text, &self.notice_tag);
+        self.clear_partial();
+        let mut iter = self.start_line();
+        self.buffer.insert_with_tags(&mut iter, text, &[&self.notice_tag, &self.notice_line_tag]);
+        self.trim();
     }
 
     /// A command the user sent. It goes on the prompt's line, if there is a prompt.
@@ -509,16 +517,37 @@ impl OutputView {
     }
 
     /// The last `n` lines, as plain text, oldest first.
+    /// Client notices are excluded unless `include_notices` is true.
     #[cfg_attr(not(feature = "agents"), allow(dead_code))]
-    pub fn last_lines(&self, n: usize) -> Vec<String> {
-        // One line more than asked for, in case the text ends with a newline.
-        let want = i32::try_from(n).unwrap_or(i32::MAX).saturating_add(1);
-        let first = self.buffer.line_count().saturating_sub(want).max(0);
-        let start = self.buffer.iter_at_line(first).unwrap_or_else(|| self.buffer.start_iter());
-        let text = self.buffer.text(&start, &self.buffer.end_iter(), false);
-        let lines: Vec<&str> = text.trim_end_matches('\n').lines().collect();
-        // Without the placeholders that stand for pictures (avatars, inline images).
-        lines[lines.len().saturating_sub(n)..].iter().map(|l| l.replace("\u{fffc} ", "").replace('\u{fffc}', "")).collect()
+    pub fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
+        if n == 0 || self.buffer.char_count() == 0 {
+            return Vec::new();
+        }
+        let line_count = self.buffer.line_count();
+        let mut out = Vec::with_capacity(n.min(line_count.max(0) as usize));
+        for idx in (0..line_count).rev() {
+            let Some(start) = self.buffer.iter_at_line(idx) else { continue };
+            let end = if idx + 1 < line_count {
+                self.buffer.iter_at_line(idx + 1).unwrap_or_else(|| self.buffer.end_iter())
+            } else {
+                self.buffer.end_iter()
+            };
+            if idx + 1 == line_count && start == end {
+                continue;
+            }
+            if !include_notices && start.has_tag(&self.notice_line_tag) {
+                continue;
+            }
+            let raw = self.buffer.text(&start, &end, false);
+            let line = raw.trim_end_matches('\n');
+            // Without the placeholders that stand for pictures (avatars, inline images).
+            out.push(line.replace("\u{fffc} ", "").replace('\u{fffc}', ""));
+            if out.len() == n {
+                break;
+            }
+        }
+        out.reverse();
+        out
     }
 
     pub fn clear(&self) {

@@ -77,7 +77,8 @@ pub trait World {
     /// Sends a call to the world: its id, which the result comes back with.
     fn agent_call(&mut self, tool: &str, args: &Value) -> Result<u64, String>;
     /// The last `n` lines of the world's window, as plain text, oldest first.
-    fn last_lines(&self, n: usize) -> Vec<String>;
+    /// Client notices (`Output::Notice`) are excluded unless `include_notices` is true.
+    fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String>;
     /// Sends lines to the world as they are: a mark for [`World::agent_heard`]
     /// ([`familiar_engine::Engine::agent_send`]).
     fn agent_send(&mut self, lines: &[String]) -> Result<u64, String>;
@@ -398,7 +399,8 @@ impl Agents {
                             .and_then(Value::as_u64)
                             .map_or(50, |n| usize::try_from(n).unwrap_or(MAX_OUTPUT_LINES))
                             .clamp(1, MAX_OUTPUT_LINES);
-                        let _ = reply.send((true, world.last_lines(n).join("\n")));
+                        let include_notices = args.get("include_notices").and_then(Value::as_bool).unwrap_or(false);
+                        let _ = reply.send((true, world.last_lines(n, include_notices).join("\n")));
                         return;
                     }
                     SEARCH_OUTPUT => {
@@ -406,7 +408,8 @@ impl Agents {
                         let use_regex = args.get("regex").and_then(Value::as_bool).unwrap_or(false);
                         let case_sensitive = args.get("case_sensitive").and_then(Value::as_bool).unwrap_or(false);
                         let limit = args.get("limit").and_then(Value::as_u64).map_or(50, |n| n as usize);
-                        let lines = world.last_lines(MAX_OUTPUT_LINES);
+                        let include_notices = args.get("include_notices").and_then(Value::as_bool).unwrap_or(false);
+                        let lines = world.last_lines(MAX_OUTPUT_LINES, include_notices);
                         let out = match familiar_engine::search_lines(&lines, pattern, use_regex, case_sensitive, limit) {
                             Ok(found) if found.is_empty() => (true, "(no matching lines)".into()),
                             Ok(found) => {
@@ -927,8 +930,11 @@ mod tests {
             self.sent.push((tool.into(), args.clone()));
             Ok(self.sent.len() as u64)
         }
-        fn last_lines(&self, n: usize) -> Vec<String> {
-            let lines: Vec<String> = (1..=3).map(|i| format!("line {i}")).collect();
+        fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
+            let mut lines: Vec<String> = (1..=3).map(|i| format!("line {i}")).collect();
+            if include_notices {
+                lines.push("[agent] → look".into());
+            }
             lines[lines.len().saturating_sub(n)..].to_vec()
         }
         fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {
@@ -959,6 +965,18 @@ mod tests {
         let (request, mut answer) = call(WORLD_OUTPUT, serde_json::json!({"lines": 2}));
         agents.answer(request, Some(&mut world));
         assert_eq!(answer.try_recv().unwrap(), (true, "line 2\nline 3".into()));
+
+        let (request, mut answer) = call(WORLD_OUTPUT, serde_json::json!({"lines": 2, "include_notices": true}));
+        agents.answer(request, Some(&mut world));
+        assert_eq!(answer.try_recv().unwrap(), (true, "line 3\n[agent] → look".into()));
+
+        let (request, mut answer) = call(SEARCH_OUTPUT, serde_json::json!({"pattern": "[agent]"}));
+        agents.answer(request, Some(&mut world));
+        assert_eq!(answer.try_recv().unwrap(), (true, "(no matching lines)".into()));
+
+        let (request, mut answer) = call(SEARCH_OUTPUT, serde_json::json!({"pattern": "[agent]", "include_notices": true}));
+        agents.answer(request, Some(&mut world));
+        assert_eq!(answer.try_recv().unwrap(), (true, "4: [agent] → look".into()));
 
         // A call waits for the world's result.
         let (request, mut answer) = call("look", serde_json::json!({"at": "me"}));
@@ -1008,7 +1026,7 @@ mod tests {
             fn agent_call(&mut self, _tool: &str, _args: &Value) -> Result<u64, String> {
                 Ok(1)
             }
-            fn last_lines(&self, n: usize) -> Vec<String> {
+            fn last_lines(&self, n: usize, _include_notices: bool) -> Vec<String> {
                 self.lines[self.lines.len().saturating_sub(n)..].to_vec()
             }
             fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {

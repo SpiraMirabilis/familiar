@@ -330,8 +330,8 @@ impl familiar_agent::World for Session {
         self.engine.agent_call(tool, args)
     }
 
-    fn last_lines(&self, n: usize) -> Vec<String> {
-        self.output.last_lines(n).into_iter().map(str::to_string).collect()
+    fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
+        self.output.last_lines(n, include_notices).into_iter().map(str::to_string).collect()
     }
 
     fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {

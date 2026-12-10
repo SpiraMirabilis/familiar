@@ -414,8 +414,18 @@ impl Buffer {
     }
 
     /// The text of the last `n` lines, oldest first.
-    pub fn last_lines(&self, n: usize) -> Vec<&str> {
-        self.entries.iter().skip(self.entries.len().saturating_sub(n)).map(|e| e.line.text.as_str()).collect()
+    /// Client notices are excluded unless `include_notices` is true.
+    pub fn last_lines(&self, n: usize, include_notices: bool) -> Vec<&str> {
+        let mut lines: Vec<&str> = self
+            .entries
+            .iter()
+            .rev()
+            .filter(|e| include_notices || e.kind != Kind::Notice)
+            .take(n)
+            .map(|e| e.line.text.as_str())
+            .collect();
+        lines.reverse();
+        lines
     }
 
     pub fn entry(&self, seq: u64) -> Option<&Entry> {
@@ -660,8 +670,23 @@ mod tests {
 
         b.show_timestamps = true;
         b.push(StyledLine::plain("stamped"), Kind::Server);
-        let last = b.last_lines(1)[0];
+        let last = b.last_lines(1, false)[0];
         assert!(last.starts_with('[') && last.ends_with("] stamped"), "{last}");
+    }
+
+    #[test]
+    fn last_lines_filters_notices_by_default_and_keeps_echoes() {
+        let mut b = Buffer::new(100);
+        b.push(StyledLine::plain("Welcome."), Kind::Server);
+        b.notice("[agent] → look");
+        b.push(StyledLine::plain("look"), Kind::Echo);
+        b.notice("MCP ← #$#mcp-negotiate");
+        b.push(StyledLine::plain("A quiet room."), Kind::Server);
+
+        assert_eq!(b.last_lines(10, false), ["Welcome.", "look", "A quiet room."]);
+        assert_eq!(b.last_lines(2, false), ["look", "A quiet room."]);
+        assert_eq!(b.last_lines(10, true), ["Welcome.", "[agent] → look", "look", "MCP ← #$#mcp-negotiate", "A quiet room."]);
+        assert_eq!(b.last_lines(2, true), ["MCP ← #$#mcp-negotiate", "A quiet room."]);
     }
 
     #[test]
