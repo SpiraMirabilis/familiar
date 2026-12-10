@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.1 (2026-12-10)
+
+Agent output filtering and expanded MOO agent & MCP tools.
+
+- LLM agents:
+  - `world_output` and `search_output` now exclude client notices (`[agent]` activity, `/mcp debug`,
+    `/gmcp debug`, slash-command output, etc.) by default while keeping `Output::Echo`, with an
+    opt-in `include_notices: true` parameter across GTK, TUI, macOS, and Windows.
+- MOO packages (`familiar-agent` & `mcp-feature`):
+  - Added `edit_verb` (single and atomic multi-range edits), `move`, `contents`, `children`,
+    `set_property_info`, `clear_property`, `delete_property`, `list_tasks`, and `kill_task` to
+    `agent_tools.moo`, plus 1-based line numbers and line-range slicing in `list_verb`.
+  - Added `@refresh-mcp` (`start_session(who)`) to `mcp-feature.moo` and replaced hardcoded `#65`
+    with `$feature` when creating the MCP feature object.
+
 ## 0.8.0 (2026-12-02)
 
 Major reliability, mapper, scripting, agent, desktop/TUI UX, and CI/packaging release.

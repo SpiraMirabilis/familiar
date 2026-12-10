@@ -68,6 +68,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.8.1" date="2026-12-10">
+      <description>
+        <p>Agent output notice filtering and expanded MOO agent and MCP tools.</p>
+        <ul>
+          <li>world_output and search_output exclude client notices ([agent] lines, /mcp debug, slash-command output) by default while keeping command echoes, with an opt-in include_notices parameter</li>
+          <li>Expanded MOO agent_tools with line-range edit_verb, property/move/task/inspection tools, and line numbers in list_verb</li>
+          <li>Added @refresh-mcp session renegotiation and $feature creation syntax in mcp-feature.moo</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.0" date="2026-12-02">
       <description>
         <p>Major connection, mapper, scripting, LLM agent, and desktop/terminal UX release.</p>
