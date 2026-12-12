@@ -712,6 +712,28 @@ pub fn agent_audit_path() -> PathBuf {
     data_dir().join("agents").join("audit.jsonl")
 }
 
+fn identity_path(world: &str) -> PathBuf {
+    world_path("identities", world, "world", ".id")
+}
+
+/// A display-name-independent identifier shared by local sessions and drafts.
+pub fn world_id(world: &str) -> std::io::Result<String> {
+    use std::hash::{BuildHasher, Hasher};
+    let path = identity_path(world);
+    paths::ensure_private_dir(path.parent().unwrap())?;
+    let _lock = lock_for_update(&path)?;
+    match std::fs::read_to_string(&path) {
+        Ok(id) if id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit()) => Ok(id),
+        Ok(_) => Err(std::io::Error::other("Invalid world identity")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let id = format!("{:016x}", std::collections::hash_map::RandomState::new().build_hasher().finish());
+            paths::write_atomic_private(&path, id.as_bytes())?;
+            Ok(id)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// Moves what's kept under a world's name (its map, history, script store, agent folder) when the
 /// world is renamed, unless the new name already has its own. Open sessions should save their map
 /// first.
@@ -720,6 +742,7 @@ pub fn rename_world_files(from: &str, to: &str) {
         (map_path(from), map_path(to)),
         (history_path(from), history_path(to)),
         (store_path(from), store_path(to)),
+        (identity_path(from), identity_path(to)),
         (agent_dir(from), agent_dir(to)),
     ] {
         if old != new && old.exists() && !new.exists() {

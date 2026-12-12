@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 
 pub use server::{
-    AgentRequest, AgentServer, Ask, GET_STATS, GET_VARIABLES, MAP_INFO, SEARCH_OUTPUT, SEND_COMMAND, SESSION_INFO, WORLD_OUTPUT,
+    AgentRequest, AgentServer, Ask, GET_STATS, GET_VARIABLES, PROPOSE, MAP_INFO, SEARCH_OUTPUT, SEND_COMMAND, SESSION_INFO, WORLD_OUTPUT,
 };
 
 /// The most lines `world_output` returns.
@@ -103,6 +103,9 @@ pub trait World {
     /// Stat panes for the `get_stats` tool.
     fn stats_info(&self) -> Value {
         json!({})
+    }
+    fn propose(&mut self, _args: &Value) -> Result<String, String> {
+        Err("Client proposals unavailable".into())
     }
     /// Non-secret variables for the `get_variables` tool.
     fn variables_info(&self) -> Value {
@@ -450,6 +453,12 @@ impl Agents {
                     let msg = format!("Agent is in read-only mode (world tool `{tool}` is blocked)");
                     self.audit(request.session, &world_name, &tool, false, &msg);
                     let _ = reply.send((false, msg));
+                    return;
+                }
+                if tool == PROPOSE {
+                    let result = world.propose(&args);
+                    self.audit(request.session, &world_name, &tool, result.is_ok(), "client proposal");
+                    let _ = reply.send((result.is_ok(), result.unwrap_or_else(|e| e)));
                     return;
                 }
                 self.calls.retain(|_, tx| !tx.is_closed());

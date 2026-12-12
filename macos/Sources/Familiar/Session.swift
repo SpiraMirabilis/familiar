@@ -174,8 +174,11 @@ final class Session: ObservableObject {
         _ = call("session.resize", ["cols": .of(cols), "rows": .of(rows)])
     }
 
-    /// False if it couldn't be sent (not connected, or this session has closed): the editor
-    /// then still holds the only copy.
+    func autosave(_ request: JSON, content: String) {
+        guard !closed else { return }
+        _ = call("session.autosave", ["request": request, "content": .of(content)])
+    }
+
     func saveEdit(_ request: JSON, content: String) -> Bool {
         var sent = request
         sent["content"] = .of(content)
@@ -322,6 +325,10 @@ final class Session: ObservableObject {
         defer { output.storage.endEditing() }
         for o in outputs {
             switch o["t"].string {
+            case "report":
+                let name = o["name"].string
+                spawn(name).clear()
+                showPanel(.spawn(name), select: true)
             case "line":
                 if let target = o["target"].optionalString {
                     spawn(target).appendLine(o["line"])

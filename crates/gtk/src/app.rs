@@ -176,7 +176,7 @@ impl AppState {
     /// Saves in a moment, for changes that can come many to the second (a trigger or script
     /// setting a variable on every line) and that neither the styles nor the shortcuts depend
     /// on. Writing the file and restyling every widget for each one would stall the output.
-    pub fn save_soon(self: &Rc<Self>) -> Result<(), String> {
+    pub fn save_soon(self: &Rc<Self>, failed: impl FnOnce(&str) + 'static) -> Result<(), String> {
         if let Some(e) = &self.load_error {
             return Err(format!("Not saving: the config file couldn't be read ({e})"));
         }
@@ -186,7 +186,7 @@ impl AppState {
                 let Some(this) = weak.upgrade() else { return };
                 this.pending_write.borrow_mut().take();
                 if let Err(e) = this.write() {
-                    glib::g_warning!("familiar", "Couldn't save the config: {e}");
+                    failed(&format!("Could not save settings: {e}. Use /retry."));
                 }
             });
             *self.pending_write.borrow_mut() = Some(id);

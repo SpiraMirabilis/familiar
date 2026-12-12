@@ -75,6 +75,10 @@ fn summarize(args: &serde_json::Value) -> String {
 }
 
 impl Engine {
+    pub fn agent_finished(&mut self) {
+        self.catch_up("Agent finished", None, Some("Agents"));
+    }
+
     /// The tools the server offers, or None if it doesn't speak dns-com-familiar-agent (or the
     /// frontend can't run agents, so it wasn't offered).
     pub fn agent_tools(&self) -> Option<&[AgentTool]> {
@@ -202,6 +206,8 @@ impl Engine {
                         "to": e.to,
                         "weight": e.weight,
                         "locked": e.locked,
+                        "unavailable": e.unavailable,
+                        "requires": e.requires,
                         "door_cmd": e.door_cmd,
                     })
                 })
@@ -237,7 +243,7 @@ impl Engine {
             let Some(&to) = found.first() else {
                 return serde_json::json!({ "error": format!("no room matching {d}") });
             };
-            match self.map.walk_steps(from, to) {
+            match self.map.route_with(from, to, |s| self.meets(s)) {
                 Some(steps) => serde_json::json!({
                     "destination": to,
                     "steps": steps.into_iter().map(|(cmd, _)| cmd).collect::<Vec<_>>(),
@@ -369,6 +375,7 @@ impl Engine {
             } else {
                 format!("failed: {}", content.lines().find(|l| !l.trim().is_empty()).unwrap_or("no reason given"))
             };
+            self.catch_up(&format!("{} {}", call.tool, if ok { "completed" } else { "failed" }), None, Some("Agents"));
             let args = if call.summary.is_empty() { String::new() } else { format!(" {}", call.summary) };
             out.push(Output::Notice(format!("[agent] {}{args} → {outcome}", call.tool)));
             if call.show == Show::Full {

@@ -113,7 +113,10 @@ impl SessionView {
     pub fn new(state: Rc<AppState>, world: World, character: Option<Character>) -> Rc<Self> {
         let font_class = crate::app::world_class(&world.name);
         let history_key = if world.name.is_empty() { format!("{}:{}", world.host, world.port) } else { world.name.clone() };
-        let (mut engine, notices) = Engine::new(&state.config.borrow(), world, character);
+        let (mut engine, mut notices) = Engine::new(&state.config.borrow(), world, character);
+        if let Err(e) = engine.enable_workspace() {
+            notices.push(familiar_engine::Output::Notice(format!("Draft recovery unavailable: {e}")));
+        }
         engine.set_webviews_supported(cfg!(feature = "webview"));
         engine.set_agents_supported(cfg!(feature = "agents"));
         #[cfg(feature = "agents")]
@@ -654,6 +657,12 @@ impl SessionView {
                     self.output.append_line(&line);
                     self.to_pages(|| PageEvent::Display(&line.text));
                 }
+                Output::ShowReport(name) => {
+                    let view = self.spawn(&name);
+                    view.clear();
+                    self.side.set_visible(true);
+                    self.select_side_tab(&view.scrolled);
+                }
                 Output::Line { line, target: Target::Spawn(name) } => self.spawn(&name).append_line(&line),
                 Output::Prompt { line, terminated } => self.output.set_prompt(&line, terminated),
                 Output::Notice(text) => self.output.notice(&text),
@@ -688,11 +697,21 @@ impl SessionView {
                     self.output.notice("Restarting scripting");
                     self.start_scripting();
                 }
+                Output::RetryConfig => {
+                    if let Err(e) = self.state.save() { self.output.notice(&e); }
+                }
+                Output::AddTrigger { scope, rule } => {
+                    if let Some(rules) = self.state.config.borrow_mut().rules_mut(&scope) { rules.triggers.push(*rule); }
+                    if let Err(e) = self.state.worlds_edited(None) { self.output.notice(&e); }
+                }
                 Output::VariablesChanged { scope, variables } => {
                     if let Some(rules) = self.state.config.borrow_mut().rules_mut(&scope) {
                         rules.variables = variables;
                     }
-                    if let Err(e) = self.state.save_soon() {
+                    let weak = Rc::downgrade(self);
+                    if let Err(e) = self.state.save_soon(move |message| {
+                        if let Some(this) = weak.upgrade() { this.output.notice(message); }
+                    }) {
                         self.output.notice(&e);
                     }
                 }
@@ -906,6 +925,21 @@ impl SessionView {
                 (false, true) => Err("see the world's window".into()),
             }
         });
+        let weak = Rc::downgrade(self);
+        let draft = request.clone();
+        let pending = Rc::new(std::cell::Cell::new(false));
+        editor.buffer.connect_changed(move |buffer| {
+            if pending.replace(true) { return; }
+            let (weak, draft, buffer, pending) = (weak.clone(), draft.clone(), buffer.clone(), pending.clone());
+            glib::timeout_add_local_once(std::time::Duration::from_millis(400), move || {
+                pending.set(false);
+                if let Some(this) = weak.upgrade() {
+                    let text = buffer.text(&buffer.start_iter(), &buffer.end_iter(), true);
+                    let result = this.engine.borrow().autosave(&draft, &text);
+                    if let Err(e) = result { this.apply(vec![Output::Notice(format!("Draft save failed: {e}"))]); }
+                }
+            });
+        });
         self.editors.borrow_mut().retain(|_, e| e.strong_count() > 0);
         self.editors.borrow_mut().insert(request.reference.clone(), Rc::downgrade(&editor));
         self.all_editors.borrow_mut().retain(|e| e.strong_count() > 0);
@@ -1099,7 +1133,6 @@ impl SessionView {
     }
 
     /// Shows a tab of the side dock.
-    #[cfg(feature = "agents")]
     fn select_side_tab(&self, widget: &impl IsA<gtk::Widget>) {
         if let Some(n) = self.side.page_num(widget) {
             self.side.set_current_page(Some(n));

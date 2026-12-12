@@ -7,9 +7,8 @@ use familiar_net::{ConnectOptions, Encoding, SessionEvent, SessionOptions, spawn
 use familiar_telnet::{cmd::*, opt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc::UnboundedReceiver;
 
-async fn next_event(rx: &mut UnboundedReceiver<SessionEvent>) -> SessionEvent {
+async fn next_event(rx: &mut familiar_net::Events) -> SessionEvent {
     loop {
         let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out").expect("closed");
         if !matches!(ev, SessionEvent::TelnetOption { .. }) {

@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use familiar_config::{Config, World};
 use familiar_engine::keymap::{Platform, Scope};
 use familiar_engine::{EditRequest, KeyChord, Keymap, Output, Status};
+#[cfg(test)]
 use familiar_net::SessionEvent;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Position, Rect};
@@ -26,7 +27,7 @@ use crate::input::{Input, clean_paste};
 use crate::session::{Effect, Panel, Session};
 
 /// An event from a connection: (session id, connection generation, event).
-pub type NetEvent = (u64, u64, SessionEvent);
+pub type NetEvent = (u64, u64, familiar_net::Delivery);
 
 /// Commands only the terminal client has.
 pub const TUI_COMMANDS: &[(&str, &str)] = &[
@@ -529,7 +530,7 @@ impl App {
         let (mut events, out) = s.engine.connect();
         let tx = self.net_tx.clone();
         tokio::spawn(async move {
-            while let Some(event) = events.recv().await {
+            while let Some(event) = events.delivery().await {
                 if tx.send((id, generation, event)).is_err() {
                     break;
                 }
@@ -542,6 +543,13 @@ impl App {
         let Some(tab) = self.tabs.get(self.active).cloned() else { return };
         match tab {
             Tab::Main(id) => {
+                if let Some(i) = self.session_index(id) {
+                    let engine = &mut self.sessions[i].engine;
+                    if let Err(e) = engine.save_map().and_then(|_| engine.retry_store()) {
+                        self.toast(&format!("Tab kept open: {e}. Use /retry."));
+                        return;
+                    }
+                }
                 // An editor beside the world goes with it.
                 let docked: Vec<u64> = self.editors.iter().filter(|e| e.docked == Some(id)).map(|e| e.id).collect();
                 for editor in docked {
@@ -554,9 +562,6 @@ impl App {
                 self.agents.forget(id);
                 if let Some(i) = self.session_index(id) {
                     let mut s = self.sessions.remove(i);
-                    if let Err(e) = s.engine.save_map() {
-                        self.toast(&e);
-                    }
                     s.engine.disconnect();
                     if s.logging {
                         s.engine.toggle_log();
@@ -590,7 +595,7 @@ impl App {
             let _ = editor.discard();
         }
         for s in &mut self.sessions {
-            if let Err(e) = s.engine.save_map() {
+            if let Err(e) = s.engine.save_map().and_then(|_| s.engine.retry_store()) {
                 eprintln!("{e}");
             }
             s.engine.disconnect();
@@ -608,7 +613,7 @@ impl App {
         if self.sessions[idx].generation != generation {
             return;
         }
-        let out = self.sessions[idx].engine.handle_event(event);
+        let out = self.sessions[idx].engine.handle_event(event.event);
         self.apply(idx, out);
     }
 
@@ -804,7 +809,7 @@ mod tests {
             app.sessions.push(s);
             app.tabs.push(Tab::Main(id));
         }
-        for cmd in ["/triggers off", "/triggers groups", "/aliases off"] {
+        for cmd in ["/triggers off", "/triggers groups", "/aliases off", "/inbox", "/trace on", "/proposal", "/draft", "/retry", "/map preview Gate", "//quit"] {
             assert!(!app.client_command(cmd));
         }
         for (idx, cmd) in [(0, "/timestamps on"), (1, "/speech on")] {

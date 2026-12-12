@@ -86,7 +86,7 @@ fn install_languages() {
 pub struct CodeEditor {
     pub window: adw::Window,
     view: sourceview5::View,
-    buffer: sourceview5::Buffer,
+    pub(crate) buffer: sourceview5::Buffer,
     title: adw::WindowTitle,
     name: String,
     language: RefCell<Option<String>>,

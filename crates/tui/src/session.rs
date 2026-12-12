@@ -23,6 +23,8 @@ pub enum Effect {
     Speak(String),
     SpeechStop,
     /// Save variables to the config.
+    AddTrigger { scope: familiar_config::Scope, rule: Box<familiar_config::Trigger> },
+    RetryConfig,
     Variables { scope: familiar_config::Scope, variables: BTreeMap<String, String> },
     Settings(familiar_config::Settings),
     /// Open a puppet's tab (and switch to it if `focus`).
@@ -97,7 +99,10 @@ pub struct Session {
 impl Session {
     pub fn new(id: u64, config: &Config, world: World, character: Option<Character>) -> (Self, Vec<Output>) {
         let history_key = if world.name.is_empty() { format!("{}:{}", world.host, world.port) } else { world.name.clone() };
-        let (mut engine, out) = Engine::new(config, world, character);
+        let (mut engine, mut out) = Engine::new(config, world, character);
+        if let Err(e) = engine.enable_workspace() {
+            out.push(familiar_engine::Output::Notice(format!("Draft recovery unavailable: {e}")));
+        }
         engine.set_agents_supported(true);
         engine.set_keymap_platform(familiar_engine::keymap::Platform::Terminal);
         let s = &config.settings;
@@ -194,6 +199,10 @@ impl Session {
                     self.prompt = None;
                     self.output.push(line, Kind::Server);
                 }
+                Output::ShowReport(name) => {
+                    self.spawn_mut(&name).0.buffer.clear();
+                    effects.push(Effect::ShowPanel(Panel::Spawn(name)));
+                }
                 Output::Line { line, target: Target::Spawn(name) } => {
                     let (pane, new) = self.spawn_mut(&name);
                     pane.buffer.push(line, Kind::Server);
@@ -238,6 +247,8 @@ impl Session {
                 Output::ClearOutput => self.output.clear(),
                 Output::Reconnect => effects.push(Effect::Reconnect),
                 Output::ReloadScripts => effects.push(Effect::ReloadScripts),
+                Output::RetryConfig => effects.push(Effect::RetryConfig),
+                Output::AddTrigger { scope, rule } => effects.push(Effect::AddTrigger { scope, rule }),
                 Output::VariablesChanged { scope, variables } => effects.push(Effect::Variables { scope, variables }),
                 Output::LoggingChanged(path) => {
                     self.logging = path.is_some();
@@ -357,6 +368,10 @@ impl familiar_agent::World for Session {
 
     fn stats_info(&self) -> serde_json::Value {
         self.engine.agent_stats_info()
+    }
+
+    fn propose(&mut self, args: &serde_json::Value) -> Result<String, String> {
+        self.engine.propose(args)
     }
 
     fn variables_info(&self) -> serde_json::Value {

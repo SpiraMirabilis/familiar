@@ -9,6 +9,8 @@ mod transport;
 pub use bouncer::{BouncerOptions, BouncerRequest, LoginStep, login_script};
 pub use encoding::Encoding;
 pub use familiar_telnet::{mtts, opt, option_name};
+mod events;
+pub use events::{Delivery, Events};
 pub use session::{SessionCommand, SessionEvent, SessionHandle, SessionOptions, spawn_session};
 pub use transport::{ConnectOptions, Stream, connect};
 

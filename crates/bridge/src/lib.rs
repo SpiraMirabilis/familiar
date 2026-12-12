@@ -2,15 +2,14 @@
 //! app (Swift) and the Windows app (C#).
 //!
 //! There is one entry point, [`familiar_call`]: a method name and JSON arguments in, JSON out.
-//! The engine isn't thread-safe and doesn't need to be: every call is made on the main thread,
-//! as in the GTK client. Network traffic arrives on background threads; when a session has
-//! some, the `wake` callback fires and the app calls `session.poll` from the main thread to
-//! run it through the engine and collect what to show.
+//! Native calls arrive on the main thread. One worker per session owns the engine,
+//! executes scripts and wakes the app when a batch is ready for session.poll.
 //!
 //! Methods that may be called from any thread are marked "(any thread)" in [`call`].
 
 mod json;
 mod tty;
+mod worker;
 #[cfg(windows)]
 mod windows;
 
@@ -26,7 +25,7 @@ use familiar_agent::{AgentRequest, Agents};
 use familiar_ansi::{AnsiParser, Palette};
 use familiar_config::{Address, Config, World};
 use familiar_engine::{Engine, KeyChord, Keymap, Output, Target, keymap};
-use familiar_net::SessionEvent;
+use familiar_net::Delivery;
 use serde_json::{Value, json};
 
 /// The most network events handled by one `session.poll`, so a flood can't freeze the window.
@@ -51,7 +50,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 /// What a session's background tasks share with it.
 struct Inbox {
     /// Network events, each with the connection (generation) it came from.
-    events: Mutex<VecDeque<(u64, SessionEvent)>>,
+    events: Mutex<VecDeque<worker::Batch>>,
     /// A wake has been sent and not yet answered by a poll.
     woken: AtomicBool,
     /// LLM agents' requests of this world, answered at the next poll.
@@ -123,7 +122,8 @@ impl RecentOutput {
 }
 
 struct Session {
-    engine: Engine,
+    engine: worker::Worker,
+    tools: Option<Vec<familiar_engine::AgentTool>>,
     /// Bumped on each connect, so events from an old connection are dropped.
     generation: u64,
     inbox: Arc<Inbox>,
@@ -159,6 +159,7 @@ struct State {
     search_path_set: bool,
     /// Debounces `VariablesChanged` writes so rapid script mutations don't rewrite `config.toml` synchronously.
     vars_dirty_since: Option<Instant>,
+    save_failed: bool,
 }
 
 type Reply = Result<Value, String>;
@@ -168,11 +169,12 @@ struct AgentWorld<'a>(&'a mut Session);
 
 impl familiar_agent::World for AgentWorld<'_> {
     fn agent_tools(&self) -> Option<&[familiar_engine::AgentTool]> {
-        self.0.engine.agent_tools()
+        self.0.tools.as_deref()
     }
 
     fn agent_call(&mut self, tool: &str, args: &Value) -> Result<u64, String> {
-        self.0.engine.agent_call(tool, args)
+        let (tool, args) = (tool.to_owned(), args.clone());
+        self.0.engine.call(move |e| e.agent_call(&tool, &args))
     }
 
     fn last_lines(&self, n: usize, include_notices: bool) -> Vec<String> {
@@ -180,35 +182,42 @@ impl familiar_agent::World for AgentWorld<'_> {
     }
 
     fn agent_send(&mut self, lines: &[String]) -> Result<u64, String> {
-        self.0.engine.agent_send(lines)
+        let lines = lines.to_vec();
+        self.0.engine.call(move |e| e.agent_send(&lines))
     }
 
     fn agent_heard(&self, mark: u64) -> familiar_engine::AgentHeard {
-        self.0.engine.agent_heard(mark)
+        self.0.engine.call(move |e| e.agent_heard(mark))
     }
 
     fn world_name(&self) -> String {
-        self.0.engine.world().name.clone()
+        self.0.engine.call(move |e| e.world().name.clone())
     }
 
     fn agent_policy(&self) -> familiar_agent::AgentPolicy {
-        familiar_agent::AgentPolicy::from_settings(self.0.engine.settings(), Some(self.0.engine.agent_read_only()))
+        self.0.engine.call(|e| familiar_agent::AgentPolicy::from_settings(e.settings(), Some(e.agent_read_only())))
     }
 
     fn session_info(&self) -> Value {
-        self.0.engine.agent_session_info()
+        self.0.engine.call(move |e| e.agent_session_info())
     }
 
     fn map_info(&self, query: Option<&str>, destination: Option<&str>) -> Value {
-        self.0.engine.agent_map_info(query, destination)
+        let (q, d) = (query.map(str::to_owned), destination.map(str::to_owned));
+        self.0.engine.call(move |e| e.agent_map_info(q.as_deref(), d.as_deref()))
     }
 
     fn stats_info(&self) -> Value {
-        self.0.engine.agent_stats_info()
+        self.0.engine.call(move |e| e.agent_stats_info())
+    }
+
+    fn propose(&mut self, args: &serde_json::Value) -> Result<String, String> {
+        let args = args.clone();
+        self.0.engine.call(move |e| e.propose(&args))
     }
 
     fn variables_info(&self) -> Value {
-        self.0.engine.agent_variables_info()
+        self.0.engine.call(move |e| e.agent_variables_info())
     }
 }
 
@@ -274,6 +283,7 @@ impl State {
             inboxes,
             search_path_set: false,
             vars_dirty_since: None,
+            save_failed: false,
         }
     }
 
@@ -304,37 +314,27 @@ impl State {
 
     fn start_scripting(&mut self, id: u64) -> Vec<Output> {
         let Some(session) = self.sessions.get_mut(&id) else { return Vec::new() };
-        let host = match familiar_script::JsHost::new() {
-            Ok(host) => host,
-            Err(e) => return vec![Output::Notice(format!("Scripting is unavailable: {e}"))],
-        };
-        let mut out = session.engine.set_script_host(Box::new(host));
-        for path in session.engine.startup_scripts() {
-            out.push(Output::Notice(format!("Running {}", familiar_config::paths::display(&path))));
-            out.extend(session.engine.load_script(&path));
-        }
-        out
+        session.engine.call(|engine| {
+            let host = match familiar_script::JsHost::new() {
+                Ok(host) => host,
+                Err(e) => return vec![Output::Notice(format!("Scripting is unavailable: {e}"))],
+            };
+            let mut out = engine.set_script_host(Box::new(host));
+            for path in engine.startup_scripts() {
+                out.push(Output::Notice(format!("Running {}", familiar_config::paths::display(&path))));
+                out.extend(engine.load_script(&path));
+            }
+            out
+        })
     }
 
     fn connect(&mut self, id: u64) -> Vec<Output> {
         let Some(session) = self.sessions.get_mut(&id) else { return Vec::new() };
-        if session.engine.is_connected() {
+        if session.engine.call(move |e| e.is_connected()) {
             return Vec::new();
         }
-        let (mut events, out) = {
-            let _guard = runtime().enter();
-            session.engine.connect()
-        };
         session.generation += 1;
-        let generation = session.generation;
-        let inbox = session.inbox.clone();
-        runtime().spawn(async move {
-            while let Some(event) = events.recv().await {
-                inbox.events.lock().unwrap().push_back((generation, event));
-                inbox.wake(id);
-            }
-        });
-        out
+        session.engine.connect(id, session.generation, &session.inbox)
     }
 
     /// Turns the engine's outputs into JSON for the app, doing the ones that are ours to do
@@ -347,6 +347,7 @@ impl State {
         let mut settings_changed = false;
         while let Some(output) = queue.pop_front() {
             let v = match output {
+                Output::ShowReport(name) => json!({ "t": "report", "name": name }),
                 Output::Line { line, target } => {
                     if target == Target::Main {
                         self.remember(id, &line.text, false);
@@ -387,6 +388,15 @@ impl State {
                 Output::ReloadScripts => {
                     queue.push_back(Output::Notice("Restarting scripting".into()));
                     queue.extend(self.start_scripting(id));
+                    continue;
+                }
+                Output::RetryConfig => { config_changed = true; continue; }
+                Output::AddTrigger { scope, rule } => {
+                    if let Some(rules) = self.config.rules_mut(&scope) {
+                        rules.triggers.push(*rule);
+                        config_changed = true;
+                        self.reload_sessions();
+                    }
                     continue;
                 }
                 Output::VariablesChanged { scope, variables } => {
@@ -430,7 +440,8 @@ impl State {
                     queue.extend(more);
                     continue;
                 }
-                Output::AgentTools(_) => {
+                Output::AgentTools(tools) => {
+                    if let Some(session) = self.sessions.get_mut(&id) { session.tools = (!tools.is_empty()).then_some(tools); }
                     self.agents.tools_changed(id);
                     continue;
                 }
@@ -454,8 +465,10 @@ impl State {
         }
         if config_changed {
             self.vars_dirty_since = None;
-            if let Err(e) = self.save() {
-                shown.push(json!({ "t": "notice", "text": e }));
+            let saved = self.save();
+            self.save_failed = saved.is_err();
+            if let Err(e) = saved {
+                shown.push(json!({ "t": "notice", "text": format!("{e}. Use /retry.") }));
             }
             shown.push(json!({ "t": "config_changed" }));
         } else if vars_changed {
@@ -512,15 +525,15 @@ impl State {
             },
             "readonly" | "ro" => match rest.trim().to_ascii_lowercase().as_str() {
                 "" => {
-                    let on = session.engine.agent_read_only();
+                    let on = session.engine.call(move |e| e.agent_read_only());
                     notice(format!("Agent read-only mode is {} (/agent readonly on|off)", if on { "on" } else { "off" }))
                 }
                 "on" | "true" | "1" => {
-                    session.engine.set_agent_read_only(true);
+                    session.engine.call(move |e| e.set_agent_read_only(true));
                     notice("Agent read-only mode is on (commands and world tools are blocked)".into())
                 }
                 "off" | "false" | "0" => {
-                    session.engine.set_agent_read_only(false);
+                    session.engine.call(move |e| e.set_agent_read_only(false));
                     notice("Agent read-only mode is off".into())
                 }
                 _ => notice("Usage: /agent readonly [on|off]".into()),
@@ -545,8 +558,8 @@ impl State {
                     }
                 }
                 let Some(session) = self.sessions.get_mut(&id) else { return (Vec::new(), Vec::new()) };
-                let world = session.engine.world().name.clone();
-                let world = if world.is_empty() { session.engine.title() } else { world };
+                let world = session.engine.call(move |e| e.world().name.clone());
+                let world = if world.is_empty() { session.engine.call(move |e| e.title()) } else { world };
                 let launch = match self.agents.launch(&agent, id, &world) {
                     Ok(launch) => launch,
                     Err(e) => return notice(e),
@@ -564,7 +577,7 @@ impl State {
                 }
                 session.agent = Some((launch.name.clone(), launch.token.clone()));
                 let mut more: Vec<Output> = launch.warnings.into_iter().map(Output::Notice).collect();
-                if session.engine.agent_tools().is_none() {
+                if session.tools.is_none() {
                     more.push(Output::Notice("This world offers no tools (its MOO needs the dns-com-familiar-agent package), so the agent can only read its output and send commands".into()));
                 }
                 let env: serde_json::Map<String, Value> = launch.env.iter().map(|(k, v)| (k.clone(), Value::from(v.as_str()))).collect();
@@ -599,17 +612,17 @@ impl State {
             self.vars_dirty_since = None;
         }
         let flush_result = flush.then(|| self.save());
+        if let Some(result) = &flush_result { self.save_failed = result.is_err(); }
         let Self { sessions, agents, .. } = self;
         let Some(session) = sessions.get_mut(&id) else { return Err(format!("no session {id}")) };
         session.inbox.woken.store(false, Ordering::SeqCst);
         let mut out = std::mem::take(&mut session.pending);
-        let events: Vec<SessionEvent> = {
-            let mut queue = session.inbox.events.lock().unwrap_or_else(|e| e.into_inner());
-            let n = queue.len().min(BATCH_LIMIT);
-            queue.drain(..n).filter(|(generation, _)| *generation == session.generation).map(|(_, event)| event).collect()
-        };
-        for event in events {
-            out.extend(session.engine.handle_event(event));
+        let mut acknowledgments = Vec::new();
+        for batch in session.inbox.events.lock().unwrap().drain(..) {
+            if batch.generation == session.generation {
+                out.extend(batch.outputs);
+                acknowledgments.push(batch.consumed);
+            }
         }
         let requests: Vec<AgentRequest> = session.inbox.agent.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         for request in requests {
@@ -626,6 +639,7 @@ impl State {
                 && let Some((name, token)) = session.agent.take()
             {
                 agents.close(&token);
+                session.engine.call(|e| e.agent_finished());
                 let banner = format!("\r\n\x1b[2m[{name} exited — close this tab or run /agent stop to dismiss]\x1b[0m\r\n");
                 shown.push(json!({ "t": "agent_output", "data": tty::base64(banner.as_bytes()) }));
                 shown.push(json!({ "t": "agent_exited", "token": token, "name": name }));
@@ -636,33 +650,32 @@ impl State {
         if session.engine.next_deadline().is_some_and(|due| due <= now) {
             // This timer has fired; a new one is set below.
             session.timer = None;
-            out.extend(session.engine.tick(now));
+            out.extend(session.engine.call(move |e| e.tick(now)));
         }
         let more = !session.inbox.events.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         match flush_result {
             Some(Ok(())) => shown.push(json!({ "t": "config_changed" })),
-            Some(Err(e)) => out.push(Output::Notice(e)),
+            Some(Err(e)) => out.push(Output::Notice(format!("{e}. Use /retry."))),
             None => {}
         }
         shown.extend(self.finish(id, out));
+        for ack in acknowledgments { let _ = ack.send(()); }
         Ok(json!({ "outputs": shown, "more": more }))
     }
 
     fn open(&mut self, args: &Value) -> Reply {
         let world: World = serde_json::from_value(args.get("world").cloned().unwrap_or_default()).map_err(|e| format!("bad world: {e}"))?;
         let character = args.get("character").and_then(Value::as_str).and_then(|name| world.characters.iter().find(|c| c.name == name).cloned());
-        let (mut engine, mut out) = Engine::new(&self.config, world, character);
-        engine.set_webviews_supported(true);
         let id = self.next_id;
         self.next_id += 1;
         // Only apps that can run agents (in a terminal) say so: the engine then offers MOOs the
         // agent package and passes /agent on.
         // "pty" also asks us to run them, in a pseudo-terminal, and pass on what they print.
         let run_agents = args.get("agents").and_then(Value::as_str) == Some("pty");
-        engine.set_agents_supported(flag(args, "agents") || run_agents);
+        let (engine, mut out) = worker::Worker::new(self.config.clone(), world, character, flag(args, "agents") || run_agents)?;
         let inbox = Arc::new(Inbox { events: Mutex::default(), woken: AtomicBool::new(false), agent: Mutex::default() });
         self.inboxes.lock().unwrap_or_else(|e| e.into_inner()).insert(id, inbox.clone());
-        let session = Session { engine, generation: 0, inbox, pending: Vec::new(), timer: None, agent: None, run_agents, tty: None, recent: RecentOutput::default() };
+        let session = Session { engine, tools: None, generation: 0, inbox, pending: Vec::new(), timer: None, agent: None, run_agents, tty: None, recent: RecentOutput::default() };
         self.sessions.insert(id, session);
         out.extend(self.start_scripting(id));
         let outputs = self.finish(id, out);
@@ -673,26 +686,28 @@ impl State {
 
     fn info(&mut self, id: u64) -> Reply {
         let session = self.sessions.get_mut(&id).ok_or_else(|| format!("no session {id}"))?;
-        let engine = &session.engine;
-        let world = engine.world();
-        Ok(json!({
-            "id": id,
-            "title": engine.title(),
-            "world": serde_json::to_value(world).map_err(|e| e.to_string())?,
-            "saved": self.config.world(&world.name).is_some(),
-            "character": engine.character_name(),
-            "connected": engine.is_connected(),
-            "logging": engine.is_logging(),
-            "has_map": !engine.map().is_empty(),
-            "scopes": engine.scopes().iter().map(json::scope).collect::<Vec<_>>(),
-            "puppets": engine.puppets().map(|p| p.name.clone()).collect::<Vec<_>>(),
-        }))
+        let saved = self.config.world(&session.engine.call(|e| e.world().name.clone())).is_some();
+        session.engine.call(move |engine| {
+            let world = engine.world();
+            Ok(json!({
+                "id": id,
+                "title": engine.title(),
+                "world": serde_json::to_value(world).map_err(|e| e.to_string())?,
+                "saved": saved,
+                "character": engine.character_name(),
+                "connected": engine.is_connected(),
+                "logging": engine.is_logging(),
+                "has_map": !engine.map().is_empty(),
+                "scopes": engine.scopes().iter().map(json::scope).collect::<Vec<_>>(),
+                "puppets": engine.puppets().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            }))
+        })
     }
 
     fn close(&mut self, args: &Value) -> Reply {
         let (id, session) = self.session(args)?;
-        session.engine.disconnect();
-        let saved = session.engine.save_map();
+        session.engine.call(move |e| e.disconnect());
+        let saved = session.engine.call(|e| e.save_map().and_then(|_| e.retry_store()));
         if let Some((task, _)) = session.timer.take() {
             task.abort();
         }
@@ -704,25 +719,28 @@ impl State {
         self.agents.forget(id);
         self.inboxes.lock().unwrap().remove(&id);
         self.sessions.remove(&id);
-        if self.vars_dirty_since.take().is_some() {
+        if self.vars_dirty_since.take().is_some() || self.save_failed {
             self.save()?;
+            self.save_failed = false;
         }
         saved.map(|_| Value::Null)
     }
 
     fn map(&mut self, args: &Value) -> Reply {
         let (_, session) = self.session(args)?;
-        let map = session.engine.map();
-        let rooms: Vec<Value> = map.rooms().filter_map(|r| serde_json::to_value(r).ok()).collect();
-        Ok(json!({
-            "rooms": rooms,
-            "areas": map.areas(),
-            "current": session.engine.current_room(),
-            "room_w": familiar_map::ROOM_W,
-            "room_h": familiar_map::ROOM_H,
-            "grid_x": familiar_map::GRID_X,
-            "grid_y": familiar_map::GRID_Y,
-        }))
+        session.engine.call(|engine| {
+            let map = engine.map();
+            let rooms: Vec<Value> = map.rooms().filter_map(|r| serde_json::to_value(r).ok()).collect();
+            Ok(json!({
+                "rooms": rooms,
+                "areas": map.areas(),
+                "current": engine.current_room(),
+                "room_w": familiar_map::ROOM_W,
+                "room_h": familiar_map::ROOM_H,
+                "grid_x": familiar_map::GRID_X,
+                "grid_y": familiar_map::GRID_Y,
+            }))
+        })
     }
 
     fn set_config(&mut self, args: &Value) -> Reply {
@@ -730,7 +748,13 @@ impl State {
         // Sessions open on a world whose name was edited follow it to the new name, rather than
         // losing track of their world.
         if let Some((from, to)) = self.config.renamed_world(&config) {
-            Engine::world_renamed(self.sessions.values_mut().map(|s| &mut s.engine), &from, &to);
+            let open: Vec<_> = self.sessions.values().filter(|s| s.engine.call(|e| e.world().name.clone()) == from).collect();
+            for s in &open { s.engine.call(|e| e.save_map())?; }
+            familiar_config::rename_world_files(&from, &to);
+            for s in open {
+                let name = to.clone();
+                s.engine.call(move |e| e.rename_world(&name));
+            }
         }
         self.config = config;
         let saved = self.save();
@@ -849,70 +873,85 @@ impl State {
             }
             "session.disconnect" => {
                 let (_, session) = self.session(args)?;
-                session.engine.disconnect();
+                session.engine.call(move |e| e.disconnect());
                 Ok(Value::Null)
             }
             "session.submit" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.submit(text(args, "text")?, flag(args, "secret"));
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.submit(text(&args, "text")?, flag(&args, "secret"))) })?;
                 self.outputs(id, out)
             }
             // A key press. "handled" says whether a macro ran.
             "session.macro" => {
                 let (id, session) = self.session(args)?;
                 let chord = KeyChord::new(text(args, "key")?, flag(args, "ctrl"), flag(args, "alt"), flag(args, "shift")).with_cmd(flag(args, "cmd"));
-                match session.engine.run_macro(&chord) {
+                match session.engine.call(move |e| e.run_macro(&chord)) {
                     Some(out) => Ok(json!({ "handled": true, "outputs": self.finish(id, out) })),
                     None => Ok(json!({ "handled": false, "outputs": [] })),
                 }
             }
             "session.link" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.follow_link(text(args, "uri")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.follow_link(text(&args, "uri")?)) })?;
                 self.outputs(id, out)
             }
             "session.toggle_log" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.toggle_log();
+                let out = session.engine.call(move |e| e.toggle_log());
                 self.outputs(id, out)
             }
             "session.resize" => {
                 let (_, session) = self.session(args)?;
                 let cols = number(args, "cols")?.clamp(1.0, u16::MAX as f64) as u16;
                 let rows = number(args, "rows")?.clamp(1.0, u16::MAX as f64) as u16;
-                session.engine.set_window_size(cols, rows);
+                session.engine.call(move |e| e.set_window_size(cols, rows));
                 Ok(Value::Null)
             }
             "session.gmcp" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.send_gmcp(text(args, "package")?, args.get("data").and_then(Value::as_str));
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.send_gmcp(text(&args, "package")?, args.get("data").and_then(Value::as_str))) })?;
                 self.outputs(id, out)
             }
             "session.send_text" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.send_text(text(args, "text")?, flag(args, "aliases"));
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.send_text(text(&args, "text")?, flag(&args, "aliases"))) })?;
                 self.outputs(id, out)
             }
             // Handles a line as if the server had sent it.
             "session.inject" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.inject_line(text(args, "text")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.inject_line(text(&args, "text")?)) })?;
                 self.outputs(id, out)
+            }
+            "session.autosave" => {
+                let (_, session) = self.session(args)?;
+                let request = args.get("request").and_then(json::parse_edit_request).ok_or("bad request")?;
+                let args = args.clone();
+                session.engine.call(move |e| -> Result<_, String> { e.autosave(&request, text(&args, "content")?) })?;
+                Ok(Value::Null)
             }
             "session.save_edit" => {
                 let (id, session) = self.session(args)?;
                 let request = args.get("request").and_then(json::parse_edit_request).ok_or("bad \"request\"")?;
-                let (sent, out) = session.engine.save_edit(&request, text(args, "content")?);
+                let args = args.clone();
+                let (sent, out) = session.engine.call(move |e| -> Result<_, String> { Ok(e.save_edit(&request, text(&args, "content")?)) })?;
                 Ok(json!({ "sent": sent, "outputs": self.finish(id, out) }))
             }
             "session.puppet_submit" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.puppet_submit(text(args, "name")?, text(args, "text")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.puppet_submit(text(&args, "name")?, text(&args, "text")?)) })?;
                 self.outputs(id, out)
             }
             "session.puppet_open" => {
                 let (_, session) = self.session(args)?;
-                session.engine.set_puppet_open(text(args, "name")?, flag(args, "open"));
+                let args = args.clone();
+                session.engine.call(move |e| -> Result<_, String> { e.set_puppet_open(text(&args, "name")?, flag(&args, "open")); Ok(()) })?;
                 Ok(Value::Null)
             }
             "history.load" => {
@@ -960,6 +999,7 @@ impl State {
                 let (id, session) = self.session(args)?;
                 let token = text(args, "token")?;
                 let Some((name, _)) = session.agent.take_if(|(_, t)| t == token) else { return self.outputs(id, Vec::new()) };
+                session.engine.call(|e| e.agent_finished());
                 self.agents.close(token);
                 let message = match args.get("error").and_then(Value::as_str) {
                     Some(error) => format!("Couldn't run {name}: {error}"),
@@ -975,45 +1015,53 @@ impl State {
             "map.get" => self.map(args),
             "map.save" => {
                 let (_, session) = self.session(args)?;
-                session.engine.save_map().map(|_| Value::Null)
+                session.engine.call(move |e| e.save_map()).map(|_| Value::Null)
             }
             "map.search" => {
                 let (_, session) = self.session(args)?;
-                Ok(json!(session.engine.map().search(text(args, "text")?)))
+                let args = args.clone();
+                Ok(json!(session.engine.call(move |e| -> Result<_, String> { Ok(e.map().search(text(&args, "text")?)) })?))
             }
             "map.walk" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.map_walk_to(room(args, "room")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_walk_to(room(&args, "room")?)) })?;
                 self.outputs(id, out)
             }
             "map.set_current" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.map_set_current(args.get("room").and_then(Value::as_u64));
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_set_current(args.get("room").and_then(Value::as_u64))) })?;
                 self.outputs(id, out)
             }
             "map.move" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.map_move_room(room(args, "room")?, number(args, "x")?, number(args, "y")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_move_room(room(&args, "room")?, number(&args, "x")?, number(&args, "y")?)) })?;
                 self.outputs(id, out)
             }
             "map.rename" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.map_rename_room(room(args, "room")?, text(args, "name")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_rename_room(room(&args, "room")?, text(&args, "name")?)) })?;
                 self.outputs(id, out)
             }
             "map.delete" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.map_delete_room(room(args, "room")?);
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_delete_room(room(&args, "room")?)) })?;
                 self.outputs(id, out)
             }
             "map.add" => {
                 let (id, session) = self.session(args)?;
-                let (room, out) = session.engine.map_add_room_at(text(args, "name")?, text(args, "area")?, number(args, "x")?, number(args, "y")?);
+                let args = args.clone();
+                let (room, out) = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_add_room_at(text(&args, "name")?, text(&args, "area")?, number(&args, "x")?, number(&args, "y")?)) })?;
                 Ok(json!({ "room": room, "outputs": self.finish(id, out) }))
             }
             "map.import" => {
                 let (id, session) = self.session(args)?;
-                let out = session.engine.map_import(Path::new(text(args, "path")?));
+                let args = args.clone();
+                let out = session.engine.call(move |e| -> Result<_, String> { Ok(e.map_import(Path::new(text(&args, "path")?))) })?;
                 self.outputs(id, out)
             }
             _ => Err(format!("unknown method {method}")),

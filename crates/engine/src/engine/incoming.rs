@@ -9,7 +9,12 @@ impl Engine {
     pub fn handle_event(&mut self, event: SessionEvent) -> Vec<Output> {
         let mut out = Vec::new();
         match event {
-            SessionEvent::Flushed => {}
+            SessionEvent::Flushed => {
+                if let Some(reference) = self.workspace.pending.pop_front() {
+                    self.upload_state(&reference, "written", &mut out);
+                    out.push(Output::Notice(format!("Upload {reference} written to transport")));
+                }
+            }
             SessionEvent::Connected { addr } => {
                 self.reconnect_at = None;
                 self.reconnect_attempts = 0;
@@ -47,7 +52,7 @@ impl Engine {
                         familiar_config::ReconnectCommandMode::Bouncer => self.bouncer_resumed,
                     };
                 if run_reconnect {
-                    out.extend(self.submit(&cmd, false));
+                    out.extend(self.submit_from(&cmd, false, Origin::Synthetic));
                 }
                 self.start_autolog(&mut out);
                 self.start_restore(&mut out);
@@ -141,6 +146,10 @@ impl Engine {
                 }
                 self.handle = None;
                 let was_mcp = self.mcp_was_active;
+                while let Some(reference) = self.workspace.pending.pop_front() {
+                    self.upload_state(&reference, "interrupted", &mut out);
+                    out.push(Output::Notice(format!("Upload {reference} interrupted. Check /draft")));
+                }
                 self.reset_connection_state();
                 if was_mcp {
                     out.push(Output::McpActive(false));
@@ -261,6 +270,7 @@ impl Engine {
                         self.map_redo.clear();
                     }
                     if let Some(room) = room {
+                        self.travel.confirmed = Some(room);
                         self.current_room = Some(room);
                     }
                     self.sync_script_context();
@@ -345,18 +355,25 @@ impl Engine {
         if let Ok(line) = number.trim().parse::<u32>()
             && line > 0
         {
+            if self.workspace.ambiguous {
+                out.push(Output::Notice(format!("Unassigned compiler message after multiple uploads: {text}")));
+                return;
+            }
+            self.upload_state(reference, "rejected", out);
             out.push(Output::CompileError { reference: reference.clone(), line, message: message.trim().to_string() });
         }
     }
 
     /// Handles a line (prompt = None) or prompt (prompt = Some(terminated)) from the server.
     pub(super) fn incoming(&mut self, text: &str, prompt: Option<bool>, out: &mut Vec<Output>) {
+        let origin = self.origin();
+        let begin = out.len();
         let quoted;
         // Some cores' :tell wraps every line in colour codes, which would hide the #$# that
         // marks an MCP line; look past them.
         // Such cores often add a space before the reset code too, so trailing spaces go as well.
         let uncoloured;
-        let mcp_on = self.world.mcp && !self.injecting;
+        let mcp_on = self.world.mcp && origin != Origin::Synthetic;
         let mcp_text = if mcp_on && text.contains('\x1b') {
             uncoloured = familiar_ansi::AnsiParser::new().parse_line(text).text;
             // Don't trim trailing spaces from #$* continuation lines: they may be intentional.
@@ -370,14 +387,14 @@ impl Engine {
         } else {
             text
         };
-        if self.in_backlog && mcp_on && mcp_text.starts_with("#$") {
+        if !origin.interactive() && mcp_on && mcp_text.starts_with("#$") {
             return;
         }
         if mcp_on && self.mcp_debug && mcp_text.starts_with("#$") {
             // The raw line, with escape characters made visible.
             out.push(Output::Notice(format!("MCP ← {}", text.replace('\x1b', "␛"))));
         }
-        let text = if mcp_on && !self.in_backlog {
+        let text = if mcp_on && origin.protocol() {
             let mut events = Vec::new();
             let (disposition, sends) = self.mcp.on_line(mcp_text, &mut events);
             for line in sends {
@@ -387,7 +404,7 @@ impl Engine {
                 self.send_raw(&line);
             }
             for event in events {
-                out.push(match event {
+                let output = match event {
                     McpEvent::AgentTools(tools) => {
                         self.agent_tools = tools.clone();
                         Output::AgentTools(tools)
@@ -399,10 +416,11 @@ impl Engine {
                     McpEvent::Status(text) => Output::StatusText(text),
                     McpEvent::Edit { reference, name, kind, content } => {
                         let language = (kind == "moo-code").then(|| self.program_language());
-                        Output::Edit(EditRequest { reference, name, kind, content, language })
+                        Output::Edit(self.recover(EditRequest { reference, name, kind, content, language }, out))
                     }
                     McpEvent::Notice(text) => Output::Notice(text),
-                });
+                };
+                out.push(output);
             }
             let now_active = self.is_mcp_active();
             if now_active != self.mcp_was_active {
@@ -422,9 +440,9 @@ impl Engine {
         } else {
             text
         };
-        if !self.in_backlog {
+        if origin.interactive() {
             out.push(Output::Received(text.to_string()));
-            self.check_compile_error(text, out);
+            if origin.protocol() { self.check_compile_error(text, out); }
             if let Some(script) = self.script.as_mut() {
                 script.on_receive(text);
                 self.drain_script(out);
@@ -433,8 +451,9 @@ impl Engine {
         let mut line = self.ansi.parse_line(text);
         line.linkify();
         let mut plain = line.text.clone();
-        if !self.in_backlog
+        if origin.protocol()
             && self.map_tracking
+            && !self.travel.enabled
             && !self.room_info_seen
             && let Some(current) = self.current_room
             && let Some(next) = self.map.track(current, &plain, self.recent_move().as_deref())
@@ -443,6 +462,10 @@ impl Engine {
             self.last_move = None;
             self.sync_script_context();
             out.push(Output::MapChanged);
+        }
+
+        if origin.interactive() && !self.room_info_seen && self.travel.enabled && self.reviewable(&plain) {
+            self.recognize(&plain, out);
         }
 
         // A puppet's line goes to its tab (and its own rules, not the main window's triggers).
@@ -459,12 +482,16 @@ impl Engine {
                 if puppet.hide_prefix {
                     line.remove_range(start, end);
                 }
+                self.catch_up(&plain, Some(&puppet.name), None);
+                if self.review.enabled { self.capture_trace(plain.clone(), false, format!("Puppet {}", puppet.name)); }
                 self.log(&plain, out);
                 out.push(Output::PuppetLine { name: puppet.name, line });
                 return;
             }
         }
 
+        let mut original = (self.review.enabled && self.reviewable(&plain)).then(|| plain.clone());
+        let mut detail = String::new();
         let mut gag = false;
         let mut gag_log = false;
         let mut important = false;
@@ -497,9 +524,16 @@ impl Engine {
                 }
                 // A suspended trigger only stops sending: it still gags, highlights and the rest.
                 let suspended = t.suspended;
-                let matches: Vec<_> = t.regex.captures_iter(plain.as_str()).flatten().collect();
+                let all = t.trigger.replace.is_some() || t.trigger.highlight.as_ref().is_some_and(|h| !h.whole_line);
+                let matches: Vec<_> = t.regex.captures_iter(plain.as_str()).take(if all { usize::MAX } else { 1 }).flatten().collect();
                 let Some(caps) = matches.first() else { continue };
                 let trigger = &t.trigger;
+                if original.is_some() && detail.len() < 4096 {
+                    let scope = self.scopes[t.layer].label();
+                    let groups = Captures::from_regex(&t.regex, caps).numbered;
+                    detail.push_str(&format!("\n{scope} · {} · captures {groups:?} · highlight {} · gag {} · stop {} · suspended {suspended} · hook {}",
+                        t.label(), trigger.highlight.is_some(), trigger.gag, trigger.stop, trigger.script));
+                }
                 if let Some(h) = &trigger.highlight {
                     if h.whole_line {
                         line.restyle(0, plain.len(), |s| apply_highlight(s, h));
@@ -523,7 +557,7 @@ impl Engine {
                 if !trigger.spawn.is_empty() && !spawns.contains(&trigger.spawn) {
                     spawns.push(trigger.spawn.clone());
                 }
-                if !self.in_backlog {
+                if origin.interactive() {
                     if !trigger.sound.is_empty() {
                         out.push(Output::PlaySound(trigger.sound.clone()));
                     }
@@ -533,18 +567,18 @@ impl Engine {
                 }
                 let stop = trigger.stop;
                 let one_shot = trigger.one_shot;
-                if !self.in_backlog && !trigger.set_var.is_empty() {
+                if origin.interactive() && !trigger.set_var.is_empty() {
                     let c = Captures::from_regex(&t.regex, caps);
                     for (k, tmpl) in &trigger.set_var {
                         let val = expand(tmpl, &c, |name| self.variable(name)).replace(['\r', '\n'], "");
                         var_sets.push((k.clone(), val));
                     }
                 }
-                if !self.in_backlog && !trigger.speak.is_empty() {
+                if origin.interactive() && !trigger.speak.is_empty() {
                     let caps = Captures::from_regex(&t.regex, caps);
                     speech.push(expand(&trigger.speak, &caps, |name| self.variable(name)));
                 }
-                if !self.in_backlog && !trigger.script.is_empty() {
+                if origin.interactive() && !trigger.script.is_empty() {
                     let mut args = vec![plain.clone()];
                     if trigger.script.starts_with("beipmu:") {
                         // BeipMU passes match ranges (in UTF-16 units, as JavaScript counts).
@@ -570,7 +604,7 @@ impl Engine {
                         })
                         .collect();
                 }
-                if !self.in_backlog && !trigger.send.is_empty() {
+                if origin.interactive() && !trigger.send.is_empty() {
                     let c = Captures::from_regex(&t.regex, caps);
                     let template = trigger.send.clone();
                     if !suspended && self.note_trigger_send(i, out) {
@@ -589,7 +623,7 @@ impl Engine {
                 }
                 let t_mut = &mut self.rules.triggers[i];
                 t_mut.matches += 1;
-                if !self.in_backlog {
+                if origin.interactive() {
                     t_mut.last_fired = Some(now);
                     if one_shot {
                         t_mut.spent = true;
@@ -599,6 +633,8 @@ impl Engine {
                     for (start, end, text) in edits.into_iter().rev() {
                         line.replace_range(start, end, &text);
                     }
+                    if original.is_some() && !self.reviewable(&line.text) { original = None; }
+                    if original.is_some() && detail.len() < 4096 { detail.push_str(&format!(" → {}", line.text)); }
                     // Later triggers see the changed line.
                     plain = line.text.clone();
                 }
@@ -611,13 +647,17 @@ impl Engine {
             self.set_variable(&name, Some(&val), true, out);
         }
 
-        if !self.in_backlog
+        if origin.interactive()
             && let Some(script) = self.script.as_mut()
         {
             for (function, args) in &calls {
                 script.call(function, args);
             }
             let effect = script.on_line(&plain);
+            if original.is_some() {
+                detail.push_str(&format!("\nScript · gag {} · rewrite {} · restyled {}", effect.gag, effect.rewrite.is_some(),
+                    effect.fg.is_some() || effect.bg.is_some() || effect.bold || effect.italic || effect.underline));
+            }
             if effect.gag {
                 gag = true;
             }
@@ -643,7 +683,7 @@ impl Engine {
         if !gag_log {
             self.log(&plain, out);
         }
-        if !self.in_backlog && line.bell {
+        if origin.interactive() && line.bell {
             out.push(Output::Bell);
         }
         let avatar = self.next_avatar.take();
@@ -656,7 +696,7 @@ impl Engine {
                         out.push(Output::LineAvatar(avatar));
                     }
                     out.push(Output::Line { line: line.clone(), target: Target::Main });
-                    if !self.in_backlog && self.settings.speak_output && speech.is_empty() {
+                    if origin.interactive() && self.settings.speak_output && speech.is_empty() {
                         speech.push(plain.clone());
                     }
                     if self.settings.inline_images {
@@ -667,13 +707,20 @@ impl Engine {
                 }
             }
         }
+        if !gag_log && (!gag || !spawns.is_empty()) && prompt.is_none() {
+            let group = spawns.first().map(String::as_str).or(important.then_some("Important"));
+            self.catch_up(&plain, None, group);
+        }
+        if original.is_some() {
+            detail.push_str(&format!("\nFinal · {plain}\nMain {} · panes {spawns:?} · important {important}", !gag));
+        }
         let shown_elsewhere = !spawns.is_empty();
         for name in spawns {
             out.push(Output::Line { line: line.clone(), target: Target::Spawn(name) });
         }
         out.extend(speech.into_iter().map(Output::Speak));
         // A line nobody sees isn't activity, and historical backlog isn't new activity.
-        if !self.in_backlog && (!gag || important || shown_elsewhere) {
+        if origin.interactive() && (!gag || important || shown_elsewhere) {
             out.push(Output::Activity { important });
         }
         self.drain_script(out);
@@ -692,6 +739,18 @@ impl Engine {
                     out.push(Output::Echo(command));
                 }
             }
+        }
+        if let Some(original) = original && !gag_log && self.reviewable(&plain) {
+            let mut sound = false;
+            for effect in &out[begin..] {
+                match effect {
+                    Output::PlaySound(_) | Output::Bell => sound = true,
+                    Output::Sent(s) if detail.len() < 4096 => detail.push_str(&format!("\nSent {}", if self.reviewable(s) { s } else { "[redacted]" })),
+                    _ => {}
+                }
+            }
+            detail.push_str(&format!(" · sound {sound}"));
+            self.capture_trace(original, prompt.is_some(), detail);
         }
     }
 }

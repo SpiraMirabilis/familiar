@@ -28,6 +28,10 @@ impl App {
     pub fn document(&mut self, job: &External) -> Result<(Document, String, Option<u32>), String> {
         match job {
             External::Edit { session, request, line } => {
+                if let Some(i) = self.session_index(*session)
+                    && let Some(path) = self.sessions[i].engine.external_draft(request)? {
+                    return Ok((Document::file(&path), request.name.clone(), *line));
+                }
                 let extension = match request.language.as_deref() {
                     Some(lang) if !lang.is_empty() => lang,
                     _ => "txt",
@@ -269,6 +273,10 @@ impl App {
                 if let Some(editor) = self.editors.iter_mut().find(|e| e.id == id && matches!(e.job, External::Agent { .. })) {
                     if let Some(token) = editor.agent.take() {
                         self.agents.close(&token);
+                    }
+                    if let External::Agent { session } = editor.job
+                        && let Some(s) = self.sessions.iter_mut().find(|s| s.id == session) {
+                        s.engine.agent_finished();
                     }
                     editor.exited = true;
                     let msg = if ok { format!("{} exited", editor.title) } else { format!("{} exited with an error", editor.title) };

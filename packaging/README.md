@@ -86,3 +86,5 @@ when it's first opened. The terminal client's binary isn't signed either way.
 While working on the app, `cargo build --release -p familiar-bridge && swift run --package-path macos`
 runs it without a bundle (notifications need the bundle). The Mac App Store would need the app
 sandboxed, which it isn't: it reads scripts and sounds from wherever the config says.
+
+Run bash packaging/check-release.sh with Python 3.11 or later for tomllib. Run bash packaging/check-bundles.sh to check generated MOO and agent files.

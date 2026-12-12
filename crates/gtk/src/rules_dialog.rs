@@ -562,6 +562,10 @@ impl RulesDialog {
         let test = adw::PreferencesGroup::builder().title("Test").build();
         test.add(&test_input);
         test.add(&test_result);
+        let recent = gtk::Button::with_label("Test against recent play");
+        let input = test_input.clone();
+        recent.connect_clicked(move |_| input.set_text("/recent"));
+        test.add(&recent);
 
         let gag = adw::SwitchRow::builder().title("Hide the line").active(t.gag).build();
         let gag_log = adw::SwitchRow::builder().title("Leave it out of the log").active(t.gag_log).build();

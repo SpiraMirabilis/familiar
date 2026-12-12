@@ -49,6 +49,7 @@ pub const GET_STATS: &str = "get_stats";
 
 /// Client read-only tool: non-secret session variables.
 pub const GET_VARIABLES: &str = "get_variables";
+pub const PROPOSE: &str = "propose_client_change";
 
 pub fn is_client_readonly_tool(name: &str) -> bool {
     matches!(name, WORLD_OUTPUT | SEARCH_OUTPUT | SESSION_INFO | MAP_INFO | GET_STATS | GET_VARIABLES)
@@ -557,6 +558,7 @@ async fn world_tools(shared: &Shared, session: u64) -> Vec<(String, AgentTool)> 
         MAP_INFO,
         GET_STATS,
         GET_VARIABLES,
+        PROPOSE,
     ]
     .into_iter()
     .map(str::to_string)
@@ -584,6 +586,17 @@ async fn tools(shared: &Shared, session: u64) -> Vec<Value> {
     tools.push(map_info_tool());
     tools.push(get_stats_tool());
     tools.push(get_variables_tool());
+    tools.push(json!({
+        "name": PROPOSE,
+        "description": "Stage an inbox regex, trigger or JavaScript file for local player review. Never applies or runs it. Inbox group 1 separates conversations. Returns match flags for supplied examples. Ask the player to review the ID.",
+        "inputSchema": {"type":"object","required":["kind","name"],"properties":{
+            "kind":{"enum":["inbox","trigger","script"]},"name":{"type":"string","pattern":"^[a-zA-Z0-9_-]{1,64}$"},
+            "pattern":{"type":"string","description":"Case-sensitive regex for inbox or trigger"},
+            "examples":{"type":"array","items":{"type":"string"},"maxItems":20},
+            "rule":{"type":"object","description":"Familiar trigger options e.g. important, spawn, gag, send"},
+            "code":{"type":"string","description":"JavaScript source for script proposals"}
+        }}
+    }));
     tools.push(send_command_tool());
     tools
 }
@@ -607,7 +620,7 @@ async fn call(shared: &Shared, endpoint: &Endpoint, token: &str, params: &Value)
         }
     } else {
         // The world knows its tool by its own name, which may not be the one it's offered under.
-        let tool = if is_client_readonly_tool(tool) {
+        let tool = if tool == PROPOSE || is_client_readonly_tool(tool) {
             tool.to_string()
         } else {
             let offered = world_tools(shared, session).await;
@@ -886,7 +899,7 @@ mod tests {
         let names: Vec<&str> = tools.as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert_eq!(
             names,
-            vec!["list_verb", "verb_code", WORLD_OUTPUT, SEARCH_OUTPUT, SESSION_INFO, MAP_INFO, GET_STATS, GET_VARIABLES, SEND_COMMAND]
+            vec!["list_verb", "verb_code", WORLD_OUTPUT, SEARCH_OUTPUT, SESSION_INFO, MAP_INFO, GET_STATS, GET_VARIABLES, PROPOSE, SEND_COMMAND]
         );
         assert_eq!(tools[0]["inputSchema"]["type"], "object");
         assert_eq!(tools[2]["inputSchema"]["properties"]["include_notices"]["type"], "boolean");

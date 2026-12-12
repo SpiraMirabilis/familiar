@@ -1,5 +1,5 @@
 //! Runs a session through a real mbnc bouncer against a fake MUD. Only with `MBNC_BIN` set to
-//! the bouncer's binary (`MBNC_BIN=../moo-bnc/target/debug/mbnc cargo test -p familiar-net`):
+//! the bouncer's binary (`MBNC_BIN=../moo-bnc/target/debug/mbnc cargo test -p familiar-net --test bouncer_live -- --ignored`):
 //! the bouncer is a separate project.
 
 use std::process::{Command, Stdio};
@@ -10,7 +10,7 @@ use familiar_net::{BouncerOptions, ConnectOptions, SessionEvent, SessionHandle, 
 use familiar_telnet::{cmd::*, opt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 
 type Received = Arc<Mutex<Vec<u8>>>;
 
@@ -25,7 +25,7 @@ async fn mud_got(received: &Received, needle: &[u8], what: &str) {
     panic!("the MUD never got {what}; it got {:?}", String::from_utf8_lossy(&received.lock().unwrap()));
 }
 
-async fn line(rx: &mut UnboundedReceiver<SessionEvent>, wanted: &str) {
+async fn line(rx: &mut familiar_net::Events, wanted: &str) {
     loop {
         match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.expect("timed out").expect("closed") {
             SessionEvent::Line(text) if text.contains(wanted) => return,
@@ -43,7 +43,7 @@ fn naws(width: u16, height: u16) -> Vec<u8> {
     sb
 }
 
-fn attach(mud: u16, bouncer: u16, size: (u16, u16)) -> (SessionHandle, UnboundedReceiver<SessionEvent>) {
+fn attach(mud: u16, bouncer: u16, size: (u16, u16)) -> (SessionHandle, familiar_net::Events) {
     let mut opts = SessionOptions::new(ConnectOptions::new("127.0.0.1", mud));
     opts.bouncer = Some(BouncerOptions { connect: ConnectOptions::new("127.0.0.1", bouncer), password: "pw".into(), character: "Bob".into(), login: Some(Vec::new()) });
     let (handle, events) = spawn_session(opts);
@@ -52,8 +52,9 @@ fn attach(mud: u16, bouncer: u16, size: (u16, u16)) -> (SessionHandle, Unbounded
 }
 
 #[tokio::test]
+#[ignore = "requires MBNC_BIN"]
 async fn window_size_and_gmcp_reach_the_world_through_the_bouncer() {
-    let Ok(mbnc) = std::env::var("MBNC_BIN") else { return };
+    let mbnc = std::env::var("MBNC_BIN").expect("set MBNC_BIN to the bouncer executable");
 
     // The MUD: asks for the window size, offers GMCP, and says what it's told to.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

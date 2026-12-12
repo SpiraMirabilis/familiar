@@ -83,8 +83,12 @@ pub enum SessionCommand {
     Disconnect,
 }
 
+type LatestSize = std::sync::Arc<std::sync::Mutex<Option<(u16, u16)>>>;
+
 #[derive(Debug, Clone)]
 pub struct SessionHandle {
+    // A queued WindowSize is a wakeup. During a resize drag only its latest value matters.
+    latest_size: Option<LatestSize>,
     tx: mpsc::UnboundedSender<SessionCommand>,
 }
 
@@ -93,11 +97,17 @@ impl SessionHandle {
     /// Useful for tests and for UIs that want to inspect what would be sent.
     pub fn channel() -> (Self, mpsc::UnboundedReceiver<SessionCommand>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        (Self { tx }, rx)
+        (Self { tx, latest_size: None }, rx)
     }
 
     /// Returns false if the session has already ended.
     pub fn send(&self, command: SessionCommand) -> bool {
+        if let SessionCommand::WindowSize { width, height } = command
+            && let Some(slot) = &self.latest_size
+            && slot.lock().unwrap().replace((width, height)).is_some()
+        {
+            return !self.tx.is_closed();
+        }
         self.tx.send(command).is_ok()
     }
 
@@ -137,9 +147,9 @@ impl SessionHandle {
 
 /// Starts a connection on the current tokio runtime. Events arrive on the returned receiver,
 /// ending with [`SessionEvent::Disconnected`]. The receiver can be polled from any executor.
-pub fn spawn_session(mut opts: SessionOptions) -> (SessionHandle, mpsc::UnboundedReceiver<SessionEvent>) {
+pub fn spawn_session(mut opts: SessionOptions) -> (SessionHandle, crate::Events) {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = crate::events::channel();
     if opts.connect.tls {
         opts.telnet.mtts |= mtts::SSL;
     }
@@ -149,18 +159,22 @@ pub fn spawn_session(mut opts: SessionOptions) -> (SessionHandle, mpsc::Unbounde
         opts.telnet.charsets.clear();
         opts.telnet.mtts &= !mtts::UTF8;
     }
+    let latest_size = LatestSize::default();
+    let slot = latest_size.clone();
     tokio::spawn(async move {
-        let error = run(opts, cmd_rx, &event_tx).await.err();
+        let error = run(opts, cmd_rx, &event_tx, slot).await.err();
         let _ = event_tx.send(SessionEvent::Disconnected { error });
+        event_tx.publish().await;
     });
-    (SessionHandle { tx: cmd_tx }, event_rx)
+    (SessionHandle { tx: cmd_tx, latest_size: Some(latest_size) }, event_rx)
 }
 
 struct Session<'a> {
     telnet: Telnet,
     lines: LineSplitter,
     encoding: Encoding,
-    events: &'a mpsc::UnboundedSender<SessionEvent>,
+    events: &'a crate::events::Producer,
+    latest_size: LatestSize,
     /// Why the connection can't go on, once it can't.
     fatal: Option<String>,
     flush_requests: usize,
@@ -246,7 +260,10 @@ impl Session<'_> {
                     self.emit(SessionEvent::Notice(format!("GMCP is not enabled; {package} not sent")));
                 }
             }
-            SessionCommand::WindowSize { width, height } => self.telnet.set_window_size(width, height),
+            SessionCommand::WindowSize { width, height } => {
+                let (w, h) = self.latest_size.lock().unwrap().take().unwrap_or((width, height));
+                self.telnet.set_window_size(w, h);
+            }
             SessionCommand::SetEncoding(encoding) => {
                 self.encoding = encoding;
                 self.emit(SessionEvent::EncodingChanged(encoding));
@@ -272,6 +289,10 @@ async fn cancellable<T>(
             res = &mut fut => return res.map(Some),
             cmd = commands.recv() => match cmd {
                 None | Some(SessionCommand::Disconnect) => return Ok(None),
+                Some(size @ SessionCommand::WindowSize { .. }) => {
+                    queued.retain(|c| !matches!(c, SessionCommand::WindowSize { .. }));
+                    queued.push(size);
+                }
                 Some(other) => queued.push(other),
             },
         }
@@ -281,7 +302,8 @@ async fn cancellable<T>(
 async fn run(
     opts: SessionOptions,
     mut commands: mpsc::UnboundedReceiver<SessionCommand>,
-    events: &mpsc::UnboundedSender<SessionEvent>,
+    events: &crate::events::Producer,
+    latest_size: LatestSize,
 ) -> Result<(), String> {
     let target = opts.bouncer.as_ref().map_or(&opts.connect, |b| &b.connect);
     let mut pre_commands = Vec::new();
@@ -292,10 +314,7 @@ async fn run(
         Some(b) => {
             let wait = opts.connect.timeout.max(Duration::from_secs(30));
             // The size the window has now, if it has been said, for the bouncer to give the world.
-            let naws = pre_commands.iter().rev().find_map(|c| match c {
-                SessionCommand::WindowSize { width, height } => Some((*width, *height)),
-                _ => None,
-            });
+            let naws = *latest_size.lock().unwrap();
             let open = async {
                 tokio::time::timeout(wait, BouncerLink::open(&mut stream, &opts, b, naws, events))
                     .await
@@ -321,6 +340,7 @@ async fn run(
         lines: LineSplitter::new(),
         encoding: opts.encoding,
         events,
+        latest_size,
         fatal: None,
         flush_requests: 0,
     };
@@ -366,6 +386,7 @@ async fn run(
         } else if write_progress.is_none() {
             write_progress = Some(tokio::time::Instant::now());
         }
+        if !events.publish().await { break; }
         let prompt_wait = match opts.prompt_timeout {
             Some(t) if !partial_shown && !session.lines.partial().is_empty() => Some(t),
             _ => None,
@@ -521,7 +542,7 @@ impl BouncerLink {
         opts: &SessionOptions,
         bouncer: &BouncerOptions,
         naws: Option<(u16, u16)>,
-        events: &mpsc::UnboundedSender<SessionEvent>,
+        events: &crate::events::Producer,
     ) -> Result<Self, String> {
         let mut frames = Deframer::default();
         match read_control(stream, &mut frames).await? {

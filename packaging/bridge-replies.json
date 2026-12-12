@@ -1,0 +1,130 @@
+{
+  "outputs": [
+    {
+      "t": "activity"
+    },
+    {
+      "t": "agent_exited"
+    },
+    {
+      "t": "agent_focus"
+    },
+    {
+      "t": "agent_output"
+    },
+    {
+      "t": "agent_start"
+    },
+    {
+      "t": "agent_stop"
+    },
+    {
+      "t": "avatar_updated"
+    },
+    {
+      "t": "bell"
+    },
+    {
+      "t": "clear"
+    },
+    {
+      "t": "compile_error"
+    },
+    {
+      "t": "config_changed"
+    },
+    {
+      "t": "echo"
+    },
+    {
+      "t": "edit"
+    },
+    {
+      "t": "gmcp"
+    },
+    {
+      "t": "inline_image"
+    },
+    {
+      "t": "line"
+    },
+    {
+      "t": "line_avatar"
+    },
+    {
+      "t": "logging"
+    },
+    {
+      "t": "map_changed"
+    },
+    {
+      "t": "mcp_active"
+    },
+    {
+      "t": "media"
+    },
+    {
+      "t": "notice"
+    },
+    {
+      "t": "notify"
+    },
+    {
+      "t": "open_puppet"
+    },
+    {
+      "t": "open_uri"
+    },
+    {
+      "t": "password"
+    },
+    {
+      "t": "prompt"
+    },
+    {
+      "t": "puppet_echo"
+    },
+    {
+      "t": "puppet_line"
+    },
+    {
+      "t": "received"
+    },
+    {
+      "t": "report"
+    },
+    {
+      "t": "sent"
+    },
+    {
+      "t": "set_input"
+    },
+    {
+      "t": "show_map"
+    },
+    {
+      "t": "sound"
+    },
+    {
+      "t": "speak"
+    },
+    {
+      "t": "speech_stop"
+    },
+    {
+      "t": "stats"
+    },
+    {
+      "t": "status"
+    },
+    {
+      "t": "status_text"
+    },
+    {
+      "t": "tilemap"
+    },
+    {
+      "t": "webview"
+    }
+  ]
+}

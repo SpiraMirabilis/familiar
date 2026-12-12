@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use familiar_ansi::{AnsiParser, Color, StyledLine};
 use familiar_config::{Bouncer, Character, Config, Highlight, Puppet, Scope, Settings, World};
 use familiar_net::{BouncerOptions, ConnectOptions, Encoding, SessionEvent, SessionHandle, SessionOptions, spawn_session};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 use crate::expand::{Captures, expand};
 use crate::mcp::{AgentTool, Disposition, Mcp, McpEvent};
@@ -55,7 +54,7 @@ pub enum Status {
 }
 
 /// Text the server wants the user to edit (MCP simpleedit).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EditRequest {
     /// Opaque; pass it back to [`Engine::save_edit`].
     pub reference: String,
@@ -113,6 +112,8 @@ pub enum WebViewCommand {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Output {
     Line { line: StyledLine, target: Target },
+    /// Refresh a private, user-requested report and select its pane.
+    ShowReport(String),
     /// A prompt. `terminated` is false for an unterminated line shown after a pause, which the
     /// next output replaces.
     Prompt { line: StyledLine, terminated: bool },
@@ -135,6 +136,8 @@ pub enum Output {
     /// The UI should start a fresh script host and call [`Engine::set_script_host`] again.
     ReloadScripts,
     /// Variables at `scope` changed and should be saved.
+    AddTrigger { scope: Scope, rule: Box<familiar_config::Trigger> },
+    RetryConfig,
     VariablesChanged { scope: Scope, variables: BTreeMap<String, String> },
     LoggingChanged(Option<PathBuf>),
     /// MCP 2.1 handshake became active (true) or ended/reset (false).
@@ -191,6 +194,10 @@ pub enum Output {
 }
 
 pub struct Engine {
+    shared: Option<map::Subscription>,
+    proposals: BTreeMap<u64, (proposals::Change, bool)>,
+    workspace: drafts::Workspace,
+    review: review::Review,
     world: World,
     character: Option<Character>,
     settings: Settings,
@@ -268,6 +275,7 @@ pub struct Engine {
     keymap_platform: keymap::Platform,
     script: Option<Box<dyn ScriptHost>>,
     /// Persisted per-world JSON store for scripts (`mu.store`), saved to `<data_dir>/store/<world>.json`.
+    pending_store: BTreeMap<String, Option<serde_json::Value>>,
     script_store: BTreeMap<String, serde_json::Value>,
     /// Script files loaded in this session (for `/script status`).
     loaded_scripts: Vec<PathBuf>,
@@ -281,6 +289,7 @@ pub struct Engine {
     last_move: Option<(String, Instant)>,
     /// Follow room names in the output to track position (when there's no Room.Info).
     map_tracking: bool,
+    travel: travel::Travel,
     /// The server sends Room.Info, so tracking by name isn't needed.
     room_info_seen: bool,
     /// After an upload: which editor it came from, and until when to look for errors.
@@ -309,9 +318,21 @@ pub struct Engine {
 /// Deeper nesting than this is assumed to be a loop.
 const MAX_SCRIPT_DEPTH: u32 = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Origin { Live, Historical, Synthetic, Local }
+impl Origin {
+    fn interactive(self) -> bool { self != Self::Historical }
+    fn protocol(self) -> bool { self == Self::Live }
+    fn retain(self) -> bool { matches!(self, Self::Live | Self::Historical) }
+}
+
 impl Engine {
     pub fn new(config: &Config, world: World, character: Option<Character>) -> (Self, Vec<Output>) {
         let mut engine = Self {
+            shared: None,
+            workspace: Default::default(),
+            proposals: BTreeMap::new(),
+            review: Default::default(),
             settings: config.settings.clone(),
             bouncer: config.bouncer.clone(),
             via_bouncer: false,
@@ -360,6 +381,7 @@ impl Engine {
             agents_supported: false,
             keymap_platform: keymap::Platform::desktop(),
             script: None,
+            pending_store: BTreeMap::new(),
             script_store: BTreeMap::new(),
             loaded_scripts: Vec::new(),
             puppets: Vec::new(),
@@ -369,6 +391,7 @@ impl Engine {
             current_room: None,
             last_move: None,
             map_tracking: true,
+            travel: Default::default(),
             room_info_seen: false,
             compile_watch: None,
             agent_tools: Vec::new(),
@@ -435,11 +458,14 @@ impl Engine {
             .filter(|(p, re)| !p.regex || re.is_some())
             .collect();
         let character = self.character.as_ref().map(|c| c.name.as_str());
-        self.scopes = config.scopes_for(&self.world.name, character);
+        let scopes = config.scopes_for(&self.world.name, character);
+        if self.scopes != scopes { self.proposals.clear(); }
+        self.scopes = scopes;
         let layers: Vec<_> = self.scopes.iter().filter_map(|s| config.rules(s)).collect();
         self.variables = layers.iter().map(|r| r.variables.clone()).collect();
         let (rules, errors) = CompiledRules::compile(layers);
         self.rules = rules;
+        self.update_trace_rules();
         let merged = self.merged_variables();
         let ctx = self.script_context();
         if let Some(script) = self.script.as_mut() {
@@ -558,6 +584,11 @@ impl Engine {
         self.avatars_requested.clear();
         self.last_move = None;
         self.room_info_seen = false;
+        self.travel.confirmed = None;
+        self.travel.estimated_step = None;
+        self.travel.candidates.clear();
+        self.workspace.ambiguous = false;
+        self.workspace.pending.clear();
         self.compile_watch = None;
         self.media = Media::default();
         self.mcp = Mcp::new(self.agents_supported);
@@ -608,7 +639,7 @@ impl Engine {
 
     /// Opens the connection. Must be called inside a tokio runtime. The UI should feed every
     /// event from the returned receiver to [`Engine::handle_event`].
-    pub fn connect(&mut self) -> (UnboundedReceiver<SessionEvent>, Vec<Output>) {
+    pub fn connect(&mut self) -> (familiar_net::Events, Vec<Output>) {
         self.user_disconnected = false;
         self.reconnect_at = None;
         let mut connect = ConnectOptions::new(&self.world.host, self.world.port);
@@ -772,6 +803,8 @@ impl Engine {
     /// text as unsent.
     pub fn save_edit(&mut self, request: &EditRequest, content: &str) -> (bool, Vec<Output>) {
         let unsent = |why: &str| (false, vec![Output::Notice(format!("\"{}\" wasn't sent: {why}", request.name))]);
+        if content.lines().any(|l| matches!(l, "<<<<<<< draft" | ">>>>>>> server")) { return unsent("resolve the draft conflict first"); }
+        if let Err(e) = self.autosave(request, content) { return unsent(&format!("could not save draft: {e}")); }
         if !self.is_connected() {
             return unsent("not connected");
         }
@@ -795,10 +828,14 @@ impl Engine {
                 return (false, out);
             }
         }
+        if !self.handle.as_ref().is_some_and(SessionHandle::flush) { return unsent("connection closed before flush"); }
+        self.workspace.ambiguous = self.compile_watch.as_ref().is_some_and(|(_, until)| *until >= Instant::now());
+        self.workspace.pending.push_back(request.reference.clone());
+        self.upload_state(&request.reference, "queued", &mut out);
         out.push(Output::Notice(if request.is_local() {
-            format!("Sent {} lines", lines.len())
+            format!("Queued {} lines", lines.len())
         } else {
-            format!("Sent your changes to \"{}\"", request.name)
+            format!("Queued your changes to \"{}\"", request.name)
         }));
         self.compile_watch = Some((request.reference.clone(), Instant::now() + COMPILE_WATCH));
         (true, out)
@@ -845,6 +882,12 @@ impl Engine {
         }
         self.script_sends.push_back(now);
         true
+    }
+
+    fn origin(&self) -> Origin {
+        if self.in_backlog { Origin::Historical }
+        else if self.injecting || self.script_depth != 0 { Origin::Synthetic }
+        else { Origin::Live }
     }
 
     fn send_raw(&self, line: &str) -> bool {
@@ -907,9 +950,15 @@ impl Engine {
             QueuedKind::Secret => {
                 self.send_raw(&item.command);
             }
-            QueuedKind::Paste => out.extend(self.submit(&item.command, false)),
+            QueuedKind::Paste => out.extend(self.submit_from(&item.command, false, Origin::Synthetic)),
             QueuedKind::File => self.send_command(&item.command, out),
             QueuedKind::Walk(destination) => {
+                if destination.is_some() && self.current_room.and_then(|id| self.map.room(id)).and_then(|r| r.exit(&item.command))
+                    .is_some_and(|e| e.unavailable || e.locked || e.requires.as_deref().is_some_and(|s| !self.meets(s))) {
+                    self.clear_send_queue();
+                    out.push(Output::Notice("Exit no longer available. Try /map replan".into()));
+                    return;
+                }
                 if !self.send_checked(&item.command, out) {
                     self.clear_send_queue();
                     out.push(Output::Notice("Walk stopped (command changed or cancelled)".into()));
@@ -919,11 +968,12 @@ impl Engine {
                     expected = destination;
                 } else if let Some(room) = destination {
                     self.last_move = None;
+                    self.travel.estimated_step = Some(now);
                     out.extend(self.map_set_current(Some(room)));
                 }
             }
         }
-        if self.send_queue.is_empty() {
+        if self.send_queue.is_empty() && expected.is_none() {
             self.send_queue_next = None;
         } else {
             self.waiting_for_room = expected;
@@ -938,7 +988,7 @@ impl Engine {
             if self.waiting_for_room.is_some() {
                 self.clear_send_queue();
                 self.last_move = None;
-                out.push(Output::Notice("Walk stopped (arrival not confirmed)".into()));
+                out.push(Output::Notice(format!("Walk stopped (arrival not confirmed). {}. Try /map replan", self.position())));
                 return;
             }
             self.send_queue_next = None;
@@ -957,7 +1007,7 @@ impl Engine {
         }
         if self.current_room != Some(expected) || !self.is_connected() {
             self.clear_send_queue();
-            out.push(Output::Notice("Walk stopped (unexpected room)".into()));
+            out.push(Output::Notice(format!("Walk stopped (unexpected room). {}. Try /map replan", self.position())));
             return;
         }
         self.waiting_for_room = None;
@@ -1093,6 +1143,10 @@ mod agent;
 pub use agent::{AgentHeard, search_lines, timestamp_rfc3339};
 mod commands;
 mod incoming;
+mod travel;
+mod drafts;
+mod proposals;
+pub(crate) mod review;
 mod map;
 mod puppets;
 mod scripting;

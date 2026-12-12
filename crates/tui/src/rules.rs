@@ -257,7 +257,7 @@ impl RuleForm {
             Field::toggle("Whole words only", "For plain-text patterns", t.matcher.whole_word),
             Field::toggle("Enabled", "", t.enabled),
             Field::toggle("Stop here", "Don't run later triggers on lines this one matches", t.stop),
-            Field::text(TEST, "A line from the game, to see what this trigger would do (not saved)", ""),
+            Field::text(TEST, "A line from the game, or /recent to test against traced play", ""),
             Field::toggle("Hide the line", "", t.gag).group("Display"),
             Field::toggle("Leave it out of the log", "", t.gag_log),
             Field::toggle("Highlight", "Style the matching text with what follows", t.highlight.is_some()),

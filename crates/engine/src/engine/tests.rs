@@ -1574,3 +1574,181 @@ fn stopping_a_text_walk_keeps_the_last_step() {
     assert_eq!(sent(&mut rx), ["n"]);
     assert_eq!(e.map.room(e.current_room.unwrap()).unwrap().name, "Mid");
 }
+
+fn pane(out: &[Output], name: &str) -> String {
+    out.iter().filter_map(|o| match o {
+        Output::Line { target: Target::Spawn(p), line } if p == name => Some(line.text.as_str()),
+        _ => None,
+    }).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn private_trace_explains_spawns_and_simulates_without_effects() {
+    let rule = Trigger { name: "Whispers".into(), matcher: regex("^([a-z]+) whispers"), gag: true, spawn: "Whispers".into(), ..Trigger::default() };
+    let cfg = config(Rules { triggers: vec![rule.clone()], ..Rules::default() }, Rules::default(), Rules::default());
+    let (mut e, mut rx) = engine(&cfg);
+    e.submit("/trace on", false);
+    for n in 0..110 { e.handle_event(SessionEvent::Line(format!("event {n}"))); }
+    e.handle_event(SessionEvent::Line("connect Bob Secret123".into()));
+    e.handle_event(SessionEvent::Line("jay whispers hello".into()));
+    let view = pane(&e.submit("/trace", false), "Trace");
+    assert_eq!(view.lines().count(), 101);
+    assert!(!view.contains("Secret123"));
+    let id = view.lines().last().unwrap().split_whitespace().next().unwrap();
+    let detail = pane(&e.submit(&format!("/trace {id}"), false), "Trace");
+    for expected in ["Whispers", "Main false", "sound false", "jay", "All worlds"] {
+        assert!(detail.contains(expected), "{detail}");
+    }
+    let proposed = Trigger { send: "tell $1 hello".into(), ..rule };
+    assert!(crate::rules::test_trigger(&proposed, "/recent").unwrap().unwrap().contains("tell jay hello"));
+    assert!(sent(&mut rx).is_empty());
+    e.submit("/trace off", false);
+    assert!(e.sample_lines().is_empty());
+}
+
+#[test]
+fn catch_up_across_three_sessions_preserves_repeats_and_puppet_identity() {
+    let (mut a, mut a_rx) = with_puppets(vec![Puppet { name:"Zed".into(), receive_prefix:"Zed> ".into(), send_prefix:"z ".into(), ..Default::default() }]);
+    let cfg = config(Rules::default(), Rules::default(), Rules::default());
+    let (mut b, mut b_rx) = engine(&cfg);
+    let (mut c, _rx) = engine(&cfg);
+    b.rename_world("Moon");
+    c.rename_world("Sun");
+    for (session, text) in [(&mut a, "Zed> Lee pages orchard44"), (&mut b, "Bea pages vineyard44"), (&mut c, "Ian pages garden44")] {
+        session.submit("/inbox watch Pages ([a-zA-Z]+) pages", false);
+        session.handle_event(SessionEvent::Backlog(true));
+        for _ in 0..2 {
+            let out=session.handle_event(SessionEvent::Line(text.into()));
+            assert!(!out.iter().any(|o|matches!(o,Output::Notify{..}|Output::PlaySound(_)|Output::Activity{..})));
+        }
+        session.handle_event(SessionEvent::Backlog(false));
+    }
+    let view=pane(&c.submit("/inbox",false),"Inbox");
+    for word in ["orchard44","vineyard44","garden44"] { assert_eq!(view.matches(word).count(),2); }
+    let id=view.lines().find(|s|s.contains("orchard44")).unwrap().split_whitespace().nth(1).unwrap();
+    let cmd=format!("/inbox reply {id} page Lee=hi");
+    b.submit(&cmd,false);
+    assert!(sent(&mut b_rx).is_empty());
+    a.submit(&cmd,false);
+    assert_eq!(sent(&mut a_rx),["z page Lee=hi"]);
+    b.submit(&format!("/inbox read {id}"),false);
+    let view=pane(&c.submit("/inbox",false),"Inbox");
+    assert!(!view.contains("orchard44") && view.contains("garden44"));
+}
+
+#[test]
+fn preview_checks_costs_doors_conditions_and_ambiguous_titles() {
+    let (mut e,mut rx)=engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    for cmd in ["/map addroom Hall", "/map addroom Gate n s", "/map addroom Hall e w", "/map here Gate", "/map require s coins>=3", "/map door s open south", "/map weight s 4"] {
+        e.submit(cmd,false);
+    }
+    let dest=e.map.room(e.current_room.unwrap()).unwrap().exit("s").unwrap().to.unwrap();
+    e.map_walk_to(dest);
+    assert!(sent(&mut rx).is_empty());
+    e.submit("/set coins 4",false);
+    let out=e.submit(&format!("/map preview #{dest}"),false);
+    for s in ["open south","Cost 4","requires coins>=3"]{
+        assert!(out.iter().any(|o|matches!(o,Output::Notice(t) if t.contains(s))),"{out:?}");
+    }
+    assert!(sent(&mut rx).is_empty());
+    for cmd in ["/map recognize title ^Room (.*)$", "/map recognize exits ^Exits (.*)$", "/map recognize on"] { e.submit(cmd,false); }
+    e.handle_event(SessionEvent::Line("Room Hall".into()));
+    assert_eq!(e.current_room,None);
+    e.handle_event(SessionEvent::Line("Exits n".into()));
+    assert_eq!(e.current_room,Some(dest));
+}
+
+#[test]
+fn draft_recovery_upload_states_and_ambiguous_compilers() {
+    let (mut e,_rx)=engine(&config(Rules::default(),Rules::default(),Rules::default()));
+    let dir=tempfile::tempdir().unwrap();
+    e.workspace.root=Some(dir.path().into());
+    let mut request=EditRequest{reference:"one".into(),kind:"local".into(),name:"One".into(),language:None,content:"base".into()};
+    e.autosave(&request,"mine").unwrap();
+    assert!(pane(&e.submit("/draft diff one",false),"Drafts").contains("+ 1 mine"));
+    assert!(e.save_edit(&request,"mine").0);
+    assert!(pane(&e.submit("/draft",false),"Drafts").contains("queued"));
+    e.handle_event(SessionEvent::Flushed);
+    assert!(pane(&e.submit("/draft",false),"Drafts").contains("written"));
+    request.reference="two".into();
+    e.save_edit(&request,"second");
+    let out=e.handle_event(SessionEvent::Line("Line 1: error".into()));
+    assert!(!out.iter().any(|o|matches!(o,Output::CompileError{..})));
+    assert!(out.iter().any(|o|matches!(o,Output::Notice(s) if s.contains("Unassigned"))));
+    e.handle_event(SessionEvent::Disconnected{error:None});
+    assert!(pane(&e.submit("/draft",false),"Drafts").contains("interrupted"));
+    request.reference="one".into();
+    request.content="theirs".into();
+    let stale = request.clone();
+    e.autosave(&stale,"newer mine").unwrap();
+    let merged=e.recover(request, &mut Vec::new());
+    assert!(e.autosave(&stale,"older editor").is_err());
+    assert!(e.autosave(&merged,"resolved").is_ok());
+    assert!(merged.content.contains("<<<<<<< draft"));
+    assert!(!e.save_edit(&merged,&merged.content).0);
+}
+
+#[test]
+fn proposed_client_changes_need_local_review() {
+    let (mut e,mut rx)=engine(&config(Rules::default(),Rules::default(),Rules::default()));
+    let args=serde_json::json!({"kind":"trigger","name":"Tells","pattern":"^Bob tells","examples":["Bob tells you","Sue tells you"],"rule":{"important":true}});
+    e.set_agent_read_only(true);
+    assert!(e.propose(&args).is_err());
+    e.set_agent_read_only(false);
+    assert!(e.propose(&args).unwrap().contains("[true, false]"));
+    let id=*e.proposals.keys().next().unwrap();
+    let apply=format!("/proposal apply {id}");
+    assert!(!e.submit(&apply,false).iter().any(|o|matches!(o,Output::AddTrigger{..})));
+    assert!(pane(&e.submit(&format!("/proposal show {id}"),false),"Proposals").contains("Bob tells"));
+    assert!(e.submit_from(&apply,false,Origin::Synthetic).is_empty());
+    assert!(e.submit(&apply,false).iter().any(|o|matches!(o,Output::AddTrigger{rule,..} if rule.important)));
+    assert!(sent(&mut rx).is_empty());
+    assert!(e.propose(&serde_json::json!({"kind":"script","name":"../startup","code":"mu.send('look')"})).is_err());
+}
+
+#[test]
+fn shared_revisions_preserve_independent_positions_and_unsaved_maps() {
+    let cfg = config(Rules::default(), Rules::default(), Rules::default());
+    let (mut first, _rx) = engine(&cfg);
+    let (mut second, _other) = engine(&cfg);
+    let dir = tempfile::tempdir().unwrap();
+    for session in [&mut first, &mut second] {
+        session.join_world("shared-test");
+        session.map_path = Some(dir.path().join("map.json"));
+    }
+    first.submit("/map addroom Hall", false);
+    first.save_map().unwrap();
+    first.script_store.insert("test".into(), 42.into());
+    first.publish_store();
+    second.sync_world(&mut Vec::new());
+    assert_eq!(second.script_store["test"], 42);
+    assert_eq!(second.current_room(), None);
+    assert_eq!(second.map.len(), 1);
+    second.submit("/map here Hall", false);
+    second.submit("/map addroom Kitchen n s", false);
+    first.submit("/map addroom Lobby e w", false);
+    first.save_map().unwrap();
+    second.sync_world(&mut Vec::new());
+    assert_eq!(second.map.room(second.current_room().unwrap()).unwrap().name, "Kitchen");
+}
+
+#[test]
+fn repeated_match_decisions_and_full_replacements() {
+    let text = "word ".repeat(10000);
+    let rule = Trigger { matcher: pattern("word"), send: "look".into(), ..Default::default() };
+    let re = crate::rules::compile_pattern(&rule.matcher).unwrap();
+    let start = Instant::now();
+    let all: Vec<_> = re.captures_iter(text.as_str()).flatten().collect();
+    let full = start.elapsed();
+    let start = Instant::now();
+    let first = re.captures_iter(text.as_str()).flatten().next().unwrap();
+    let single = start.elapsed();
+    assert_eq!(first.get(0).unwrap().range(), all[0].get(0).unwrap().range());
+    assert_eq!(all.len(), 10000);
+    eprintln!("10k repeated words: all {full:?}, first {single:?}");
+    let replace = Trigger { matcher: rule.matcher.clone(), replace: Some("X".into()), ..Default::default() };
+    let (mut e, mut rx) = engine(&config(Rules { triggers: vec![rule, replace], ..Default::default() }, Default::default(), Default::default()));
+    let out = e.handle_event(SessionEvent::Line(text));
+    assert_eq!(main_lines(&out)[0].text, "X ".repeat(10000));
+    assert_eq!(sent(&mut rx), ["look"]);
+}

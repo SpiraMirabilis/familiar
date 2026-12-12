@@ -188,6 +188,36 @@ mod tests {
     }
 
     #[test]
+    fn process_contention() {
+        if let Some(path) = std::env::var_os("FAMILIAR_TEST_LOCK_PATH") {
+            let path = PathBuf::from(path);
+            let mut mine = Config::load(&path).unwrap();
+            mine.rules.variables.insert("child".into(), "1".into());
+            assert!(mine.save(&path).is_err());
+            std::fs::write(path.with_extension("ready"), "").unwrap();
+            mine.save(&path).unwrap();
+            return;
+        }
+        let path = dir("contention").join("config.toml");
+        Config::default().save(&path).unwrap();
+        let lock = lock_for_update(&path).unwrap();
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sync::tests::process_contention"])
+            .env("FAMILIAR_TEST_LOCK_PATH", &path).spawn().unwrap();
+        let start = std::time::Instant::now();
+        while !path.with_extension("ready").exists() {
+            assert!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        elsewhere(&path, |c| c.settings.font = "Parent".into());
+        drop(lock);
+        assert!(child.wait().unwrap().success());
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.settings.font, "Parent");
+        assert_eq!(saved.rules.variables["child"], "1");
+    }
+
+    #[test]
     fn migration_leaves_ambiguous_world_and_restore_files_alone() {
         let root = dir("names");
         let mut config = Config { worlds: vec![world("Foo!"), world("Foo_"), world("Bar!"), world("a"), world("a-b")], ..Config::default() };

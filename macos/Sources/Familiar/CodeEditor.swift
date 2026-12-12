@@ -972,7 +972,7 @@ final class CodeEditorController: NSWindowController, NSWindowDelegate, NSTextVi
             if let window {
                 let alert = NSAlert()
                 alert.messageText = "Your changes weren’t sent"
-                alert.informativeText = "The world isn’t connected. They’re still here: send them again once it is."
+                alert.informativeText = "Your edits are still here. Check the world tab for the reason before sending again."
                 alert.beginSheetModal(for: window)
             }
             return
@@ -1083,7 +1083,15 @@ final class CodeEditorController: NSWindowController, NSWindowDelegate, NSTextVi
         }
     }
 
+    private var draftTask: Task<Void, Never>?
+
     func textDidChange(_ notification: Notification) {
+        draftTask?.cancel()
+        draftTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(400))
+            guard !Task.isCancelled, let self else { return }
+            self.session?.autosave(self.request, content: self.textView.string)
+        }
         refresh(full: false)
         updateModified()
         selectionChanged()

@@ -12,6 +12,15 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  live-bouncer:
+    if: github.event_name == 'push' && vars.MBNC_BIN != ''
+    runs-on: [self-hosted, linux, mbnc]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - run: cargo test --locked -p familiar-net --test bouncer_live -- --ignored
+        env:
+          MBNC_BIN: ${{ vars.MBNC_BIN }}
+
   test:
     runs-on: ubuntu-latest
     # Arch has current GTK 4, libadwaita, libspelling and WebKitGTK 6.
@@ -23,6 +32,8 @@ jobs:
             libspelling webkitgtk-6.0 vte4 gstreamer gst-plugins-base appstream desktop-file-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: bash packaging/check-bundles.sh
+      - run: python3 packaging/check-dispatch.py
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests
@@ -62,6 +73,7 @@ jobs:
         run: cargo clippy --workspace --exclude familiar-gtk --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --exclude familiar-gtk --locked
+      - run: python packaging/check-dispatch.py windows
       - name: Windows app
         run: |
           cargo build --locked -p familiar-bridge
@@ -81,6 +93,7 @@ jobs:
         run: cargo clippy --workspace --exclude familiar-gtk --all-targets --locked -- -D warnings
       - name: Tests
         run: cargo test --workspace --exclude familiar-gtk --locked
+      - run: python3 packaging/check-dispatch.py swift
       - name: Mac app
         run: |
           cargo build --release --locked -p familiar-bridge

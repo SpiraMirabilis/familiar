@@ -33,6 +33,7 @@ impl Engine {
     }
 
     fn load_script_store(&mut self) {
+        if !self.pending_store.is_empty() { return; }
         self.script_store.clear();
         if self.world.name.is_empty() {
             return;
@@ -49,17 +50,38 @@ impl Engine {
     }
 
     fn update_store(&mut self, change: Option<(String, Option<serde_json::Value>)>, out: &mut Vec<Output>) {
-        let path = (!self.world.name.is_empty()).then(|| familiar_config::store_path(&self.world.name));
-        let result = merge_store(path.as_deref(), &self.script_store, change);
-        match result {
-            Ok(store) => self.script_store = store,
-            Err(e) => out.push(Output::Notice(format!("Script store was not saved: {e}"))),
+        let first = self.pending_store.is_empty();
+        match change {
+            Some((key, value)) => { self.pending_store.insert(key, value); }
+            None => self.pending_store.extend(self.script_store.keys().map(|k| (k.clone(), None))),
         }
+        apply_changes(&mut self.script_store, &self.pending_store);
+        if first {
+            match self.retry_store() {
+                Ok(()) => return,
+                Err(e) => out.push(Output::Notice(format!("Script store was not saved: {e}. Use /retry."))),
+            }
+        }
+        self.push_script_store();
+    }
+
+    pub(super) fn push_script_store(&mut self) {
         if let Some(script) = self.script.as_mut()
             && let Ok(json) = serde_json::to_string(&self.script_store)
         {
             script.set_store(&json);
         }
+    }
+
+    pub fn retry_store(&mut self) -> Result<(), String> {
+        if !self.pending_store.is_empty() {
+            let path = (!self.world.name.is_empty()).then(|| familiar_config::store_path(&self.world.name));
+            self.script_store = merge_store(path.as_deref(), &self.script_store, &self.pending_store).map_err(|e| e.to_string())?;
+            self.pending_store.clear();
+            self.publish_store();
+            self.push_script_store();
+        }
+        Ok(())
     }
 
     /// Installs (or replaces) the script host. The caller loads the startup scripts after this.
@@ -105,6 +127,7 @@ impl Engine {
     /// Runs timers that are due. The UI calls this at [`Engine::next_deadline`].
     pub fn tick(&mut self, now: Instant) -> Vec<Output> {
         let mut out = Vec::new();
+        if self.shared.as_ref().is_some_and(|s| s.next_sync <= now) { self.sync_world(&mut out); }
         self.agent_shown(&mut out);
         if let Some(script) = self.script.as_mut() {
             script.tick(now);
@@ -137,7 +160,7 @@ impl Engine {
                 // injected via $1). Send as plain game text.
                 out.extend(self.send_text(&command, false));
             } else {
-                out.extend(self.submit(&command, false));
+                out.extend(self.submit_from(&command, false, Origin::Synthetic));
             }
         }
         self.pump_send_queue(now, &mut out);
@@ -157,6 +180,7 @@ impl Engine {
         script
             .into_iter()
             .chain(delay)
+            .chain(self.shared.as_ref().map(|s| s.next_sync))
             .chain(self.send_queue_next)
             .chain(self.agent_deadline())
             .chain(self.reconnect_at)
@@ -275,7 +299,7 @@ impl Engine {
                 }
                 ScriptAction::Input(text) => {
                     if self.note_script_send(out) {
-                        out.extend(self.submit(&text, false));
+                        out.extend(self.submit_from(&text, false, Origin::Synthetic));
                     }
                 }
                 ScriptAction::Notice(text) => out.push(Output::Notice(text)),
@@ -418,7 +442,15 @@ type Store = BTreeMap<String, serde_json::Value>;
 
 /// Mutate only the requested key under the file lock. Clear removes only
 /// keys visible to this session, leaving concurrent additions intact.
-fn merge_store(path: Option<&std::path::Path>, local: &Store, change: Option<(String, Option<serde_json::Value>)>) -> std::io::Result<Store> {
+type Changes = BTreeMap<String, Option<serde_json::Value>>;
+
+fn apply_changes(store: &mut Store, changes: &Changes) {
+    for (key, value) in changes {
+        if let Some(v) = value { store.insert(key.clone(), v.clone()); } else { store.remove(key); }
+    }
+}
+
+fn merge_store(path: Option<&std::path::Path>, local: &Store, changes: &Changes) -> std::io::Result<Store> {
     const LIMIT: usize = 1024 * 1024;
     if let Some(parent) = path.and_then(|p| p.parent()) {
         familiar_config::paths::ensure_private_dir(parent)?;
@@ -434,11 +466,7 @@ fn merge_store(path: Option<&std::path::Path>, local: &Store, change: Option<(St
     } else {
         local.clone()
     };
-    match change {
-        Some((key, Some(value))) => { store.insert(key, value); }
-        Some((key, None)) => { store.remove(&key); }
-        None => store.retain(|key, _| !local.contains_key(key)),
-    }
+    apply_changes(&mut store, changes);
     if let Some(path) = path {
         let bytes = serde_json::to_vec_pretty(&store)?;
         if bytes.len() > LIMIT {
@@ -453,9 +481,9 @@ fn merge_store(path: Option<&std::path::Path>, local: &Store, change: Option<(St
 fn independent_store_writers_keep_unrelated_keys() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.json");
-    let put = |key: &str| merge_store(Some(&path), &Store::new(), Some((key.into(), Some(1.into())))).unwrap();
+    let put = |key: &str| merge_store(Some(&path), &Store::new(), &Changes::from([(key.into(), Some(1.into()))])).unwrap();
     let first = put("a");
     assert_eq!(put("b").len(), 2);
-    let saved = merge_store(Some(&path), &first, None).unwrap();
+    let saved = merge_store(Some(&path), &first, &first.keys().map(|k| (k.clone(), None)).collect()).unwrap();
     assert!(saved.contains_key("b") && !saved.contains_key("a"));
 }

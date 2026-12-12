@@ -180,12 +180,24 @@ internal sealed class CodeEditorWindow : Window
             e.Handled = true;
         };
 
+        var timer = DispatcherQueue.CreateTimer();
+        timer.Interval = TimeSpan.FromMilliseconds(750);
+        string previous = "";
+        timer.Tick += (_, _) =>
+        {
+            var current = Text;
+            if (current != previous) session.Autosave(this.request, current);
+            previous = current;
+        };
         editor.Loaded += _ =>
         {
             ApplyLanguage();
             Load();
+            previous = Text;
+            timer.Start();
             if (error is { } e) AddError(e.Line, e.Message);
         };
+        Closed += (_, _) => timer.Stop();
         AppWindow.Closing += OnClosing;
     }
 

@@ -393,13 +393,20 @@ internal sealed class RulesPage : UserControl
     }
 
     /// <summary>A box to try a line in, with what the rule does to it shown underneath.</summary>
-    private static (UIElement View, Action Refresh) Tester(string header, string placeholder, Func<string, string> run)
+    private static (UIElement View, Action Refresh) Tester(string header, string placeholder, Func<string, string> run, bool recent = false)
     {
         var input = new TextBox { Header = header, PlaceholderText = placeholder };
         var result = Form.Caption("");
         void Refresh() => result.Text = input.Text.Length == 0 ? "" : run(input.Text);
         input.TextChanged += (_, _) => Refresh();
-        return (Stack(4, input, result), Refresh);
+        var view = Stack(4, input, result);
+        if (recent)
+        {
+            var button = new Button { Content = "Test against recent play" };
+            button.Click += (_, _) => input.Text = "/recent";
+            view.Children.Add(button);
+        }
+        return (view, Refresh);
     }
 
     private void EditTrigger(int index)
@@ -417,7 +424,7 @@ internal sealed class RulesPage : UserControl
             {
                 return $"Invalid pattern: {e.Message}";
             }
-        });
+        }, recent: true);
         refresh = run;
 
         var form = new StackPanel { Spacing = 10 };

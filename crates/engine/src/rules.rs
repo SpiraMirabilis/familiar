@@ -23,6 +23,7 @@ pub fn compile_pattern(p: &Pattern) -> Result<fancy_regex::Regex, String> {
 }
 
 pub struct CompiledTrigger {
+    pub layer: usize,
     pub trigger: Trigger,
     pub regex: fancy_regex::Regex,
     /// Turned off for this session because it fired too often.
@@ -110,10 +111,11 @@ impl CompiledRules {
     pub fn compile<'a>(layers: impl IntoIterator<Item = &'a Rules>) -> (Self, Vec<String>) {
         let mut compiled = Self::default();
         let mut errors = Vec::new();
-        for rules in layers {
+        for (layer, rules) in layers.into_iter().enumerate() {
             for trigger in rules.triggers.iter().filter(|t| t.enabled) {
                 match compile_pattern(&trigger.matcher) {
                     Ok(regex) => compiled.triggers.push(CompiledTrigger {
+                        layer,
                         trigger: trigger.clone(),
                         regex,
                         suspended: false,
@@ -152,6 +154,7 @@ impl CompiledRules {
 
 /// Describes what a trigger does with a test line, for the editor.
 pub fn test_trigger(trigger: &Trigger, line: &str) -> Result<Option<String>, String> {
+    if line == "/recent" { return crate::engine::review::recent(trigger).map(Some); }
     let regex = compile_pattern(&trigger.matcher)?;
     let Some(caps) = regex.captures(line).map_err(|e| e.to_string())? else { return Ok(None) };
     let mut parts = vec![format!("Matched \"{}\"", caps.get(0).map_or("", |m| m.as_str()))];
@@ -188,6 +191,12 @@ mod tests {
 
     fn pattern(p: &str) -> Pattern {
         Pattern { pattern: p.into(), ..Pattern::default() }
+    }
+
+    #[test]
+    fn player_guide_shortcut() {
+        let alias = Alias { matcher: pattern("l"), replacement: "look $1".into(), ..Alias::default() };
+        assert_eq!(test_alias(&alias, "l lantern").unwrap(), Some(vec!["look lantern".into()]));
     }
 
     #[test]

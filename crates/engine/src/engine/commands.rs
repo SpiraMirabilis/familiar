@@ -11,6 +11,11 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/log [<path>|status|pause|resume|note <text>]", "start, stop, pause, annotate or check logging"),
     ("/clear", "clear the output"),
     ("/stop", "cancel queued walks/pastes and stop speech and sounds"),
+    ("/inbox [all|watch NAME REGEX|unwatch NAME|watches|show ID|read ID|reply ID]", "catch up across sessions"),
+    ("/trace [on|off|clear|ID]", "inspect recent lines and trigger decisions"),
+    ("/draft [diff|open REFERENCE]", "inspect or recover local edits"),
+    ("/proposal [show|apply|discard ID]", "review a change suggested by an agent"),
+    ("/retry", "retry saving the map and pending script changes"),
     ("/status", "show connection, protocol, room and rule diagnostics"),
     ("/raw <text>", "send text directly to the server without alias or / processing"),
     ("/sendfile <path>", "send a local text file line by line (throttled)"),
@@ -29,7 +34,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/script reload", "restart scripting and reload the startup scripts"),
     ("/script <code>", "run JavaScript (like /@)"),
     ("/edit [<language>]", "open an editor whose text is sent line by line (moo, muf, lua)"),
-    ("/map [go|here|addroom|import|track|clear] ...", "show the map, walk to a room, add rooms, import a BeipMU map"),
+    ("/map [position|preview|go|replan|require|recognize|here|addroom|import|track|clear] ...", "show the map, walk to a room, add rooms, import a BeipMU map"),
     ("/images on|off", "show thumbnails under links to images"),
     ("/puppet [<name>]", "list this character's puppets, or open one's tab"),
     ("/speech on|off|stop", "speak incoming lines aloud"),
@@ -41,6 +46,10 @@ impl Engine {
     /// Handles text the user entered. `secret` is for password entry: sent as is, never echoed,
     /// expanded or logged.
     pub fn submit(&mut self, text: &str, secret: bool) -> Vec<Output> {
+        self.submit_from(text, secret, Origin::Local)
+    }
+
+    pub(super) fn submit_from(&mut self, text: &str, secret: bool, origin: Origin) -> Vec<Output> {
         let mut out = Vec::new();
         if !self.is_connected() && !text.starts_with('/') {
             out.push(Output::Notice(format!("Not connected. {}", self.reconnect_hint())));
@@ -48,6 +57,11 @@ impl Engine {
         }
         if secret {
             self.send_raw(text);
+            return out;
+        }
+        if text == "/proposal" || text.starts_with("/proposal ") {
+            if origin != Origin::Local || text.contains(['\n', '\r']) { return out; }
+            self.proposal_command(text["/proposal".len()..].trim(), &mut out);
             return out;
         }
         // "/@" runs the whole input as JavaScript, so functions can span lines.
@@ -161,7 +175,7 @@ impl Engine {
     pub fn run_macro(&mut self, chord: &KeyChord) -> Option<Vec<Output>> {
         let m = self.rules.macro_for(chord)?.clone();
         let command = expand(&m.command, &Captures::default(), |name| self.variable(name));
-        Some(if m.insert { vec![Output::SetInput(command)] } else { self.submit(&command, false) })
+        Some(if m.insert { vec![Output::SetInput(command)] } else { self.submit_from(&command, false, Origin::Synthetic) })
     }
 
     pub(super) fn client_command(&mut self, command: &str, out: &mut Vec<Output>) {
@@ -555,6 +569,16 @@ impl Engine {
                 "MCP is on, but the server hasn't started it (no #$#mcp line yet)".into()
             })),
             "map" => self.map_command(args, out),
+            "trace" => self.trace_command(args, out),
+            "inbox" => self.inbox_command(args, out),
+            "draft" => self.draft_command(args, out),
+            "retry" => {
+                out.push(Output::RetryConfig);
+                out.push(Output::Notice(match self.save_map().and_then(|_| self.retry_store()) {
+                    Ok(()) => "Map and script store saved".into(),
+                    Err(e) => format!("Save failed: {e}. Use /retry."),
+                }));
+            }
             "puppet" | "puppets" if args.is_empty() => {
                 let names: Vec<String> = self.puppets().map(|p| p.name.clone()).collect();
                 out.push(Output::Notice(if names.is_empty() {
@@ -662,7 +686,15 @@ impl Engine {
     /// else is opened by the UI (restricted to safe URL schemes).
     pub fn follow_link(&mut self, uri: &str) -> Vec<Output> {
         let mut out = Vec::new();
-        if let Some(command) = uri.strip_prefix("send:") {
+        if let Some(link) = uri.strip_prefix("familiar-review:") {
+            if let Some((name, n)) = link.split_once('/') && n.parse::<u64>().is_ok() {
+                match name {
+                    "Trace" => self.trace_command(n, &mut out),
+                    "Inbox" => self.inbox_command(&format!("show {n}"), &mut out),
+                    _ => {}
+                }
+            }
+        } else if let Some(command) = uri.strip_prefix("send:") {
             let decoded = familiar_config::paths::percent_decode(command).replace(['\r', '\n'], "");
             self.send_command(&decoded, &mut out);
         } else if let Some(text) = uri.strip_prefix("prompt:") {

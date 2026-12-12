@@ -127,8 +127,11 @@ internal sealed partial class Session
     public void AgentStop() => Call("agent.stop");
 
     public void PuppetSubmit(string name, string text) => Call("session.puppet_submit", Json.Args(("name", name), ("text", text)));
-    /// <summary>False if it couldn't be sent (not connected, or this session has closed): the
-    /// editor then still holds the only copy.</summary>
+    public void Autosave(JsonNode request, string content)
+    {
+        if (!IsClosed) Call("session.autosave", Json.Args(("request", request), ("content", content)));
+    }
+
     public bool SaveEdit(JsonNode request, string content)
     {
         // Remembered, so it can be reopened if the server finds errors in it.
@@ -238,6 +241,10 @@ internal sealed partial class Session
         {
             switch (o.Str("t"))
             {
+                case "report":
+                    Spawn(o.Str("name")).Clear();
+                    ToView(o);
+                    break;
                 case "line":
                     if (o.OptStr("target") is { } target)
                     {

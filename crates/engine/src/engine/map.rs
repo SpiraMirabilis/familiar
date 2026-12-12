@@ -2,11 +2,73 @@
 
 use super::*;
 
+use std::sync::{Arc, Mutex, Weak};
+
+#[derive(Default)]
+struct Revision {
+    number: u64,
+    atlas: Option<Atlas>,
+    store_number: u64,
+    store: BTreeMap<String, serde_json::Value>,
+}
+pub(super) struct Subscription {
+    seen: u64,
+    store_seen: u64,
+    pub next_sync: Instant,
+    world: Arc<Mutex<Revision>>,
+}
+static WORLDS: Mutex<BTreeMap<String, Weak<Mutex<Revision>>>> = Mutex::new(BTreeMap::new());
+
 impl Engine {
+    pub(super) fn join_world(&mut self, id: &str) {
+        let mut worlds = WORLDS.lock().unwrap();
+        worlds.retain(|_, w| w.strong_count() != 0);
+        let world = worlds.get(id).and_then(Weak::upgrade).unwrap_or_default();
+        worlds.insert(id.into(), Arc::downgrade(&world));
+        self.shared = Some(Subscription { seen: 0, store_seen: 0, next_sync: Instant::now() + Duration::from_secs(2), world });
+    }
+
+    pub(super) fn publish_store(&mut self) {
+        let Some(sub) = &mut self.shared else { return };
+        let mut revision = sub.world.lock().unwrap();
+        revision.store_number += 1;
+        sub.store_seen = revision.store_number;
+        revision.store.clone_from(&self.script_store);
+    }
+
+    pub(super) fn sync_world(&mut self, out: &mut Vec<Output>) {
+        let Some(sub) = &mut self.shared else { return };
+        sub.next_sync = Instant::now() + Duration::from_secs(2);
+        if self.pending_store.is_empty() {
+            let revision = sub.world.lock().unwrap();
+            if sub.store_seen != revision.store_number {
+                sub.store_seen = revision.store_number;
+                self.script_store.clone_from(&revision.store);
+                drop(revision);
+                self.push_script_store();
+            }
+        }
+        let Some(sub) = &mut self.shared else { return };
+        if self.map.is_dirty() || self.map.on_recovery_path() { return; }
+        let revision = sub.world.lock().unwrap();
+        if sub.seen == revision.number { return; }
+        sub.seen = revision.number;
+        if let Some(map) = &revision.atlas {
+            self.map = map.clone();
+            drop(revision);
+            self.map_undo.clear();
+            self.map_redo.clear();
+            self.current_room = self.current_room.filter(|id| self.map.room(*id).is_some());
+            out.push(self.map_changed());
+        }
+    }
+
     /// Uses an in-memory map that's never saved (for tests and throwaway sessions).
     pub fn detach_map(&mut self) {
         self.map = Atlas::default();
         self.map_path = None;
+        self.shared = None;
+        self.travel = Default::default();
     }
 
     pub fn map(&self) -> &Atlas {
@@ -20,18 +82,29 @@ impl Engine {
     /// Saves the map if it changed. The UI calls this now and then, and when the tab closes.
     pub fn save_map(&mut self) -> Result<(), String> {
         match &self.map_path {
-            Some(path) => self.map.save(path),
+            Some(path) => {
+                let changed = self.map.is_dirty();
+                self.map.save(path)?;
+                if changed && !self.map.on_recovery_path() && let Some(sub) = &mut self.shared {
+                    let mut revision = sub.world.lock().unwrap();
+                    revision.number += 1;
+                    sub.seen = revision.number;
+                    revision.atlas = Some(self.map.clone());
+                }
+                Ok(())
+            }
             None => Ok(()),
         }
     }
 
-    fn map_changed(&mut self) -> Output {
+    pub(super) fn map_changed(&mut self) -> Output {
         self.sync_script_context();
         Output::MapChanged
     }
 
     pub fn map_set_current(&mut self, room: Option<RoomId>) -> Vec<Output> {
         self.current_room = room;
+        self.travel.candidates.clear();
         vec![self.map_changed()]
     }
 
@@ -84,13 +157,14 @@ impl Engine {
             out.push(Output::Notice("Set your current room first: right-click it on the map, or use /map here name".into()));
             return out;
         };
-        let Some(steps) = self.map.route(from, room) else {
+        let Some(steps) = self.map.route_with(from, room, |s| self.meets(s)) else {
             out.push(Output::Notice("No known way there from here".into()));
             return out;
         };
         if steps.is_empty() {
             return out;
         }
+        self.travel.goal = Some(room);
         self.clear_send_queue();
         let queued = steps.into_iter().map(|(command, destination)| QueuedSend {
             command,
@@ -165,10 +239,28 @@ impl Engine {
         let find = |map: &Atlas, name: &str| map.find_rooms(name);
         match sub.to_ascii_lowercase().as_str() {
             "" | "show" => out.push(Output::ShowMap),
-            "go" | "walk" if !rest.is_empty() => {
+            "position" => out.push(Output::Notice(self.position())),
+            "recognize" => self.recognizer_command(rest, out),
+            "replan" => match self.travel.goal {
+                Some(goal) => self.preview(goal, out),
+                None => out.push(Output::Notice("No previous destination".into())),
+            },
+            "require" if !rest.is_empty() => {
+                let (dir, requirement) = rest.split_once(' ').unwrap_or((rest, ""));
+                self.push_map_undo();
+                if self.current_room.is_some_and(|id| self.map.set_exit_requirement(id, dir, (!requirement.is_empty()).then(|| requirement.into()))) {
+                    out.push(self.map_changed());
+                    out.push(Output::Notice(format!("Updated requirement for {dir}")));
+                } else {
+                    self.map_undo.pop();
+                    out.push(Output::Notice("Unknown exit".into()));
+                }
+            }
+            "preview" | "go" | "walk" if !rest.is_empty() => {
                 let matches = find(&self.map, rest);
                 match matches.first().copied() {
                     Some(room) => {
+                        if sub.eq_ignore_ascii_case("preview") { self.preview(room, out); return; }
                         if matches.len() > 1 && !rest.starts_with('#') {
                             let alts: Vec<String> = matches
                                 .iter()
@@ -427,7 +519,7 @@ impl Engine {
                 out.extend(self.map_import(&path));
             }
             _ => out.push(Output::Notice(
-                "Map commands: /map, /map go name|#id, /map find query, /map here name, /map addroom \"name\" there [back], /map link dir room, /map unlink dir, /map lock|unlock dir, /map weight dir cost, /map door dir [cmd], /map avoid, /map note [text], /map tag [add|rm] tag, /map color #rrggbb|none, /map rename name, /map delete, /map undo|redo, /map track on|off, /map import file.atlas, /map export file.json, /map clear".into(),
+                "Map commands: /map position, /map preview name, /map replan, /map require dir [var=value], /map recognize, /map, /map go name|#id, /map find query, /map here name, /map addroom \"name\" there [back], /map link dir room, /map unlink dir, /map lock|unlock dir, /map weight dir cost, /map door dir [cmd], /map avoid, /map note [text], /map tag [add|rm] tag, /map color #rrggbb|none, /map rename name, /map delete, /map undo|redo, /map track on|off, /map import file.atlas, /map export file.json, /map clear".into(),
             )),
         }
     }

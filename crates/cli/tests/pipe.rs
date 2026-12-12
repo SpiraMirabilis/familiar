@@ -38,10 +38,15 @@ async fn piped_command_survives_slow_bouncer_attach() {
         control(&mut socket, r#"{"type":"auth_ok"}"#).await;
         assert_eq!(frame(&mut socket).await[0], 1);
         control(&mut socket, r#"{"type":"attached","created":true,"info":{"session":1,"host":"localhost","port":7777,"character":"test","state":"connected","attached":1,"backlog_bytes":0}}"#).await;
+        // Raw BACKLOG and DATA frames may arrive together with the attach reply.
+        socket.write_all(b"\x00\x00\x00\x12\x03\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x01old\r\n").await.unwrap();
+        socket.write_all(b"\x00\x00\x00\x0a\x02\x00\x00\x00\x01new\r\n").await.unwrap();
         let data = frame(&mut socket).await;
         assert_eq!(data[0], 2);
         assert!(data.ends_with(b"look\r\n"));
         let output = child.wait_with_output().await.unwrap();
         assert!(output.status.success());
+        let printed = String::from_utf8_lossy(&output.stdout);
+        assert!(printed.find("old").unwrap() < printed.find("new").unwrap());
     }).await.unwrap();
 }

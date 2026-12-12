@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Familiar: a client for MUDs, MUSHes, MUCKs and MOOs</title>
+<meta name="description" content="Familiar is a free, open-source MU* client for Linux, Windows and macOS: a native desktop app and a full-screen terminal app that share one engine, settings, scripts and maps.">
+<meta name="theme-color" content="#12131c">
+<meta name="color-scheme" content="dark">
+<link rel="canonical" href="https://familiar-client.org/">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://familiar-client.org/">
+<meta property="og:title" content="Familiar">
+<meta property="og:description" content="A client for MUDs, MUSHes, MUCKs and MOOs, for Linux, Windows, macOS and the terminal.">
+<meta property="og:image" content="https://familiar-client.org/img/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/atkinson-hyperlegible-next.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-head">
+  <div class="wrap head-row">
+    <a class="brand" href="index.html" aria-label="Familiar, home">
+      <img src="favicon.svg" width="36" height="36" alt="">
+      <span>Familiar</span>
+    </a>
+    <nav aria-label="Main">
+      <a href="#features">Features</a>
+      <a href="#clients">Clients</a>
+      <a class="guide-link" href="tutorial.html">Player guide</a>
+      <a href="#install">Install</a>
+      <a class="nav-gh" href="https://github.com/SpiraMirabilis/familiar">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+
+<!-- ───────── Hero ───────── -->
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div class="hero-copy">
+      <p class="eyebrow">A client for MUDs, MUSHes, MUCKs and MOOs</p>
+      <h1>Find your way back to <em>the story.</em></h1>
+      <p class="lede">Play text adventures with other people. Keep a map as you explore, hear a friend’s page over the market chatter and pick up where you left off.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="#install">Get Familiar</a>
+        <a class="btn" href="tutorial.html">Learn to play →</a>
+      </div>
+      <p class="fine">Free and open source · macOS, Windows, Linux and the terminal</p>
+    </div>
+
+    <!-- The cat on the window, against the moon. Decorative; the real screenshots are below. -->
+    <div class="scene" aria-hidden="true">
+      <div class="moon"></div>
+      <svg class="cat" viewBox="0 0 200 172" width="200" height="172">
+        <path class="tail" d="M144 158 C176 160 184 130 171 108 C162 92 171 76 186 81" fill="none" stroke="#0d0e15" stroke-width="12" stroke-linecap="round"/>
+        <path d="M50 172 C38 142 46 110 70 96 L130 96 C154 110 162 142 150 172 Z" fill="#0d0e15"/>
+        <g transform="translate(36 6)">
+          <path d="M30 98 C24 82 26 64 34 54 L30 26 L52 42 C59 40 69 40 76 42 L98 26 L94 54 C102 64 104 82 98 98 C90 108 38 108 30 98 Z" fill="#1a1b26"/>
+          <path d="M36 34 L49 44 L39 50 Z" fill="#2f334d"/>
+          <path d="M92 34 L79 44 L89 50 Z" fill="#2f334d"/>
+          <g class="eyes">
+            <ellipse cx="50" cy="72" rx="9" ry="7.5" fill="#ffd166"/>
+            <ellipse cx="78" cy="72" rx="9" ry="7.5" fill="#ffd166"/>
+            <ellipse cx="50" cy="72" rx="2.4" ry="6.5" fill="#1a1b26"/>
+            <ellipse cx="78" cy="72" rx="2.4" ry="6.5" fill="#1a1b26"/>
+          </g>
+          <path d="M58 86 L64 90 L58 94" fill="none" stroke="#c09af0" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+          <path class="cursor" d="M67 94 H74" stroke="#7dcfff" stroke-width="3" stroke-linecap="round"/>
+        </g>
+        <ellipse cx="80" cy="168" rx="14" ry="7" fill="#1a1b26"/>
+        <ellipse cx="120" cy="168" rx="14" ry="7" fill="#1a1b26"/>
+      </svg>
+
+      <div class="term">
+        <div class="term-tabs">
+          <span class="tab on"><i class="dot"></i>Aria @ Ravenford</span>
+          <span class="tab">↳ Soot</span>
+        </div>
+        <div class="term-body">
+          <pre class="out"><b class="c-sky">The Garret</b>
+  Candle smoke and old paper. A window stands open on the rooftops.
+<span class="c-dim">Exits:</span> <u>down</u> <u>window</u>
+<span class="c-green">&lt;412/500hp 59/100mp&gt;</span> <span class="c-moon">look cat</span>
+A black cat sits on the sill. It was here before you were.
+<span class="c-pink">[OOC]</span> Mira: anyone up for the crypt run?
+<mark>Soot pages: “Mrow.”</mark>
+<span class="c-green">&lt;412/500hp 59/100mp&gt;</span></pre>
+          <div class="dock">
+            <div class="dock-tabs"><span class="on">Vitals</span><span>Map</span></div>
+            <div class="stat"><span>Health</span><div class="bar"><i style="width:82%"></i><b>412 / 500</b></div></div>
+            <div class="stat"><span>Mana</span><div class="bar mana"><i style="width:59%"></i><b>59 / 100</b></div></div>
+            <svg class="minimap" viewBox="0 0 150 86" width="150" height="86">
+              <path d="M40 22 V56 M54 64 H96" stroke="#565f89" stroke-width="2" fill="none"/>
+              <rect x="22" y="6" width="36" height="18" rx="3" fill="#2a2d45" stroke="#ffd166" stroke-width="2"/>
+              <rect x="22" y="56" width="36" height="18" rx="3" fill="#2a2d45" stroke="#565f89" stroke-width="1.5"/>
+              <rect x="96" y="56" width="36" height="18" rx="3" fill="#2a2d45" stroke="#565f89" stroke-width="1.5"/>
+            </svg>
+          </div>
+        </div>
+        <div class="term-input"><span>/map go Town Square</span><i class="caret"></i></div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── Platforms ───────── -->
+<section class="platforms" aria-label="Platforms">
+  <div class="wrap">
+    <ul>
+      <li><strong>Linux</strong><span>GTK 4 and libadwaita</span></li>
+      <li><strong>Windows</strong><span>WinUI 3, light and dark</span></li>
+      <li><strong>macOS</strong><span>Swift, native window tabs</span></li>
+      <li><strong>Terminal</strong><span>One binary, no dependencies</span></li>
+    </ul>
+  </div>
+</section>
+
+<!-- ───────── Features ───────── -->
+<section id="features" class="section">
+  <div class="wrap">
+    <p class="slash">/help</p>
+    <h2>What would you like to do?</h2>
+    <p class="intro">Start with one task. Each lesson includes something to try and a way to check that it worked.</p>
+    <div class="features lessons">
+      <a href="tutorial.html#connect"><span>01 / Getting started</span><h3>Join your first world</h3><p>Find a game, save a character and get back to your last conversation.</p></a>
+      <a href="tutorial.html#inbox"><span>02 / Messages</span><h3>Catch the pages you missed</h3><p>Try a working inbox example on this site. Choose the words to watch and see what lands in your inbox.</p></a>
+      <a href="tutorial.html#rules"><span>03 / Shortcuts</span><h3>Make the game easier to read</h3><p>Colour a line, give a channel its own space or turn a long command into one key.</p></a>
+      <a href="tutorial.html#travel"><span>04 / Exploration</span><h3>Get home from the crypt</h3><p>Draw a route, include the door command and plan around a missing key.</p></a>
+      <a href="tutorial.html#editor"><span>05 / Building</span><h3>Work on a MOO program</h3><p>Find a saved draft, compare it with the original and check whether a change reached the world.</p></a>
+      <a href="tutorial.html#agents"><span>06 / Agents</span><h3>Describe a rule in your own words</h3><p>Give an agent two sample lines. See what it suggests before deciding whether to keep it.</p></a>
+    </div>
+    <p class="fine">Inbox, trace, travel conditions, drafts and agent proposals are in the development build. Type <code>/help</code> to see which commands your build understands.</p>
+  </div>
+</section>
+
+<!-- ───────── Scripting ───────── -->
+<section class="section band">
+  <div class="wrap split">
+    <div>
+      <p class="slash">/script reload</p>
+      <h2>Script it in JavaScript</h2>
+      <p>Each connection gets its own QuickJS runtime. <code>startup.js</code> runs for every
+        session, and a world can name a script of its own. Hook lines, commands, GMCP packages
+        and connection events, set timers, and keep variables that your triggers can read.</p>
+      <p>Scripts written for BeipMU run too: the <code>app</code> and <code>window</code>
+        objects are there, with the hooks they expect.</p>
+      <p><a class="more" href="https://github.com/SpiraMirabilis/familiar/blob/main/examples/startup.js">Read the example script</a></p>
+    </div>
+    <figure class="code">
+      <figcaption>~/.config/familiar/startup.js</figcaption>
+      <pre><code><span class="k-com">// "#5 north" sends "north" five times.</span>
+mu.<span class="k-fn">on</span>(<span class="k-str">'send'</span>, (command) =&gt; {
+  <span class="k-kw">const</span> repeat = <span class="k-str">/^#(\d+) (.+)$/</span>.<span class="k-fn">exec</span>(command);
+  <span class="k-kw">if</span> (!repeat) <span class="k-kw">return</span>;
+  <span class="k-kw">for</span> (<span class="k-kw">let</span> i = 0; i &lt; Number(repeat[1]); i++)
+    mu.<span class="k-fn">send</span>(repeat[2]);
+  <span class="k-kw">return</span> <span class="k-kw">false</span>;
+});
+
+<span class="k-com">// Hide a noisy channel without a trigger.</span>
+mu.<span class="k-fn">on</span>(<span class="k-str">'line'</span>, (text) =&gt;
+  !text.<span class="k-fn">startsWith</span>(<span class="k-str">'[Newbie]'</span>));
+
+<span class="k-com">// Keep a tally from GMCP.</span>
+mu.<span class="k-fn">on</span>(<span class="k-str">'gmcp:Char.Vitals'</span>, (vitals) =&gt; {
+  mu.vars.hp = vitals.hp;
+});</code></pre>
+    </figure>
+  </div>
+</section>
+
+<!-- ───────── Clients ───────── -->
+<section id="clients" class="section">
+  <div class="wrap">
+    <p class="slash">/world</p>
+    <h2>Choose where you play</h2>
+    <p class="intro">Open several worlds in native desktop tabs or play from your keyboard in the terminal. Both use the same saved worlds, rules and maps on your computer.</p>
+    <div class="shots">
+      <figure class="shot wide">
+        <img src="img/tui.webp" width="1280" height="646" loading="lazy"
+             alt="The terminal client: a world's output on the left with command completion open, and the map in the sidebar.">
+        <figcaption><strong>Terminal</strong> The map in the sidebar, and completion for client commands.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/gui.webp" width="1001" height="721" loading="lazy"
+             alt="The GTK client: coloured output with clickable exits, and health, mana and experience bars in the side dock.">
+        <figcaption><strong>GTK</strong> Stat bars from GMCP in the side dock.</figcaption>
+      </figure>
+      <figure class="shot">
+        <img src="img/tui-editor.webp" width="1920" height="1172" loading="lazy"
+             alt="The terminal client with a MOO verb open in Vim beside the world's output.">
+        <figcaption><strong>Terminal</strong> A MOO verb open in Vim beside the world.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ───────── Agents ───────── -->
+<section id="agents" class="section band">
+  <div class="wrap split">
+    <div>
+      <p class="slash">/agent</p>
+      <h2>“Can you help me catch a page?”</h2>
+      <p>A coding agent can turn two examples into an inbox rule. Try asking it to catch messages from Mira and skip announcements about the town square.</p>
+      <p><a class="more" href="tutorial.html#agents">Try the guided example →</a></p>
+    </div>
+    <ul class="checks">
+      <li><strong>Decide what to share.</strong> Agents can read recent output. Their providers may receive that text.</li>
+      <li><strong>Choose a role.</strong> Read-only mode blocks commands and proposed changes through Familiar’s tools.</li>
+      <li><strong>Review the result.</strong> A proposed rule waits for approval. JavaScript files stay inactive until you load them.</li>
+    </ul>
+  </div>
+</section>
+
+<!-- ───────── BeipMU ───────── -->
+<section class="section">
+  <div class="wrap split">
+    <div>
+      <p class="slash">/import Config.txt</p>
+      <h2>Coming from BeipMU?</h2>
+      <p>Familiar is inspired by <a href="https://github.com/BeipDev/BeipMU">BeipMU</a>, the
+        Windows client, and reads its files. Choose your <code>Config.txt</code> and your
+        worlds, characters, puppets, triggers, aliases, macros and variables come across.
+        <code>.atlas</code> maps import as areas, and your scripts keep running.</p>
+      <p>At the end you get a list of anything that couldn't be carried over. Importing twice
+        is safe: worlds you already have are skipped.</p>
+    </div>
+    <p class="aside">Familiar is a separate project, written from scratch in Rust. It isn't
+      affiliated with BeipMU or its developers.</p>
+  </div>
+</section>
+
+<!-- ───────── Install ───────── -->
+<section id="install" class="section band">
+  <div class="wrap">
+    <p class="slash">/connect</p>
+    <h2>Install Familiar</h2>
+    <p class="intro">Every build is on the
+      <a href="https://github.com/SpiraMirabilis/familiar/releases/latest">latest release</a> page,
+      with a SHA-256 checksum beside it.</p>
+
+    <div class="install">
+      <article>
+        <h3>Windows</h3>
+        <p>Run the installer, <code>familiar-…-windows-setup.exe</code>, or unpack the zip
+          anywhere and run <code>Familiar.exe</code>. Nothing else to install. The terminal
+          client is included.</p>
+        <p class="req">Windows 10 or newer, 64-bit</p>
+      </article>
+      <article>
+        <h3>macOS</h3>
+        <p>Unzip <code>Familiar-…-macos.zip</code> and drag Familiar to Applications. The
+          terminal client is a separate download.</p>
+        <p class="req">macOS 14 or newer, Apple silicon and Intel</p>
+      </article>
+      <article>
+        <h3>Linux</h3>
+        <p>Install the Flatpak bundle, or unpack the release tarball and run
+          <code>make install</code>.</p>
+        <pre><code>flatpak install --user familiar-*.flatpak</code></pre>
+        <p class="req">Flatpak uses the GNOME runtime from Flathub</p>
+      </article>
+      <article>
+        <h3>Cargo</h3>
+        <p>The terminal client needs only Rust. The GTK client installs as
+          <code>familiar</code> and needs GTK 4 and libadwaita.</p>
+        <pre><code>cargo install familiar-tui
+cargo install familiar-gtk</code></pre>
+        <p class="req">Rust 1.92 or newer</p>
+      </article>
+    </div>
+
+    <div class="cta center">
+      <a class="btn btn-primary" href="https://github.com/SpiraMirabilis/familiar/releases/latest">Get the latest release</a>
+      <a class="btn" href="https://github.com/SpiraMirabilis/familiar#installing">Full install notes</a>
+    </div>
+  </div>
+</section>
+
+</main>
+
+<footer class="site-foot">
+  <div class="wrap foot-row">
+    <div class="foot-brand">
+      <img src="favicon.svg" width="44" height="44" alt="">
+      <p><strong>Familiar</strong><br>MIT licensed. It owes its feature set and several file
+        formats to BeipMU (MIT, © Bennet).</p>
+    </div>
+    <nav aria-label="Project">
+      <a href="tutorial.html">Player guide</a>
+      <a href="https://github.com/SpiraMirabilis/familiar">GitHub</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/releases">Releases</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/issues">Issues</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/blob/main/LICENSE">Licence</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

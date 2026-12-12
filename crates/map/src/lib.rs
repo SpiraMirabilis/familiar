@@ -62,6 +62,12 @@ pub struct Exit {
     /// Optional command sent before taking this exit (e.g. `"open north"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub door_cmd: Option<String>,
+    /// Player condition, independent of server reports.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires: Option<String>,
+    /// The server stopped reporting an annotated exit. Keep it for future reports.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub unavailable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -238,6 +244,8 @@ impl Atlas {
         snapshot.dirty = true;
         *self = snapshot;
     }
+
+    pub fn on_recovery_path(&self) -> bool { self.recovery.is_some() }
 
     pub fn is_dirty(&self) -> bool {
         self.dirty
@@ -426,6 +434,7 @@ impl Atlas {
                     exit.to_server_id = to_server_id;
                     changed = true;
                 }
+                if exit.unavailable { exit.unavailable = false; changed = true; }
                 if from_server && !exit.from_server {
                     exit.from_server = true;
                     changed = true;
@@ -440,6 +449,8 @@ impl Atlas {
                     locked: false,
                     from_server,
                     door_cmd: None,
+                    requires: None,
+                    unavailable: false,
                 });
                 changed = true;
             }
@@ -461,6 +472,15 @@ impl Atlas {
             self.dirty = true;
         }
         removed
+    }
+
+    pub fn set_exit_requirement(&mut self, from: RoomId, command: &str, requirement: Option<String>) -> bool {
+        let Some(room) = self.rooms.get_mut(&from) else { return false };
+        let wanted = canonical(command);
+        let Some(exit) = room.exits.iter_mut().find(|e| canonical(&e.command) == wanted) else { return false };
+        exit.requires = requirement;
+        self.dirty = true;
+        true
     }
 
     pub fn set_exit_locked(&mut self, from: RoomId, command: &str, locked: bool) -> bool {
@@ -624,6 +644,10 @@ impl Atlas {
 
     /// The expected destination of each movement, or None for a door command.
     pub fn route(&self, from: RoomId, to: RoomId) -> Option<Vec<(String, Option<RoomId>)>> {
+        self.route_with(from, to, |_| false)
+    }
+
+    pub fn route_with(&self, from: RoomId, to: RoomId, allowed: impl Fn(&str) -> bool) -> Option<Vec<(String, Option<RoomId>)>> {
         if from == to {
             return Some(Vec::new());
         }
@@ -649,7 +673,7 @@ impl Atlas {
                 continue;
             }
             for exit in self.rooms.get(&current).map(|r| r.exits.as_slice()).unwrap_or_default() {
-                if exit.locked {
+                if exit.locked || exit.unavailable || exit.requires.as_deref().is_some_and(|s| !allowed(s)) {
                     continue;
                 }
                 let Some(next) = exit.to else { continue };
@@ -799,7 +823,15 @@ impl Atlas {
             let reported: Vec<String> = info.exits.iter().map(|(c, _)| canonical(c)).collect();
             if let Some(room) = self.rooms.get_mut(&id) {
                 let before = room.exits.len();
-                room.exits.retain(|e| !e.from_server || reported.iter().any(|r| *r == canonical(&e.command)));
+                room.exits.retain_mut(|e| {
+                    if !e.from_server || reported.iter().any(|r| *r == canonical(&e.command)) { return true; }
+                    if e.locked || e.weight != 1 || e.requires.is_some() || e.door_cmd.is_some() {
+                        self.dirty |= !e.unavailable;
+                        e.unavailable = true;
+                        return true;
+                    }
+                    false
+                });
                 if room.exits.len() != before {
                     self.dirty = true;
                 }

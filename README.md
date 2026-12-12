@@ -105,6 +105,10 @@ The input box's own keys don't change: Enter sends and Shift+Enter starts a new 
 
 Links work in OSC 8 output and in plain URLs. `send:` links send a command and `prompt:` links fill the input.
 
+### Catch-up and troubleshooting
+
+Use `/inbox` to catch up across tabs, `/trace on` to inspect rule decisions, `/map preview` to plan a route and `/draft` to recover work. See the [player tools reference](docs/player-tools.md) for examples, limits and agent proposals.
+
 ### Rules
 
 - **Triggers** match each incoming line (plain text, whole words, or regex with lookaround). They can highlight the match or the whole line, hide it (and leave it out of the log), copy it to a named spawn window, send commands, play a sound, raise a desktop notification, or star the tab. Character triggers run first, then world, then global; "Stop here" ends the chain. A trigger that sends more than 20 times in 2 seconds is suspended so it can't flood the server.

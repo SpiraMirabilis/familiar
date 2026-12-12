@@ -821,6 +821,7 @@ private struct TriggerForm: View {
                 }
             }
             TestSection(prompt: "Test with a line from the game", resultTitle: "Result", idle: "Type a line above", text: $testLine, result: test)
+            Button("Test against recent play") { testLine = "/recent" }
             Section("Display") {
                 Toggle("Hide the line", isOn: $rule.sparse("gag"))
                     .help("Hide the line from the output window")

@@ -55,6 +55,11 @@ impl App {
                 }
             }
             Effect::SpeechStop => self.speaker.stop(),
+            Effect::RetryConfig => self.save_config(),
+            Effect::AddTrigger { scope, rule } => {
+                if let Some(rules) = self.config.rules_mut(&scope) { rules.triggers.push(*rule); }
+                self.rules_changed();
+            }
             Effect::Variables { scope, variables } => {
                 if let Some(rules) = self.config.rules_mut(&scope) {
                     rules.variables = variables;
@@ -101,7 +106,7 @@ impl App {
                 self.agents.result(id, call, ok, content);
             }
             Effect::ShowPanel(panel) => {
-                let explicit = panel == Panel::Map;
+                let explicit = panel == Panel::Map || matches!(&panel, Panel::Spawn(name) if matches!(name.as_str(), "Inbox" | "Trace" | "Drafts" | "Proposals"));
                 let s = &mut self.sessions[idx];
                 if let Some(p) = s.panels().iter().position(|p| *p == panel)
                     && (explicit || !self.sidebar || s.panels().len() == 1)

@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Player guide · Familiar</title>
+<meta name="description" content="Learn to join a world, catch pages, create rules, follow maps and recover drafts in Familiar.">
+<meta name="theme-color" content="#12131c">
+<meta name="color-scheme" content="dark">
+<link rel="canonical" href="https://familiar-client.org/tutorial.html">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://familiar-client.org/tutorial.html">
+<meta property="og:title" content="Familiar">
+<meta property="og:description" content="A client for MUDs, MUSHes, MUCKs and MOOs, for Linux, Windows, macOS and the terminal.">
+<meta property="og:image" content="https://familiar-client.org/img/og.png">
+<meta name="twitter:card" content="summary_large_image">
+<link rel="preload" href="fonts/fraunces.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="fonts/atkinson-hyperlegible-next.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="style.css">
+<script defer src="guide.js"></script>
+</head>
+<body>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="site-head">
+  <div class="wrap head-row">
+    <a class="brand" href="index.html" aria-label="Familiar, home">
+      <img src="favicon.svg" width="36" height="36" alt="">
+      <span>Familiar</span>
+    </a>
+    <nav aria-label="Main">
+      <a href="index.html#features">Features</a>
+      <a href="index.html#clients">Clients</a>
+      <a class="guide-link" aria-current="page" href="tutorial.html">Player guide</a>
+      <a href="index.html#install">Install</a>
+      <a class="nav-gh" href="https://github.com/SpiraMirabilis/familiar">GitHub</a>
+    </nav>
+  </div>
+</header>
+
+<main id="main">
+<header class="wrap guide-head">
+  <p class="slash">Familiar / Player guide</p>
+  <h1>One adventure <em>at a time.</em></h1>
+  <p class="lede">Meet Mira at the market, find the crypt and get home again. Start anywhere. You can try the inbox right here, even before you install Familiar.</p>
+  <a class="btn btn-primary" href="#playground">Try the inbox →</a>
+</header>
+<div class="wrap guide-layout">
+  <nav class="contents" aria-label="Guide chapters" id="contents">
+<a href="#connect"><span>01</span> Join a world</a>
+<a href="#inbox"><span>02</span> Catch a page</a>
+<a href="#rules"><span>03</span> Colour and sort</a>
+<a href="#shortcuts"><span>04</span> Type less</a>
+<a href="#travel"><span>05</span> Plan a walk</a>
+<a href="#editor"><span>06</span> Recover a draft</a>
+<a href="#agents"><span>07</span> Ask an agent</a>
+<a href="#sessions"><span>08</span> Come back later</a>
+</nav>
+  <div class="chapters">
+    <section id="connect" data-title="Join a world">
+      <h2>Join your first world</h2>
+      <p>A world is a shared place described in text. You play by typing into the box below the story. The other people in that place see what your character says and does.</p>
+      <ol>
+        <li><a href="index.html#install">Install Familiar</a>. Choose <strong>Connect</strong>. In the terminal, type <code>/connect</code> and press Enter.</li>
+        <li>Pick a world from the list, or add one using the host and port its website gives you. A host looks like <code>play.example.org</code>. A port is a number. Choose the encrypted connection option if the world offers it.</li>
+        <li>Follow the welcome screen to create a character or sign in. Try <code>look</code>. You should see a description of where you are. Try <code>help</code> to learn the world’s own commands.</li>
+      </ol>
+      <aside><strong>Who gets my command?</strong> Familiar handles <code>/help</code> itself. It sends <code>help</code> to the game. To send a slash to the game, type it twice. Try the examples below one line at a time in your main character’s tab.</aside>
+      <p>Inbox, trace, travel conditions, draft recovery and agent proposals need a development build. Check <code>/help</code> before trying them.</p>
+      <details><summary>I already play with BeipMU</summary><p>Choose <strong>Import from BeipMU</strong> and select its Config.txt file. Familiar skips worlds you have already saved. Read the import summary, then check sound files, log folders and any scripts before connecting.</p></details>
+    </section>
+
+    <section id="inbox" data-title="Catch a page">
+      <h2>Keep a page from getting lost</h2>
+      <p>Mira sends a private message, called a page. The market is busy. You want a second copy somewhere quiet. Try changing the phrase below and watch which lines light up.</p>
+      <div class="practice" id="playground">
+        <label for="phrase">Copy lines that contain</label>
+        <input id="phrase" value="pages you" maxlength="64" autocomplete="off" spellcheck="false">
+        <div class="presets"><button data-phrase="pages you">Pages</button><button data-phrase="Mira">Mira</button><button data-phrase="[Market]">Market</button></div>
+        <p class="slash" id="count" aria-live="polite"></p>
+        <ul id="matches"></ul>
+        <p>Your command for Familiar</p>
+        <code id="watch-command">/inbox watch Practice (?i)pages you</code>
+        <button id="copy">Copy command</button>
+        <noscript>For the interactive example, enable JavaScript. You can still type the command above in Familiar.</noscript>
+      </div>
+      <ol>
+        <li>Copy the command into your character’s tab. Press Enter. You should see “Watching Practice”. The little <code>(?i)</code> means upper and lower case both count.</li>
+        <li>Wait for a new matching line. Type <code>/inbox</code>. You can read messages from several worlds here. The original line stays in the game.</li>
+        <li>Click a message or type <code>/inbox show 42</code>, replacing 42 with its number. Check the character, world and puppet shown above the message.</li>
+        <li>In that character’s original tab, type <code>/inbox reply 42</code>. Add your world’s full reply command after the space, such as <code>page Mira=On my way!</code>. Check the name before pressing Enter.</li>
+        <li>Type <code>/inbox read 42</code> to mark that conversation read. Use <code>/inbox all</code> to see it again. Remove the practice rule with <code>/inbox unwatch Practice</code>.</li>
+      </ol>
+      <aside>Watches stay on this computer. The inbox holds the latest 500 matches while the app is open. Close the app and the messages disappear. An important trigger or a copy to a named pane can also put messages here.</aside>
+      <details><summary>Give each sender a conversation</summary><p>Try <code>/inbox watch Pages ^(\w+) pages you</code> if messages begin with a one-word name. The parentheses pick out that name. A regular expression is a pattern like this one. For names with spaces, ask an agent to <a href="#agents">work from examples</a>.</p></details>
+    </section>
+
+    <section id="rules" data-title="Colour and sort">
+      <h2>Make your name stand out</h2>
+      <p>A trigger watches incoming text. You choose the words and what happens when they appear.</p>
+      <ol>
+        <li>Open <strong>Triggers, aliases and macros</strong> from the menu or type <code>/rules</code> in the terminal. Choose your character so the change stays with this character.</li>
+        <li>Add a trigger. Enter your character’s name as plain text. Choose whole words so “Ann” won’t match “announcement”.</li>
+        <li>Choose a highlight colour. Put a sample message in the test box. Check that only the intended word matches, then save. Ask a friend to say your name.</li>
+      </ol>
+      <p>For a separate market pane, add another trigger for <code>[Market]</code> as plain text. Set the copy or spawn window name to <strong>Market</strong>. Once you see messages there, choose Hide if you want them out of the main window. Leaving a line out of the log also keeps it out of the inbox and trace.</p>
+      <details><summary>Hear pages aloud</summary><p>Try <code>/speak Hello</code>. If you hear it, put <code>$0</code> in a page trigger’s speech field to hear the whole message. <code>/speech on</code> reads all incoming lines. Use <code>/speech stop</code> to stop the queue and <code>/speech off</code> to turn automatic reading off.</p></details>
+      <details><summary>Why did a line disappear?</summary><p>Type <code>/trace on</code>, wait for the problem to happen again, then type <code>/trace</code>. Click the line or type <code>/trace 42</code> with its number. Look for the trigger name, any replacement, the pane and whether the line was hidden. Character rules run before world rules, followed by global rules.</p><p>Change the trigger in the editor and choose <strong>Test against recent play</strong>. In the terminal, enter <code>/recent</code> in its test field. The preview estimates the effect over up to 100 lines without running scripts or sending commands. Type <code>/trace off</code> to erase the sample. Keep tracing off during private exchanges.</p></details>
+    </section>
+
+    <section id="shortcuts" data-title="Type less">
+      <h2>Shorten a command</h2>
+      <p>An alias changes what you type. A macro gives a command a key.</p>
+      <ol>
+        <li>Open the same rules editor and choose <strong>Aliases</strong>. Add a plain alias called <code>l</code> (lowercase L) with the replacement <code>look $1</code>.</li>
+        <li>Try <code>l lantern</code> in the test field. The result should be <code>look lantern</code>. Here <code>$1</code> means the first word after <code>l</code>. Save if the result looks right.</li>
+        <li>Under <strong>Macros</strong>, choose an unused key and enter <code>look</code>. Choose the option to put it in the input box first if you want to check it before sending.</li>
+      </ol>
+      <details><summary>Remember a name or set a reminder</summary><p>Type <code>/set friend Mira</code>. Create a plain alias called <code>lf</code> with <code>look %friend%</code> as its replacement. Change the saved name later with <code>/set friend Kip</code>.</p><p>Try <code>/delay 10s /echo Check the gate</code> for a local reminder. Check <code>/delay list</code> and cancel a pending reminder with <code>/delay kill 1</code>, using its actual number.</p></details>
+    </section>
+
+    <section id="travel" data-title="Plan a walk">
+      <h2>Find the way home</h2>
+      <p>Walk a few rooms. Open <code>/map</code>. If your world shares room information with Familiar, the rooms appear as you explore. <code>/map position</code> tells you how sure Familiar is.</p>
+      <dl><dt>Confirmed</dt><dd>The world reported this room.</dd><dt>Estimated</dt><dd>Familiar used movement, text or a location you chose.</dd><dt>Unknown</dt><dd>Look around and set your location before walking.</dd></dl>
+      <ol>
+        <li>Try <code>/map find Market</code>. Pick the correct room number from the results.</li>
+        <li>Type <code>/map preview #12</code> with that number. Read the steps, door commands and total cost. Unverified steps may need checking.</li>
+        <li>Type <code>/map go #12</code> to start. Use <code>/stop</code> to cancel queued steps. If you arrive somewhere unexpected, check <code>/map position</code> and use <code>/map replan</code> to see a new route.</li>
+      </ol>
+      <details><summary>There’s a locked gate to the north</summary><p>Stand on the near side. Type <code>/map door n open gate</code> to add a command before going north. Use <code>/map require n key</code> to skip this exit until you type <code>/set key yes</code>. Type <code>/unset key</code> if you lose it. These notes depend on what you tell Familiar. They cannot check your inventory.</p><p>Use <code>/map weight n 5</code> to make this step cost five normal steps. Use <code>/map require n</code> to clear the requirement.</p></details>
+      <details><summary>My map is blank or two rooms share a name</summary><p>At the market, try <code>/map addroom Market</code>. Walk north yourself. If you reach the gate, enter <code>/map addroom Gate n s</code> to record the trip and its return. Use <code>/map undo</code> if you made a mistake.</p><p>Type <code>/trace on</code> before a short walk. If a room title looks like “Room Gate”, try <code>/map recognize title ^Room (.*)$</code>. For “Exits n s” use <code>/map recognize exits ^Exits (.*)$</code>. Pick a recorded failure message by number with <code>/map recognize failure #42</code>.</p><p>Run <code>/map recognize test</code>. Check the matches in Trace and only then use <code>/map recognize on</code>. If several rooms match, check their exits and set <code>/map here #12</code> with the right number. Use <code>/map recognize off</code> to stop.</p></details>
+    </section>
+
+    <section id="editor" data-title="Recover a draft">
+      <h2>Keep a copy of your work</h2>
+      <p>Some worlds let you build objects by editing small programs called verbs. Ask a builder how to open one you own. If the world supports simpleedit, Familiar opens an editor with the original text.</p>
+      <ol>
+        <li>Make a small change. Pause briefly for a local draft. In a terminal editor, save the file to disk. <code>/draft</code> in your world lists saved references.</li>
+        <li>Use <code>/draft diff #1:test</code> with your reference. A minus marks an original line and a plus marks your version. Recover it with <code>/draft open #1:test</code>.</li>
+        <li>Send from the editor when ready. “Queued” means waiting. “Written” means the connection took the data. Reopen the program from the world to verify the changes. A matching copy confirms them.</li>
+      </ol>
+      <aside>If two people changed the same lines, look for the draft and server markers. Keep the right text and remove both markers and the separator. Check the diff again. If you saved two programs quickly, an error may be unassigned. Check both before retrying.</aside>
+      <p>A scratch editor opened with <code>/edit</code> sends its contents as game commands. Use it only when the game is ready for those lines. Drafts are local files and may contain private code.</p>
+    </section>
+
+    <section id="agents" data-title="Ask an agent">
+      <h2>Ask for a rule in plain English</h2>
+      <p>This is optional. A coding agent runs as a separate program and may send text to its provider. Only use one you trust and check your world’s rules. Keep passwords and private messages out of examples.</p>
+      <ol>
+        <li>Run <code>/agent list</code>. Start one you already installed, for example <code>/agent codex</code>. Type the request below in the agent’s panel.</li>
+      </ol>
+      <blockquote>Use propose_client_change to suggest an inbox watch called Pages. Match “Mira pages you, Hello” and “Kip pages you, Hello”. Skip “Mira waves”. Group by sender. Test those examples and show me the results. Don’t send anything to the game.</blockquote>
+      <ol start="2">
+        <li>Expect two matches and a miss. In your world’s main input, type <code>/proposal show 7</code> with the number the agent gives you. Check that it says “Inbox watch” and that the name is right.</li>
+        <li>Choose <code>/proposal apply 7</code> to keep it or <code>/proposal discard 7</code> to decline. Try <code>/inbox watches</code> to check and <code>/inbox unwatch Pages</code> to remove it.</li>
+      </ol>
+      <details><summary>How do I limit what an agent can do?</summary><p>Set <code>/agent readonly on</code> to block game commands, world tools and proposals through Familiar. An agent can still read recent output, and its own computer permissions are separate. Stop it with <code>/agent stop</code>. To request a proposal later, decide whether to allow writes again with <code>/agent readonly off</code>.</p></details>
+      <details><summary>What about triggers and JavaScript?</summary><p>Ask for a trigger if the rule should highlight or copy a line. Review every action, especially anything it sends. Applied triggers appear in the rules editor. A script is a program. Approving a script proposal saves a new file without running it. Check the whole file with someone you trust before using <code>/script load</code> followed by its path.</p><p>For a tiny example, type <code>/@mu.speak("Hello")</code> in the world tab. This asks Familiar to speak locally. Each session has its own script environment. <code>/script reload</code> restarts it and runs your startup files again.</p></details>
+    </section>
+
+    <section id="sessions" data-title="Come back later">
+      <h2>Leave the desk and come back</h2>
+      <p>Choose what you want to keep. A log records what you saw. A bouncer can keep a character online while you’re away.</p>
+      <details><summary>Keep the last conversation</summary><p>Type <code>/log</code> to start recording and <code>/log status</code> to check the file. Use <code>/log pause</code> before a private exchange, then <code>/log resume</code>. Type <code>/log</code> again to stop. To bring a little history back each time you open a tab, edit the saved character and enable <strong>Restore the log</strong>.</p></details>
+      <details><summary>Stay online with a bouncer</summary><p>You’ll need an mbnc account and connection details from its operator. Follow the <a href="https://github.com/SpiraMirabilis/familiar#bouncer">setup instructions</a> with them, then turn on <strong>Connect through the bouncer</strong> for that world.</p><p>Check <code>/bnc</code> for your session. Use <code>/disconnect</code> to leave it online. Connect again to see missed messages. Old lines arrive quietly. Use <code>/bnc close</code> only to log the character off and discard the stored backlog.</p></details>
+      <details><summary>Give a puppet its own tab</summary><p>If your world lets you control another character over the same connection, edit your character in Connect and add a puppet. Copy its incoming prefix exactly, including any space. For “Soot&gt; Hello” that’s “Soot&gt; ”. Enter the outgoing command prefix your world uses. Open <code>/puppet Soot</code> and try <code>look</code>. Check whose room you see before talking.</p></details>
+      <details><summary>Check a missing map, picture or health bar</summary><p>Try <code>/status</code>. Features like live health bars depend on data from the world. If other players have them, ask which game command enables them. For picture links try <code>/images on</code>. Open pages from a world only when you know where they lead.</p></details>
+      <details><summary>Something didn’t save</summary><p>Leave the tab open. Check available disk space and close any other copy of Familiar that is saving the same file. Try <code>/retry</code> to save settings, map and script data again. For an editor draft, check <code>/draft</code> separately before closing.</p></details>
+      <a class="btn" href="#contents">Back to chapters ↑</a>
+    </section>
+  </div>
+</div>
+</main>
+<footer class="site-foot">
+  <div class="wrap foot-row">
+    <div class="foot-brand">
+      <img src="favicon.svg" width="44" height="44" alt="">
+      <p><strong>Familiar</strong><br>MIT licensed. It owes its feature set and several file
+        formats to BeipMU (MIT, © Bennet).</p>
+    </div>
+    <nav aria-label="Project">
+      <a href="tutorial.html">Player guide</a>
+      <a href="https://github.com/SpiraMirabilis/familiar">GitHub</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/releases">Releases</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/blob/main/CHANGELOG.md">Changelog</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/issues">Issues</a>
+      <a href="https://github.com/SpiraMirabilis/familiar/blob/main/LICENSE">Licence</a>
+    </nav>
+  </div>
+</footer>
+
+</body>
+</html>

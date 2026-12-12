@@ -113,6 +113,10 @@ impl familiar_agent::World for World<'_> {
         self.engine.agent_stats_info()
     }
 
+    fn propose(&mut self, args: &serde_json::Value) -> Result<String, String> {
+        self.engine.propose(args)
+    }
+
     fn variables_info(&self) -> serde_json::Value {
         self.engine.agent_variables_info()
     }
@@ -315,6 +319,7 @@ impl SessionView {
             return;
         }
         pane.exited = true;
+        self.engine.borrow_mut().agent_finished();
         pane.cancellable.cancel();
         let code = status.unwrap_or(0);
         let msg = if code == 0 { format!("{} exited", pane.name) } else { format!("{} exited (status {code})", pane.name) };

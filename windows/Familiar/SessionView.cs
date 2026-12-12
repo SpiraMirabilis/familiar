@@ -303,6 +303,7 @@ internal sealed class SessionView : UserControl
     {
         switch (o.Str("t"))
         {
+            case "report":
             case "spawn":
                 var name = o.Str("name");
                 ShowPanel($"spawn:{name}", name, "", () =>
@@ -312,7 +313,7 @@ internal sealed class SessionView : UserControl
                     view.TypingStarted += Input.FocusInput;
                     spawnViews.Add(view);
                     return new Border { Background = new SolidColorBrush(AppState.Background), Child = view };
-                }, select: false);
+                }, select: o.Str("t") == "report");
                 break;
             case "stats":
                 var pane = o.Str("pane");

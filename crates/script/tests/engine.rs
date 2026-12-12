@@ -82,6 +82,12 @@ fn line_hook_hides_and_trigger_calls_script() {
         "/@mu.on('line', t => !t.includes('[ad]'));\nfunction onTell(line, who, msg) { mu.spawn('Tells', who + ': ' + msg); if (msg === 'ping') mu.send('tell ' + who + ' pong') }",
         false,
     );
+    e.handle_event(SessionEvent::Backlog(true));
+    let old = e.handle_event(SessionEvent::Line("Bob tells you 'ping'".into()));
+    assert_eq!(main_text(&old), vec!["Bob tells you 'ping'"]);
+    assert!(sent(&mut rx).is_empty());
+    assert!(!old.iter().any(|o| matches!(o, Output::Line { target: Target::Spawn(_), .. })));
+    e.handle_event(SessionEvent::Backlog(false));
     let out = e.handle_event(SessionEvent::Line("[ad] buy gold".into()));
     assert!(main_text(&out).is_empty());
     let out = e.handle_event(SessionEvent::Line("Bob tells you 'ping'".into()));
