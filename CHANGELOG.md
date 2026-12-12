@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.0 (2026-12-12)
+
+- Catch up on pages and important messages across worlds with `/inbox`. Group messages by sender and reply from the original character or puppet.
+- Inspect recent lines with `/trace` and preview trigger changes without sending commands.
+- Preview walks, add exit requirements, check position confidence and recognise room descriptions on text-only worlds.
+- Recover local program drafts, review differences and see whether an upload reached the transport.
+- Review agent proposals for inbox watches, triggers and JavaScript files before applying them.
+- Improve login privacy, concurrent saves, backlog handling and event delivery. Run each native bridge session on its own worker.
+- Add a player guide with an interactive inbox example.
+
 ## 0.8.1 (2026-12-10)
 
 Agent output filtering and expanded MOO agent & MCP tools.

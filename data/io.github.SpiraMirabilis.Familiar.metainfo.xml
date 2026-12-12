@@ -68,6 +68,16 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.9.0" date="2026-12-12">
+      <description>
+        <p>Catch up across worlds, inspect trigger decisions and recover editor drafts.</p>
+        <ul>
+          <li>Preview routes and mark exits that require a key or ability.</li>
+          <li>Test rules against recent play and review changes suggested by agents.</li>
+          <li>Improve login privacy, concurrent saves and bouncer replay.</li>
+        </ul>
+      </description>
+    </release>
     <release version="0.8.1" date="2026-12-10">
       <description>
         <p>Agent output notice filtering and expanded MOO agent and MCP tools.</p>
