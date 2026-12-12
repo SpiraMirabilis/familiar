@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.1 (2026-12-12)
+
+- Tell agents to use the MOO's own tools to check verb editing access. Custom roles can allow edits to wizard-owned verbs even when the player lacks the wizard flag.
+- Add six JavaScript examples, from simple shortcuts to inventory tracking and crafting plans.
+
 ## 0.9.0 (2026-12-12)
 
 - Catch up on pages and important messages across worlds with `/inbox`. Group messages by sender and reply from the original character or puppet.

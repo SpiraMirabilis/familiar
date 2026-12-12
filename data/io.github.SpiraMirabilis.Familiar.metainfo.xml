@@ -68,6 +68,11 @@
     </screenshot>
   </screenshots>
   <releases>
+    <release version="0.9.1" date="2026-12-12">
+      <description>
+        <p>Guide agents to respect custom MOO verb editing roles and add six JavaScript examples.</p>
+      </description>
+    </release>
     <release version="0.9.0" date="2026-12-12">
       <description>
         <p>Catch up across worlds, inspect trigger decisions and recover editor drafts.</p>

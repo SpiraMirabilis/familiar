@@ -74,6 +74,10 @@ Calls may be answered in any order.
 - When the connection drops, the client fails every pending call and forgets the tools.
 - Calls travel on the player's own connection and act as the player. The server must run each
   tool with the player's permissions (`set_task_perms(player)`), never its own.
+- The MOO decides whether the player can edit a verb. A world may grant a custom role
+  permission to edit wizard-owned verbs even with `.wizard = 0`. Familiar tells agents to
+  use the installed tool for a requested edit and respect its result. The verb's owner
+  and flags alone don't describe every world's access rules. Client read-only mode still applies.
 - `world_output` and `send_command` are the client's own tools, alongside the server's.
   `world_output` returns the last lines of the world's window. `send_command` types commands
   into the world and returns what the world prints back. Server tools with those names are
