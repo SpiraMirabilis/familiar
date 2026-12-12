@@ -182,18 +182,18 @@ internal sealed class CodeEditorWindow : Window
 
         var timer = DispatcherQueue.CreateTimer();
         timer.Interval = TimeSpan.FromMilliseconds(750);
-        string previous = "";
+        string previousText = "";
         timer.Tick += (_, _) =>
         {
             var current = Text;
-            if (current != previous) session.Autosave(this.request, current);
-            previous = current;
+            if (current != previousText) session.Autosave(this.request, current);
+            previousText = current;
         };
         editor.Loaded += _ =>
         {
             ApplyLanguage();
             Load();
-            previous = Text;
+            previousText = Text;
             timer.Start();
             if (error is { } e) AddError(e.Line, e.Message);
         };
