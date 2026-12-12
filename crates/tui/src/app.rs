@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use familiar_config::{Config, Settings, World};
+use familiar_config::{Config, World};
 use familiar_engine::keymap::{Platform, Scope};
 use familiar_engine::{EditRequest, KeyChord, Keymap, Output, Status};
 use familiar_net::SessionEvent;
@@ -554,7 +554,9 @@ impl App {
                 self.agents.forget(id);
                 if let Some(i) = self.session_index(id) {
                     let mut s = self.sessions.remove(i);
-                    let _ = s.engine.save_map();
+                    if let Err(e) = s.engine.save_map() {
+                        self.toast(&e);
+                    }
                     s.engine.disconnect();
                     if s.logging {
                         s.engine.toggle_log();
@@ -588,7 +590,9 @@ impl App {
             let _ = editor.discard();
         }
         for s in &mut self.sessions {
-            let _ = s.engine.save_map();
+            if let Err(e) = s.engine.save_map() {
+                eprintln!("{e}");
+            }
             s.engine.disconnect();
             if s.logging {
                 s.engine.toggle_log();
@@ -790,6 +794,35 @@ mod tests {
     }
 
     #[test]
+    fn rule_arguments_settings_and_bells_reach_the_right_handlers() {
+        use tokio::sync::mpsc::unbounded_channel;
+        let mut app = App::new(unbounded_channel().0, unbounded_channel().0, unbounded_channel().0);
+        app.config_error = Some("test session, no writes".into());
+        app.config = Config::default();
+        for id in 1..=2 {
+            let (s, _) = Session::new(id, &app.config, World::default(), None);
+            app.sessions.push(s);
+            app.tabs.push(Tab::Main(id));
+        }
+        for cmd in ["/triggers off", "/triggers groups", "/aliases off"] {
+            assert!(!app.client_command(cmd));
+        }
+        for (idx, cmd) in [(0, "/timestamps on"), (1, "/speech on")] {
+            let out = app.sessions[idx].engine.submit(cmd, false);
+            app.apply(idx, out);
+        }
+        for s in &mut app.sessions {
+            assert!(s.engine.settings().show_timestamps && s.engine.settings().speak_output);
+            for replay in [false, true] {
+                s.engine.handle_event(SessionEvent::Backlog(replay));
+                let out = s.engine.handle_event(SessionEvent::Line("ring\x07".into()));
+                let bells = s.apply(out, true).iter().filter(|e| matches!(e, Effect::Bell)).count();
+                assert_eq!(bells, usize::from(!replay));
+            }
+        }
+    }
+
+    #[test]
     fn addresses() {
         let w = parse_address("lambda.moo.mud.org:8888").unwrap();
         assert_eq!((w.host.as_str(), w.port, w.tls), ("lambda.moo.mud.org", 8888, false));
@@ -813,7 +846,7 @@ mod tests {
 
     #[test]
     fn key_presses_find_their_shortcuts() {
-        let keymap = Keymap::new(&Settings::default(), Platform::Terminal);
+        let keymap = Keymap::new(&familiar_config::Settings::default(), Platform::Terminal);
         let action = |code, m| keymap.lookup(Scope::Window, &chord(&KeyEvent::new(code, m)).unwrap());
         assert_eq!(action(KeyCode::Char('k'), KeyModifiers::CONTROL), Some("palette"));
         assert_eq!(action(KeyCode::Char(']'), KeyModifiers::ALT), Some("next-panel"));

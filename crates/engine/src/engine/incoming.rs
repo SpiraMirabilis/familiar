@@ -9,6 +9,7 @@ impl Engine {
     pub fn handle_event(&mut self, event: SessionEvent) -> Vec<Output> {
         let mut out = Vec::new();
         match event {
+            SessionEvent::Flushed => {}
             SessionEvent::Connected { addr } => {
                 self.reconnect_at = None;
                 self.reconnect_attempts = 0;
@@ -59,6 +60,7 @@ impl Engine {
             SessionEvent::Line(text) => self.incoming(&text, None, &mut out),
             SessionEvent::Prompt(text) => self.incoming(&text, Some(true), &mut out),
             // MCP lines are never prompts; the whole line is handled when it arrives.
+            SessionEvent::PartialLine(_) if self.in_backlog => {}
             SessionEvent::PartialLine(text) if self.world.mcp && familiar_ansi::AnsiParser::new().parse_line(&text).text.starts_with("#$") => {}
             SessionEvent::PartialLine(text) => {
                 // Parse with a copy of the ANSI state: the full line will be parsed again later.
@@ -78,6 +80,7 @@ impl Engine {
             SessionEvent::BouncerResumed => self.bouncer_resumed = true,
             SessionEvent::Backlog(on) => self.in_backlog = on,
             SessionEvent::Gmcp { package, data } => self.gmcp(package, data, &mut out),
+            SessionEvent::Mssp(_) if self.in_backlog => {}
             SessionEvent::Mssp(vars) => {
                 self.mssp = vars.clone();
                 if self.telnet_debug {
@@ -250,18 +253,25 @@ impl Engine {
                     self.room_info_seen = true;
                     let last = self.recent_move();
                     self.last_move = None;
-                    if let Some(room) = self.map.apply_room_info(&info, self.current_room, last.as_deref()) {
+                    let previous = self.current_room;
+                    let (room, changed) = self.map.observe_room(&info, previous, last.as_deref());
+                    if changed {
+                        // Whole-map undo snapshots predate the new server observations.
+                        self.map_undo.clear();
+                        self.map_redo.clear();
+                    }
+                    if let Some(room) = room {
                         self.current_room = Some(room);
                     }
                     self.sync_script_context();
                     out.push(Output::MapChanged);
-                    self.advance_walk_queue(out);
+                    self.advance_walk_queue(previous, out);
                 }
                 None => out.push(Output::Notice("Room.Info: couldn't read it".into())),
             },
             "room.wrongdir" => {
                 self.last_move = None;
-                if self.waiting_for_room {
+                if self.waiting_for_room.is_some() {
                     self.clear_send_queue();
                     out.push(Output::Notice("Walk stopped (wrong direction)".into()));
                 }

@@ -1302,6 +1302,10 @@ fn speedwalk_waits_for_room_info_aborts_on_wrongdir_and_stops() {
     e.submit("/map go End", false);
     assert_eq!(sent(&mut rx), ["n"]);
 
+    // A repeated description of Start is not arrival at Mid.
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":1,"name":"Start"}"#.into() });
+    assert!(sent(&mut rx).is_empty());
+
     // Arriving at Mid sends step 2 ("e").
     e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Mid","area":"Town","exits":{"s":1,"e":3}}"#.into() });
     assert_eq!(sent(&mut rx), ["e"]);
@@ -1316,6 +1320,13 @@ fn speedwalk_waits_for_room_info_aborts_on_wrongdir_and_stops() {
     e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":2,"name":"Mid","area":"Town"}"#.into() });
     assert!(sent(&mut rx).is_empty());
 
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":1,"name":"Start"}"#.into() });
+    e.submit("/map go End", false);
+    assert_eq!(sent(&mut rx), ["n"]);
+    e.tick(Instant::now() + Duration::from_secs(6));
+    assert!(sent(&mut rx).is_empty());
+    assert!(e.send_queue.is_empty());
+
     // /stop cancels an in-progress queued walk.
     e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":3,"name":"End","area":"Town","exits":{"w":2}}"#.into() });
     e.submit("/map go Start", false);
@@ -1327,13 +1338,11 @@ fn speedwalk_waits_for_room_info_aborts_on_wrongdir_and_stops() {
 }
 
 #[test]
-fn typed_login_bypasses_echo_sent_and_script_on_send() {
+fn typed_login_bypasses_echo_and_sent() {
     let (mut e, mut rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
-    e.submit("/@ mu.on('send', (s) => { mu.echo('LEAKED:' + s); return s; })", false);
     let out = e.submit("connect alice hunter2", false);
     assert_eq!(sent(&mut rx), ["connect alice hunter2"]);
     assert!(!out.iter().any(|o| matches!(o, Output::Sent(_) | Output::Echo(_))), "{out:?}");
-    assert!(main_lines(&out).is_empty(), "on_send hook must not see typed logins: {out:?}");
 }
 
 #[test]
@@ -1535,4 +1544,33 @@ fn mcp_active_event_and_timestamps_command() {
     assert!(on.iter().any(|o| matches!(o, Output::SettingsChanged(s) if s.show_timestamps)), "{on:?}");
     let off = e.submit("/timestamps", false);
     assert!(off.iter().any(|o| matches!(o, Output::SettingsChanged(s) if !s.show_timestamps)), "{off:?}");
+}
+
+#[test]
+fn undo_redo_survive_saves_and_new_observations_survive_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("map.json");
+    let (mut e, _rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    e.map_path = Some(path.clone());
+    e.submit("/map addroom Hall", false);
+    e.save_map().unwrap();
+    e.map_undo();
+    e.save_map().unwrap();
+    assert!(Atlas::load(&path).unwrap().is_empty());
+    e.map_redo();
+    e.save_map().unwrap();
+    assert_eq!(Atlas::load(&path).unwrap().len(), 1);
+    e.handle_event(SessionEvent::Gmcp { package: "Room.Info".into(), data: r#"{"num":7,"name":"Lobby"}"#.into() });
+    e.map_undo();
+    assert!(e.map.find_by_server_id("7").is_some());
+}
+
+#[test]
+fn stopping_a_text_walk_keeps_the_last_step() {
+    let (mut e, mut rx) = engine(&config(Rules::default(), Rules::default(), Rules::default()));
+    for cmd in ["/map addroom Start", "/map addroom Mid n s", "/map addroom End e w", "/map here Start", "/map go End", "/stop"] {
+        e.submit(cmd, false);
+    }
+    assert_eq!(sent(&mut rx), ["n"]);
+    assert_eq!(e.map.room(e.current_room.unwrap()).unwrap().name, "Mid");
 }

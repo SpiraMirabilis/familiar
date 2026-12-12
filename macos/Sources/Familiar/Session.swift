@@ -327,7 +327,6 @@ final class Session: ObservableObject {
                     spawn(target).appendLine(o["line"])
                 } else {
                     output.appendLine(o["line"])
-                    if o["bell"].bool { NSSound.beep() }
                     if !webPanes.isEmpty { toPages(["type": "display", "text": o["plain"]]) }
                 }
             case "prompt": output.setPrompt(o["line"], terminated: o["terminated"].bool)

@@ -48,30 +48,17 @@ impl Engine {
         }
     }
 
-    fn save_script_store(&self, out: &mut Vec<Output>) {
-        if self.world.name.is_empty() {
-            return;
+    fn update_store(&mut self, change: Option<(String, Option<serde_json::Value>)>, out: &mut Vec<Output>) {
+        let path = (!self.world.name.is_empty()).then(|| familiar_config::store_path(&self.world.name));
+        let result = merge_store(path.as_deref(), &self.script_store, change);
+        match result {
+            Ok(store) => self.script_store = store,
+            Err(e) => out.push(Output::Notice(format!("Script store was not saved: {e}"))),
         }
-        const MAX_STORE_BYTES: usize = 1024 * 1024;
-        let Ok(json) = serde_json::to_string_pretty(&self.script_store) else { return };
-        if json.len() > MAX_STORE_BYTES {
-            out.push(Output::Notice("Script store exceeds 1 MiB limit; not saved.".into()));
-            return;
-        }
-        let path = familiar_config::store_path(&self.world.name);
-        if let Some(parent) = path.parent() {
-            let _ = familiar_config::paths::ensure_private_dir(parent);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, &json).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-            }
-            if std::fs::rename(&tmp, &path).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            }
+        if let Some(script) = self.script.as_mut()
+            && let Ok(json) = serde_json::to_string(&self.script_store)
+        {
+            script.set_store(&json);
         }
     }
 
@@ -321,21 +308,8 @@ impl Engine {
                 ScriptAction::Log(text) => self.log(&text, out),
                 ScriptAction::MapGo(target) => self.map_command(&format!("go {target}"), out),
                 ScriptAction::MapHere(target) => self.map_command(&format!("here {target}"), out),
-                ScriptAction::StoreSet { key, value } => {
-                    match value {
-                        Some(v) => {
-                            self.script_store.insert(key, v);
-                        }
-                        None => {
-                            self.script_store.remove(&key);
-                        }
-                    }
-                    self.save_script_store(out);
-                }
-                ScriptAction::StoreClear => {
-                    self.script_store.clear();
-                    self.save_script_store(out);
-                }
+                ScriptAction::StoreSet { key, value } => self.update_store(Some((key, value)), out),
+                ScriptAction::StoreClear => self.update_store(None, out),
                 ScriptAction::Error(e) => out.push(Output::Notice(format!("Script error: {e}"))),
             }
         }
@@ -438,4 +412,50 @@ pub(super) fn parse_duration(text: &str) -> Option<std::time::Duration> {
         return None;
     }
     std::time::Duration::try_from_secs_f64(total).ok()
+}
+
+type Store = BTreeMap<String, serde_json::Value>;
+
+/// Mutate only the requested key under the file lock. Clear removes only
+/// keys visible to this session, leaving concurrent additions intact.
+fn merge_store(path: Option<&std::path::Path>, local: &Store, change: Option<(String, Option<serde_json::Value>)>) -> std::io::Result<Store> {
+    const LIMIT: usize = 1024 * 1024;
+    if let Some(parent) = path.and_then(|p| p.parent()) {
+        familiar_config::paths::ensure_private_dir(parent)?;
+    }
+    let _lock = path.map(familiar_config::lock_for_update).transpose()?;
+    let mut store = if let Some(path) = path {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.len() > LIMIT as u64 => return Err(std::io::Error::other("file exceeds 1 MiB")),
+            Ok(_) => serde_json::from_slice::<Store>(&std::fs::read(path)?)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Store::new(),
+            Err(e) => return Err(e),
+        }
+    } else {
+        local.clone()
+    };
+    match change {
+        Some((key, Some(value))) => { store.insert(key, value); }
+        Some((key, None)) => { store.remove(&key); }
+        None => store.retain(|key, _| !local.contains_key(key)),
+    }
+    if let Some(path) = path {
+        let bytes = serde_json::to_vec_pretty(&store)?;
+        if bytes.len() > LIMIT {
+            return Err(std::io::Error::other("store exceeds 1 MiB"));
+        }
+        familiar_config::paths::write_atomic_private(path, &bytes)?;
+    }
+    Ok(store)
+}
+
+#[test]
+fn independent_store_writers_keep_unrelated_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.json");
+    let put = |key: &str| merge_store(Some(&path), &Store::new(), Some((key.into(), Some(1.into())))).unwrap();
+    let first = put("a");
+    assert_eq!(put("b").len(), 2);
+    let saved = merge_store(Some(&path), &first, None).unwrap();
+    assert!(saved.contains_key("b") && !saved.contains_key("a"));
 }

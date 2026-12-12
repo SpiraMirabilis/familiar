@@ -532,7 +532,8 @@ impl App {
             "sidebar" => self.run("toggle-sidebar"),
             "world" | "worlds" => self.run("edit-world"),
             "config" => self.run("preferences"),
-            "rules" | "triggers" | "aliases" | "macros" => self.run("rules"),
+            "rules" | "macros" => self.run("rules"),
+            "triggers" | "aliases" if args.is_empty() => self.run("rules"),
             "import" => self.import_command(args),
             "agent" | "agents" => self.agent_command(args),
             "editor" => {

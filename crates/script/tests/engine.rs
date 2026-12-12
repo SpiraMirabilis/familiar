@@ -144,3 +144,41 @@ fn timers_through_the_engine() {
     assert_eq!(sent(&mut rx), vec!["later"]);
     assert_eq!(e.next_deadline(), None);
 }
+
+#[test]
+fn paced_and_short_pastes_hide_login_lines_from_hooks_and_views() {
+    let (mut e, mut rx) = setup(Rules::default());
+    e.submit("/@mu.on('send', s => { mu.notice('hook:' + s) })", false);
+    for count in [1, 2, 20, 21] {
+        for pos in [0, count - 1] {
+            let mut lines = vec!["look"; count];
+            lines[pos] = "connect Test dummy";
+            let mut out = e.submit(&(lines.join("\n") + "\n"), false);
+            for n in 1..=count {
+                out.extend(e.tick(Instant::now() + Duration::from_secs(n as u64)));
+            }
+            assert_eq!(sent(&mut rx), lines);
+            assert!(!format!("{out:?}").contains("dummy"));
+            assert_eq!(notices(&out).iter().filter(|s| s.as_str() == "hook:look").count(), count - 1);
+        }
+    }
+}
+
+#[test]
+fn room_context_and_mssp_follow_live_changes() {
+    let (mut e, _rx) = setup(Rules::default());
+    e.submit("/map addroom Lobby", false);
+    assert_eq!(notices(&e.submit("/@mu.map.room.name", false)), ["Lobby"]);
+    e.submit("/map rename Hall", false);
+    assert_eq!(notices(&e.submit("/@mu.map.room.name", false)), ["Hall"]);
+    e.submit("/map undo", false);
+    assert_eq!(notices(&e.submit("/@mu.map.room.name", false)), ["Lobby"]);
+    e.submit("/@mu.on('mssp', () => mu.notice('callback'))", false);
+    let event = SessionEvent::Mssp(vec![("NAME".into(), vec!["Example".into()])]);
+    e.handle_event(SessionEvent::Backlog(true));
+    assert!(e.handle_event(event.clone()).is_empty());
+    e.handle_event(SessionEvent::Backlog(false));
+    assert_eq!(notices(&e.handle_event(event)), ["callback"]);
+    e.handle_event(SessionEvent::Disconnected { error: None });
+    assert_eq!(notices(&e.submit("/@JSON.stringify(mu.mssp)", false)), ["{}"]);
+}

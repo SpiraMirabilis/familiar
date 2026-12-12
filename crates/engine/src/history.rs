@@ -8,6 +8,7 @@ use std::path::Path;
 pub struct History {
     entries: Vec<String>,
     max: usize,
+    pending: usize,
     /// Index of the entry being shown, or None while editing new text.
     cursor: Option<usize>,
     draft: String,
@@ -15,7 +16,7 @@ pub struct History {
 
 impl History {
     pub fn new(max: usize) -> Self {
-        Self { entries: Vec::new(), max: max.max(1), cursor: None, draft: String::new() }
+        Self { pending: 0, entries: Vec::new(), max: max.max(1), cursor: None, draft: String::new() }
     }
 
     /// Loads history from `path` (one escaped entry per line). A missing or unreadable file starts
@@ -29,17 +30,37 @@ impl History {
             let entry = unescape_line(line);
             history.push(&entry);
         }
+        history.pending = 0;
         history
     }
 
     /// Writes the history to `path` atomically with owner-only permissions.
-    pub fn save(&self, path: &Path) -> io::Result<()> {
+    pub fn save(&mut self, path: &Path) -> io::Result<()> {
+        if self.pending == 0 {
+            return Ok(());
+        }
+        let _lock = familiar_config::lock_for_update(path)?;
+        let mut merged = Self::new(self.max);
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                for line in text.lines() {
+                    merged.push(&unescape_line(line));
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        for entry in &self.entries[self.entries.len() - self.pending..] {
+            merged.push(entry);
+        }
         let mut out = String::new();
-        for entry in &self.entries {
+        for entry in &merged.entries {
             escape_line(entry, &mut out);
             out.push('\n');
         }
-        familiar_config::paths::write_atomic_private(path, out.as_bytes())
+        familiar_config::paths::write_atomic_private(path, out.as_bytes())?;
+        self.pending = 0;
+        Ok(())
     }
 
     pub fn entries(&self) -> &[String] {
@@ -63,6 +84,7 @@ impl History {
             return;
         }
         self.entries.push(line.to_string());
+        self.pending = (self.pending + 1).min(self.max);
         if self.entries.len() > self.max {
             let excess = self.entries.len() - self.max;
             self.entries.drain(..excess);
@@ -154,11 +176,15 @@ impl History {
 /// Whether a typed line is a MOO/MUSH-style login with a password: `connect <name> <password>`
 /// or `create <name> <password>`, or a short form of either.
 pub fn looks_like_login(text: &str) -> bool {
+    text.split(['\r', '\n']).any(is_login_line)
+}
+
+fn is_login_line(text: &str) -> bool {
     let mut words = text.split_whitespace();
     let Some(verb) = words.next() else { return false };
     let verb = verb.to_ascii_lowercase();
     let is_login = verb.len() >= 2 && ["connect", "create"].iter().any(|full| full.starts_with(&verb));
-    is_login && !text.contains('\n') && words.count() >= 2
+    is_login && words.count() >= 2
 }
 
 /// Strips `prefix` from `entry` (exact match first, then ASCII case-insensitive).
@@ -298,6 +324,22 @@ mod tests {
         assert!(looks_like_login("connect Bob hunter2"));
         assert!(looks_like_login("  CO bob hunter2"));
         assert!(!looks_like_login("say connect red wire"));
+    }
+
+    #[test]
+    fn concurrent_history_appends_only_new_safe_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut a = History::new(10);
+        a.push("look");
+        a.save(&path).unwrap();
+        let mut b = History::load(&path, 10);
+        a.push("north");
+        a.save(&path).unwrap();
+        b.push("look\nconnect Test dummy\n");
+        b.push("east");
+        b.save(&path).unwrap();
+        assert_eq!(History::load(&path, 10).entries(), ["look", "north", "east"]);
     }
 
     #[test]

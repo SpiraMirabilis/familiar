@@ -459,16 +459,7 @@ impl State {
             }
             shown.push(json!({ "t": "config_changed" }));
         } else if vars_changed {
-            let now = Instant::now();
-            if self.vars_dirty_since.is_none_or(|since| now.duration_since(since) >= Duration::from_millis(500)) {
-                self.vars_dirty_since = None;
-                if let Err(e) = self.save() {
-                    shown.push(json!({ "t": "notice", "text": e }));
-                }
-                shown.push(json!({ "t": "config_changed" }));
-            } else {
-                self.vars_dirty_since.get_or_insert(now);
-            }
+            self.vars_dirty_since.get_or_insert_with(Instant::now);
         }
         self.schedule_timer(id);
         shown
@@ -477,7 +468,8 @@ impl State {
     /// Makes sure we're woken when the session's next script timer or /delay is due.
     fn schedule_timer(&mut self, id: u64) {
         let Some(session) = self.sessions.get_mut(&id) else { return };
-        let deadline = session.engine.next_deadline();
+        let flush = self.vars_dirty_since.map(|since| since + Duration::from_millis(500));
+        let deadline = session.engine.next_deadline().into_iter().chain(flush).min();
         if session.timer.as_ref().map(|(_, at)| *at) == deadline {
             return;
         }
@@ -602,10 +594,11 @@ impl State {
     fn poll(&mut self, args: &Value) -> Reply {
         let (id, _) = self.session(args)?;
         let now = Instant::now();
-        if self.vars_dirty_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(500)) {
+        let flush = self.vars_dirty_since.is_some_and(|since| now.duration_since(since) >= Duration::from_millis(500));
+        if flush {
             self.vars_dirty_since = None;
-            let _ = self.save();
         }
+        let flush_result = flush.then(|| self.save());
         let Self { sessions, agents, .. } = self;
         let Some(session) = sessions.get_mut(&id) else { return Err(format!("no session {id}")) };
         session.inbox.woken.store(false, Ordering::SeqCst);
@@ -646,6 +639,11 @@ impl State {
             out.extend(session.engine.tick(now));
         }
         let more = !session.inbox.events.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        match flush_result {
+            Some(Ok(())) => shown.push(json!({ "t": "config_changed" })),
+            Some(Err(e)) => out.push(Output::Notice(e)),
+            None => {}
+        }
         shown.extend(self.finish(id, out));
         Ok(json!({ "outputs": shown, "more": more }))
     }
@@ -707,7 +705,7 @@ impl State {
         self.inboxes.lock().unwrap().remove(&id);
         self.sessions.remove(&id);
         if self.vars_dirty_since.take().is_some() {
-            let _ = self.save();
+            self.save()?;
         }
         saved.map(|_| Value::Null)
     }
@@ -926,7 +924,8 @@ impl State {
             "history.save" => {
                 let world = text(args, "world")?;
                 let entries = args.get("entries").and_then(Value::as_array).ok_or("missing \"entries\"")?;
-                let mut history = familiar_engine::History::new(entries.len().max(1));
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(500) as usize;
+                let mut history = familiar_engine::History::new(limit);
                 for entry in entries {
                     if let Some(s) = entry.as_str() {
                         history.push(s);
@@ -1223,7 +1222,35 @@ mod tests {
         assert_eq!(total as usize, "😀é see https://example.org now".encode_utf16().count());
     }
 
-    // The only test that uses sessions: they belong to the first thread that asks for one.
+    #[test]
+    fn variable_writes_share_a_deadline_and_flush_on_poll_or_close() {
+        let mut state = State::new();
+        let dir = std::env::temp_dir().join(format!("familiar-bridge-debounce-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        state.config = Config::default();
+        state.config_path = path.clone();
+        state.load_error = None;
+        let opened = state.open(&json!({ "world": { "name": "", "host": "localhost" } })).unwrap();
+        let id = opened["id"].as_u64().unwrap();
+        let change = |value: &str| vec![Output::VariablesChanged {
+            scope: familiar_config::Scope::Global,
+            variables: [("x".into(), value.to_string())].into(),
+        }];
+        state.finish(id, change("1"));
+        let deadline = state.sessions[&id].timer.as_ref().unwrap().1;
+        state.finish(id, change("2"));
+        assert_eq!(state.sessions[&id].timer.as_ref().unwrap().1, deadline);
+        assert!(!path.exists());
+        state.vars_dirty_since = Some(Instant::now() - Duration::from_secs(1));
+        state.poll(&json!({"id": id})).unwrap();
+        assert_eq!(Config::load(&path).unwrap().rules.variables["x"], "2");
+        state.finish(id, change("3"));
+        state.close(&json!({"id": id})).unwrap();
+        assert_eq!(Config::load(&path).unwrap().rules.variables["x"], "3");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    // The only test that uses sessions through the global bridge: they belong to the first thread that asks for one.
     #[test]
     fn a_session_runs_commands_and_closes() {
         let opened = call("session.open", &json!({ "world": { "name": "", "host": "127.0.0.1", "port": 9 } })).unwrap();

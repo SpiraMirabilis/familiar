@@ -62,12 +62,11 @@ impl App {
                 self.save_config();
             }
             Effect::Settings(settings) => {
-                // Settings changed from inside a session (/images, /speech) don't know about ours.
-                let Settings { terminal_colors, terminal_history_completion, editor_in_tab, editor_in_sidebar, editor_syntax_hint_shown, .. } = self.config.settings;
-                let keys = std::mem::take(&mut self.config.settings.keys);
-                let terminal_keys = std::mem::take(&mut self.config.settings.terminal_keys);
-                self.config.settings = Settings { terminal_colors, terminal_history_completion, editor_in_tab, editor_in_sidebar, editor_syntax_hint_shown, keys, terminal_keys, ..settings };
+                self.config.settings.show_timestamps = settings.show_timestamps;
+                self.config.settings.speak_output = settings.speak_output;
+                self.config.settings.inline_images = settings.inline_images;
                 for s in &mut self.sessions {
+                    s.engine.update_display_settings(&self.config.settings);
                     s.apply_settings(
                         self.config.settings.scrollback_lines,
                         self.config.settings.show_timestamps,

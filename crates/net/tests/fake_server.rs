@@ -261,3 +261,17 @@ async fn idle_session_sends_iac_nop_keepalive() {
     server.await.unwrap();
     handle.disconnect();
 }
+
+#[tokio::test]
+async fn flush_before_connect_waits_for_queued_output() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (handle, mut rx) = spawn_session(SessionOptions::new(ConnectOptions::new("127.0.0.1", port)));
+    assert!(handle.send_line("look"));
+    assert!(handle.flush());
+    let (mut socket, _) = listener.accept().await.unwrap();
+    assert!(matches!(next_event(&mut rx).await, SessionEvent::Connected { .. }));
+    assert_eq!(next_event(&mut rx).await, SessionEvent::Flushed);
+    read_until(&mut socket, b"look\r\n").await;
+    handle.disconnect();
+}

@@ -192,9 +192,6 @@ impl Session {
                 Output::Line { line, target: Target::Main } => {
                     // An unterminated prompt is replaced by whatever comes next.
                     self.prompt = None;
-                    if line.bell {
-                        effects.push(Effect::Bell);
-                    }
                     self.output.push(line, Kind::Server);
                 }
                 Output::Line { line, target: Target::Spawn(name) } => {

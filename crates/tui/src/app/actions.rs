@@ -64,6 +64,7 @@ impl App {
                 self.config.settings.show_timestamps = !self.config.settings.show_timestamps;
                 let on = self.config.settings.show_timestamps;
                 for s in &mut self.sessions {
+                    s.engine.update_display_settings(&self.config.settings);
                     s.apply_settings(self.config.settings.scrollback_lines, on, self.config.settings.terminal_history_completion);
                 }
                 self.save_config();

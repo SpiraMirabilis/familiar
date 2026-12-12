@@ -105,12 +105,20 @@ fn rect(text: &str) -> Option<(f64, f64, f64, f64)> {
 /// Adds the maps in a `.atlas` file's bytes to `atlas`.
 pub fn import_atlas(bytes: &[u8], atlas: &mut Atlas) -> Result<AtlasImport, String> {
     let text = xml_text(bytes)?;
-    let mut reader = quick_xml::Reader::from_str(&text);
+    let mut staged = atlas.clone();
+    let report = parse_atlas(&text, &mut staged)?;
+    *atlas = staged;
+    Ok(report)
+}
+
+fn parse_atlas(text: &str, atlas: &mut Atlas) -> Result<AtlasImport, String> {
+    let mut reader = quick_xml::Reader::from_str(text);
     let mut report = AtlasImport::default();
     // Room ids for each map, by index within the map.
     let mut maps: Vec<Vec<RoomId>> = Vec::new();
     let mut exits: Vec<RawExit> = Vec::new();
     let mut saw_atlas = false;
+    let mut depth = 0usize;
     let mut in_map = false;
     let taken: Vec<String> = atlas.areas();
     loop {
@@ -119,6 +127,7 @@ pub fn import_atlas(bytes: &[u8], atlas: &mut Atlas) -> Result<AtlasImport, Stri
             Event::Start(e) => (e, true),
             Event::Empty(e) => (e, false),
             Event::End(e) => {
+                depth = depth.checked_sub(1).ok_or("unexpected closing tag")?;
                 if e.name().as_ref() == b"map" {
                     in_map = false;
                 }
@@ -127,6 +136,12 @@ pub fn import_atlas(bytes: &[u8], atlas: &mut Atlas) -> Result<AtlasImport, Stri
             Event::Eof => break,
             _ => continue,
         };
+        if depth == 0 && (saw_atlas || e.name().as_ref() != b"atlas") {
+            return Err("expected a single <atlas> root".into());
+        }
+        if is_start {
+            depth += 1;
+        }
         match e.name().as_ref() {
             b"atlas" => saw_atlas = true,
             b"map" => {
@@ -173,6 +188,9 @@ pub fn import_atlas(bytes: &[u8], atlas: &mut Atlas) -> Result<AtlasImport, Stri
             b"image" => report.skip("images"),
             _ => {}
         }
+    }
+    if depth != 0 {
+        return Err("incomplete atlas XML".into());
     }
     if !saw_atlas {
         return Err("this isn't a BeipMU atlas (no <atlas> element)".into());
@@ -240,6 +258,15 @@ mod tests {
         let second = import_atlas(bytes, &mut atlas).unwrap();
         assert_ne!(first.areas, second.areas, "a second import goes into a new area");
         assert_eq!(atlas.len(), 884);
+    }
+
+    #[test]
+    fn rejected_xml_does_not_add_rooms() {
+        let mut atlas = Atlas::default();
+        for xml in ["<map><room/></map>", "<atlas><map><room/></atlas>", "<atlas><map><room/>"] {
+            assert!(import_atlas(xml.as_bytes(), &mut atlas).is_err());
+            assert!(atlas.is_empty() && !atlas.is_dirty());
+        }
     }
 
     #[test]

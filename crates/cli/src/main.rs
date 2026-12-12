@@ -86,6 +86,8 @@ async fn main() -> Result<()> {
     // has been quiet for a while. (At a terminal, the end of input is Ctrl+D: leave at once.)
     let piped = !std::io::IsTerminal::is_terminal(&std::io::stdin());
     let mut lingering = false;
+    let mut pending_input = false;
+    let mut quitting = false;
     let mut failed = false;
 
     loop {
@@ -94,6 +96,14 @@ async fn main() -> Result<()> {
                 let Some(event) = event else { break };
                 match event {
                     SessionEvent::Connected { addr } => eprintln!("Connected to {addr}"),
+                    SessionEvent::Flushed => {
+                        pending_input = false;
+                        if quitting {
+                            session.disconnect();
+                        } else {
+                            lingering = true;
+                        }
+                    }
                     SessionEvent::Line(text) => out.line(&ansi.parse_line(&text)),
                     SessionEvent::Prompt(text) => out.prompt(&ansi.parse_line(&text), true),
                     SessionEvent::PartialLine(text) => {
@@ -131,23 +141,33 @@ async fn main() -> Result<()> {
                 }
             }
             read = stdin.read_until(b'\n', &mut typed), if stdin_open => match next_line(read?, &mut typed) {
-                Some(line) if line == "/quit" => { session.disconnect(); }
+                Some(line) if line == "/quit" => {
+                    stdin_open = false;
+                    quitting = true;
+                    if piped {
+                        failed |= !session.flush();
+                    } else {
+                        session.disconnect();
+                    }
+                }
                 Some(line) if line.starts_with("/bnc") => {
                     let request = match line.split_whitespace().nth(1) {
                         Some("reconnect") => BouncerRequest::Reconnect,
                         Some("close") => BouncerRequest::Close,
                         _ => BouncerRequest::List,
                     };
-                    session.bouncer(request);
+                    pending_input = piped;
+                    failed |= !session.bouncer(request);
                 }
                 Some(line) => {
                     out.input_sent();
-                    session.send_line(line);
+                    pending_input = piped;
+                    failed |= !session.send_line(line);
                 }
                 None => {
                     stdin_open = false;
                     if piped {
-                        lingering = true;
+                        failed |= !session.flush();
                     } else {
                         session.disconnect();
                     }
@@ -167,6 +187,9 @@ async fn main() -> Result<()> {
     if out.closed {
         // Nothing is reading the output any more (`| head`).
         return Ok(());
+    }
+    if pending_input {
+        anyhow::bail!("connection closed before piped input was flushed");
     }
     if failed {
         // The reason has been printed; scripts go by the exit status.

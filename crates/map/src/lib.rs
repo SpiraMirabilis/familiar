@@ -152,6 +152,13 @@ pub struct Atlas {
     /// Changed since the last save.
     #[serde(skip)]
     dirty: bool,
+    // Shared by undo snapshots. The revision on disk belongs to the live
+    // atlas and must not roll back when the user undoes an edit.
+    #[serde(skip)]
+    saved: Option<std::sync::Arc<str>>,
+    /// Keep later autosaves on the same recovery branch after a conflict.
+    #[serde(skip)]
+    recovery: Option<std::path::PathBuf>,
 }
 
 impl Atlas {
@@ -175,6 +182,7 @@ impl Atlas {
         match std::fs::read_to_string(path) {
             Ok(text) => {
                 let mut atlas: Self = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+                atlas.saved = Some(text.into());
                 atlas.rebuild_index();
                 Ok(atlas)
             }
@@ -189,9 +197,46 @@ impl Atlas {
             return Ok(());
         }
         let text = serde_json::to_string(self).map_err(|e| e.to_string())?;
+        let path = self.recovery.as_deref().unwrap_or(path);
+        let _lock = familiar_config::lock_for_update(path).map_err(|e| e.to_string())?;
+        let disk = match std::fs::read_to_string(path) {
+            Ok(s) => Some(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        if disk.as_deref() != self.saved.as_deref() && disk.as_deref() != Some(&text) {
+            // Two maps can allocate the same local room IDs. Keep both graphs
+            // intact rather than guessing which links should be remapped.
+            let dir = path.with_file_name("conflicts");
+            familiar_config::paths::ensure_private_dir(&dir).map_err(|e| e.to_string())?;
+            let name = path.file_name().ok_or("missing map filename")?;
+            let mut n = 1u64;
+            let recovery = loop {
+                let candidate = dir.join(name).with_extension(format!("{n}.json"));
+                if !candidate.try_exists().map_err(|e| e.to_string())? {
+                    break candidate;
+                }
+                n += 1;
+            };
+            familiar_config::paths::write_atomic_private(&recovery, text.as_bytes()).map_err(|e| e.to_string())?;
+            let message = format!("{} changed elsewhere. This tab now saves to {}", path.display(), recovery.display());
+            self.recovery = Some(recovery);
+            self.saved = Some(text.into());
+            self.dirty = false;
+            return Err(message);
+        }
         familiar_config::paths::write_atomic_private(path, text.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        self.saved = Some(text.into());
         self.dirty = false;
         Ok(())
+    }
+
+    /// Replace edited content without restoring an obsolete disk revision.
+    pub fn restore_snapshot(&mut self, mut snapshot: Self) {
+        snapshot.saved = self.saved.take();
+        snapshot.recovery = self.recovery.take();
+        snapshot.dirty = true;
+        *self = snapshot;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -574,6 +619,11 @@ impl Atlas {
     /// Like [`Atlas::path`], pairing each command with whether it moves to a new room (`true`) or
     /// is a pre-command like opening a door (`false`).
     pub fn walk_steps(&self, from: RoomId, to: RoomId) -> Option<Vec<(String, bool)>> {
+        self.route(from, to).map(|steps| steps.into_iter().map(|(cmd, room)| (cmd, room.is_some())).collect())
+    }
+
+    /// The expected destination of each movement, or None for a door command.
+    pub fn route(&self, from: RoomId, to: RoomId) -> Option<Vec<(String, Option<RoomId>)>> {
         if from == to {
             return Some(Vec::new());
         }
@@ -586,9 +636,9 @@ impl Atlas {
                 let mut at = to;
                 while at != from {
                     let (prev, exit) = came_from[&at];
-                    steps.push((exit.command.clone(), true));
+                    steps.push((exit.command.clone(), Some(at)));
                     if let Some(door) = exit.door_cmd.as_deref().filter(|d| !d.trim().is_empty()) {
-                        steps.push((door.to_string(), false));
+                        steps.push((door.to_string(), None));
                     }
                     at = prev;
                 }
@@ -621,6 +671,19 @@ impl Atlas {
     /// `previous` is the room they were in, and `last_move` the command that took them here,
     /// used to place new rooms and add exits the server didn't mention.
     pub fn apply_room_info(&mut self, info: &RoomInfo, previous: Option<RoomId>, last_move: Option<&str>) -> Option<RoomId> {
+        self.observe_room(info, previous, last_move).0
+    }
+
+    /// Report changes to the graph separately from visits to known rooms.
+    pub fn observe_room(&mut self, info: &RoomInfo, previous: Option<RoomId>, last_move: Option<&str>) -> (Option<RoomId>, bool) {
+        let dirty = std::mem::take(&mut self.dirty);
+        let id = self.update_room(info, previous, last_move);
+        let changed = self.dirty;
+        self.dirty |= dirty;
+        (id, changed)
+    }
+
+    fn update_room(&mut self, info: &RoomInfo, previous: Option<RoomId>, last_move: Option<&str>) -> Option<RoomId> {
         let name = info.name.clone().unwrap_or_default();
         let area = info.area.clone().unwrap_or_else(|| previous.and_then(|p| self.rooms.get(&p)).map(|r| r.area.clone()).unwrap_or_default());
         if name.is_empty() && info.id.is_none() {
@@ -732,7 +795,7 @@ impl Atlas {
         }
         // Prune server-reported exits the server stopped reporting, while keeping manual and
         // walk-discovered hidden exits (`from_server == false`).
-        if !info.exits.is_empty() {
+        if info.exits_reported || !info.exits.is_empty() {
             let reported: Vec<String> = info.exits.iter().map(|(c, _)| canonical(c)).collect();
             if let Some(room) = self.rooms.get_mut(&id) {
                 let before = room.exits.len();

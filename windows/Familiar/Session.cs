@@ -246,7 +246,6 @@ internal sealed partial class Session
                     else
                     {
                         Output.AppendLine(o.Get("line"));
-                        if (o.Bool("bell")) MessageBeep(0);
                         if (HasPages) ToView(Json.Args(("t", "display"), ("text", o.Str("plain"))));
                     }
                     break;
@@ -295,7 +294,7 @@ internal sealed partial class Session
                     ToView(o);
                     break;
                 case "tilemap" or "map_changed" or "show_map" or "stats" or "edit" or "webview"
-                    or "agent_start" or "agent_output" or "agent_stop" or "agent_focus":
+                    or "agent_start" or "agent_output" or "agent_exited" or "agent_stop" or "agent_focus":
                     ToView(o);
                     break;
                 case "gmcp" or "received" or "sent":

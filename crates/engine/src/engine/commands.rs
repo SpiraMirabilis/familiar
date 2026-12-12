@@ -61,7 +61,7 @@ impl Engine {
         if lines.len() > 20 && lines.iter().all(|l| !l.starts_with('/')) {
             let queued: Vec<QueuedSend> = lines
                 .into_iter()
-                .map(|l| QueuedSend { command: l.to_string(), wait_for_room: false, delay: Duration::from_millis(50) })
+                .map(|l| QueuedSend::line(l, QueuedKind::Paste))
                 .collect();
             let count = queued.len();
             self.enqueue_commands(queued, &mut out);
@@ -94,8 +94,13 @@ impl Engine {
     }
 
     pub(super) fn send_command(&mut self, command: &str, out: &mut Vec<Output>) {
+        self.send_checked(command, out);
+    }
+
+    /// Whether the original command was sent unchanged (needed for route tracking).
+    pub(super) fn send_checked(&mut self, original: &str, out: &mut Vec<Output>) -> bool {
         let changed;
-        let mut command = command;
+        let mut command = original;
         if let Some(script) = self.script.as_mut() {
             let result = script.on_send(command);
             self.drain_script(out);
@@ -104,7 +109,7 @@ impl Engine {
                     changed = c;
                     command = &changed;
                 }
-                None => return, // A script dropped it.
+                None => return false, // A script dropped it.
             }
         }
         // Remember movement, for the automapper and live tracking.
@@ -116,8 +121,10 @@ impl Engine {
             if self.settings.local_echo {
                 out.push(Output::Echo(command.to_string()));
             }
+            command == original
         } else {
             out.push(Output::Notice(format!("Not connected. {}", self.reconnect_hint())));
+            false
         }
     }
 
@@ -284,7 +291,7 @@ impl Engine {
                         let lines: Vec<QueuedSend> = content
                             .lines()
                             .take(MAX_FILE_LINES)
-                            .map(|l| QueuedSend { command: l.to_string(), wait_for_room: false, delay: Duration::from_millis(50) })
+                            .map(|l| QueuedSend::line(l, QueuedKind::File))
                             .collect();
                         let count = lines.len();
                         if count == 0 {

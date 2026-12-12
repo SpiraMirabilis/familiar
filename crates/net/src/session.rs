@@ -38,6 +38,8 @@ impl SessionOptions {
 #[derive(Debug, Clone, PartialEq)]
 pub enum SessionEvent {
     Connected { addr: SocketAddr },
+    /// All output preceding a flush request has reached the transport.
+    Flushed,
     /// A complete line, decoded but with ANSI codes still in it.
     Line(String),
     /// A prompt ended by GA/EOR.
@@ -69,6 +71,7 @@ pub enum SessionEvent {
 #[derive(Debug, Clone)]
 pub enum SessionCommand {
     SendLine(String),
+    Flush,
     SendGmcp { package: String, data: Option<String> },
     WindowSize { width: u16, height: u16 },
     /// Change the active encoding for this session.
@@ -100,6 +103,11 @@ impl SessionHandle {
 
     pub fn send_line(&self, line: impl Into<String>) -> bool {
         self.send(SessionCommand::SendLine(line.into()))
+    }
+
+    /// Request a Flushed event once all preceding commands have been written.
+    pub fn flush(&self) -> bool {
+        self.send(SessionCommand::Flush)
     }
 
     pub fn send_gmcp(&self, package: impl Into<String>, data: Option<String>) -> bool {
@@ -155,6 +163,7 @@ struct Session<'a> {
     events: &'a mpsc::UnboundedSender<SessionEvent>,
     /// Why the connection can't go on, once it can't.
     fatal: Option<String>,
+    flush_requests: usize,
 }
 
 impl Session<'_> {
@@ -193,7 +202,8 @@ impl Session<'_> {
                     }
                 }
                 TelnetEvent::Gmcp { package, data } => self.emit(SessionEvent::Gmcp { package, data }),
-                TelnetEvent::Mssp(vars) => self.emit(SessionEvent::Mssp(vars)),
+                TelnetEvent::Mssp(vars) if live => self.emit(SessionEvent::Mssp(vars)),
+                TelnetEvent::Mssp(_) => {}
                 TelnetEvent::ServerEcho(_) | TelnetEvent::CharsetChanged(_) | TelnetEvent::CompressionStarted | TelnetEvent::CompressionEnded | TelnetEvent::CompressionError(_)
                     if !live => {}
                 TelnetEvent::ServerEcho(on) => self.emit(SessionEvent::ServerEcho(on)),
@@ -226,6 +236,7 @@ impl Session<'_> {
 
     fn on_command(&mut self, command: SessionCommand) {
         match command {
+            SessionCommand::Flush => self.flush_requests += 1,
             SessionCommand::SendLine(line) => {
                 let bytes = self.encoding.encode(&line);
                 self.telnet.send_line(&bytes);
@@ -311,6 +322,7 @@ async fn run(
         encoding: opts.encoding,
         events,
         fatal: None,
+        flush_requests: 0,
     };
     for command in pre_commands {
         match command {
@@ -348,6 +360,9 @@ async fn run(
         collect_output(&mut session.telnet, bouncer.as_mut(), &mut out);
         if out.is_empty() && !need_flush {
             write_progress = None;
+            for _ in 0..std::mem::take(&mut session.flush_requests) {
+                session.emit(SessionEvent::Flushed);
+            }
         } else if write_progress.is_none() {
             write_progress = Some(tokio::time::Instant::now());
         }
@@ -609,6 +624,7 @@ impl BouncerLink {
             match frame {
                 Frame::Data { session: id, bytes } if id == self.session => {
                     if self.backlog_at.take().is_some() {
+                        end_partial(session);
                         session.emit(SessionEvent::Backlog(false));
                     }
                     session.on_data(&bytes);
@@ -641,6 +657,10 @@ impl BouncerLink {
     }
 
     fn on_control(&mut self, msg: ServerMsg, session: &mut Session) -> bool {
+        // Complete any replayed fragment before switching back to live triggers.
+        if matches!(&msg, ServerMsg::BacklogEnd { session: id, .. } if *id == self.session) && self.backlog_at.is_some() {
+            end_partial(session);
+        }
         let notice = |text: String| session.emit(SessionEvent::Notice(text));
         match msg {
             ServerMsg::BacklogEnd { session: id, bytes, truncated } if id == self.session => {

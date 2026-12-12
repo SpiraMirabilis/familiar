@@ -505,6 +505,7 @@
     event(name) {
       if (name === 'disconnect') {
         gmcpCache = Object.create(null);
+        msspCache = Object.create(null);
       }
       emit(name);
     },

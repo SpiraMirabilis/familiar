@@ -158,12 +158,12 @@ internal sealed class InputBox : UserControl
         history.Load(reply.Arr("entries").Select(e => e is JsonValue v && v.TryGetValue<string>(out var s) ? s : "").Where(s => s.Length > 0));
     }
 
-    private void SaveHistory()
+    private void SaveHistory(string entered)
     {
         if (!historyCompletion || historyWorld is null) return;
         var arr = new JsonArray();
-        foreach (var entry in history.Entries) arr.Add(entry);
-        Core.Send("history.save", Json.Args(("world", historyWorld), ("entries", arr)));
+        arr.Add(entered);
+        Core.Send("history.save", Json.Args(("world", historyWorld), ("entries", arr), ("limit", history.Limit)));
     }
 
     /// <summary>What was typed before, oldest first, for searching the history.</summary>
@@ -283,7 +283,11 @@ internal sealed class InputBox : UserControl
 
     private static bool LooksLikeLogin(string text)
     {
-        if (text.Contains('\n') || text.Contains('\r')) return false;
+        return text.Split(new[] { '\n', '\r' }).Any(IsLoginLine);
+    }
+
+    private static bool IsLoginLine(string text)
+    {
         var words = text.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (words.Length < 3) return false;
         var verb = words[0].ToLowerInvariant();
@@ -298,7 +302,7 @@ internal sealed class InputBox : UserControl
         if (!LooksLikeLogin(entered))
         {
             history.Push(entered);
-            SaveHistory();
+            SaveHistory(entered);
         }
         Submitted?.Invoke(entered, false);
     }

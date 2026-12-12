@@ -25,18 +25,26 @@ impl Engine {
         }
     }
 
+    fn map_changed(&mut self) -> Output {
+        self.sync_script_context();
+        Output::MapChanged
+    }
+
     pub fn map_set_current(&mut self, room: Option<RoomId>) -> Vec<Output> {
         self.current_room = room;
-        self.sync_script_context();
-        vec![Output::MapChanged]
+        vec![self.map_changed()]
     }
 
     fn push_map_undo(&mut self) {
+        self.remember_map(self.map.clone());
+    }
+
+    fn remember_map(&mut self, before: Atlas) {
         const MAX_UNDO: usize = 30;
         if self.map_undo.len() >= MAX_UNDO {
             self.map_undo.remove(0);
         }
-        self.map_undo.push(self.map.clone());
+        self.map_undo.push(before);
         self.map_redo.clear();
     }
 
@@ -45,11 +53,11 @@ impl Engine {
             return vec![Output::Notice("Nothing to undo on the map".into())];
         };
         self.map_redo.push(self.map.clone());
-        self.map = prev;
+        self.map.restore_snapshot(prev);
         if self.current_room.is_some_and(|id| self.map.room(id).is_none()) {
             self.current_room = None;
         }
-        vec![Output::MapChanged, Output::Notice("Undid last map change".into())]
+        vec![self.map_changed(), Output::Notice("Undid last map change".into())]
     }
 
     pub fn map_redo(&mut self) -> Vec<Output> {
@@ -57,11 +65,11 @@ impl Engine {
             return vec![Output::Notice("Nothing to redo on the map".into())];
         };
         self.map_undo.push(self.map.clone());
-        self.map = next;
+        self.map.restore_snapshot(next);
         if self.current_room.is_some_and(|id| self.map.room(id).is_none()) {
             self.current_room = None;
         }
-        vec![Output::MapChanged, Output::Notice("Redid map change".into())]
+        vec![self.map_changed(), Output::Notice("Redid map change".into())]
     }
 
     /// Sends the commands to walk to `room` by the shortest known path, pacing steps via the
@@ -76,7 +84,7 @@ impl Engine {
             out.push(Output::Notice("Set your current room first: right-click it on the map, or use /map here name".into()));
             return out;
         };
-        let Some(steps) = self.map.walk_steps(from, room) else {
+        let Some(steps) = self.map.route(from, room) else {
             out.push(Output::Notice("No known way there from here".into()));
             return out;
         };
@@ -84,37 +92,25 @@ impl Engine {
             return out;
         }
         self.clear_send_queue();
-        let wait_arrival = self.room_info_seen;
-        let queued: Vec<QueuedSend> = steps
-            .into_iter()
-            .map(|(command, moves)| QueuedSend {
-                command,
-                wait_for_room: wait_arrival && moves,
-                delay: Duration::from_millis(120),
-            })
-            .collect();
+        let queued = steps.into_iter().map(|(command, destination)| QueuedSend {
+            command,
+            kind: QueuedKind::Walk(destination),
+            delay: Duration::from_millis(120),
+        }).collect();
         self.enqueue_commands(queued, &mut out);
-        // Without Room.Info nothing will report each step, so assume the walk worked.
-        if !self.room_info_seen {
-            self.current_room = Some(room);
-        }
-        if !wait_arrival {
-            self.last_move = None;
-        }
-        out.push(Output::MapChanged);
         out
     }
 
     pub fn map_move_room(&mut self, room: RoomId, x: f64, y: f64) -> Vec<Output> {
         self.push_map_undo();
         self.map.move_room(room, x, y);
-        vec![Output::MapChanged]
+        vec![self.map_changed()]
     }
 
     pub fn map_rename_room(&mut self, room: RoomId, name: &str) -> Vec<Output> {
         self.push_map_undo();
         self.map.rename_room(room, name);
-        vec![Output::MapChanged]
+        vec![self.map_changed()]
     }
 
     pub fn map_delete_room(&mut self, room: RoomId) -> Vec<Output> {
@@ -123,14 +119,14 @@ impl Engine {
         if self.current_room == Some(room) {
             self.current_room = None;
         }
-        vec![Output::MapChanged]
+        vec![self.map_changed()]
     }
 
     /// Adds an unconnected room at a position, e.g. from the map's right-click menu.
     pub fn map_add_room_at(&mut self, name: &str, area: &str, x: f64, y: f64) -> (RoomId, Vec<Output>) {
         self.push_map_undo();
         let id = self.map.add_room(name, area, Some((x, y)));
-        (id, vec![Output::MapChanged])
+        (id, vec![self.map_changed()])
     }
 
     /// Adds a room reached from the current one (or a first room when there's none).
@@ -141,17 +137,19 @@ impl Engine {
             _ => Some(self.map.add_room(name, "", None)),
         };
         self.current_room = id.or(self.current_room);
-        vec![Output::MapChanged]
+        vec![self.map_changed()]
     }
 
     /// Adds the rooms in a BeipMU `.atlas` file to this world's map.
     pub fn map_import(&mut self, path: &std::path::Path) -> Vec<Output> {
+        let before = self.map.clone();
         let result = std::fs::read(path)
             .map_err(|e| e.to_string())
             .and_then(|bytes| familiar_import::atlas::import_atlas(&bytes, &mut self.map));
         match result {
             Ok(report) => {
-                let mut out = vec![Output::Notice(report.describe()), Output::MapChanged, Output::ShowMap];
+                self.remember_map(before);
+                let mut out = vec![Output::Notice(report.describe()), self.map_changed(), Output::ShowMap];
                 if let Err(e) = self.save_map() {
                     out.push(Output::Notice(format!("Couldn't save the map: {e}")));
                 }
@@ -235,7 +233,7 @@ impl Engine {
                 };
                 self.push_map_undo();
                 self.map.set_exit(from, dir, Some(to), None);
-                out.push(Output::MapChanged);
+                out.push(self.map_changed());
                 out.push(Output::Notice(format!("Linked {dir} → #{to}")));
             }
             "unlink" if !rest.is_empty() => {
@@ -245,7 +243,7 @@ impl Engine {
                 };
                 self.push_map_undo();
                 if self.map.remove_exit(from, rest) {
-                    out.push(Output::MapChanged);
+                    out.push(self.map_changed());
                     out.push(Output::Notice(format!("Removed exit {rest}")));
                 } else {
                     self.map_undo.pop();
@@ -260,7 +258,7 @@ impl Engine {
                 let lock = sub.eq_ignore_ascii_case("lock");
                 self.push_map_undo();
                 if self.map.set_exit_locked(from, rest, lock) {
-                    out.push(Output::MapChanged);
+                    out.push(self.map_changed());
                     out.push(Output::Notice(format!("Exit {rest} {}", if lock { "locked" } else { "unlocked" })));
                 } else {
                     self.map_undo.pop();
@@ -282,7 +280,7 @@ impl Engine {
                 };
                 self.push_map_undo();
                 if self.map.set_exit_weight(from, dir, weight) {
-                    out.push(Output::MapChanged);
+                    out.push(self.map_changed());
                     out.push(Output::Notice(format!("Set exit {dir} weight to {}", weight.max(1))));
                 } else {
                     self.map_undo.pop();
@@ -298,7 +296,7 @@ impl Engine {
                 let door_cmd = (!cmd.trim().is_empty()).then(|| cmd.trim().to_string());
                 self.push_map_undo();
                 if self.map.set_exit_door(from, dir, door_cmd.clone()) {
-                    out.push(Output::MapChanged);
+                    out.push(self.map_changed());
                     out.push(Output::Notice(match door_cmd {
                         Some(c) => format!("Exit {dir} will run \"{c}\" first"),
                         None => format!("Cleared door command on exit {dir}"),
@@ -316,7 +314,7 @@ impl Engine {
                 let next = !self.map.room(room).is_some_and(|r| r.avoid);
                 self.push_map_undo();
                 self.map.set_room_avoid(room, next);
-                out.push(Output::MapChanged);
+                out.push(self.map_changed());
                 out.push(Output::Notice(format!("Room #{room} avoid is {}", if next { "on" } else { "off" })));
             }
             "note" => {
@@ -335,7 +333,7 @@ impl Engine {
                     self.push_map_undo();
                     let text = if rest == "-" { "" } else { rest };
                     self.map.set_room_notes(room, text);
-                    out.push(Output::MapChanged);
+                    out.push(self.map_changed());
                     out.push(Output::Notice(if text.is_empty() { format!("Cleared note on room #{room}") } else { format!("Saved note on room #{room}") }));
                 }
             }
@@ -350,7 +348,7 @@ impl Engine {
                 match op.to_ascii_lowercase().as_str() {
                     "rm" | "remove" | "del" => {
                         if self.map.remove_room_tag(room, tag) {
-                            out.push(Output::MapChanged);
+                            out.push(self.map_changed());
                             out.push(Output::Notice(format!("Removed tag \"{tag}\" from room #{room}")));
                         } else {
                             self.map_undo.pop();
@@ -359,12 +357,12 @@ impl Engine {
                     }
                     "add" => {
                         self.map.add_room_tag(room, tag);
-                        out.push(Output::MapChanged);
+                        out.push(self.map_changed());
                         out.push(Output::Notice(format!("Tagged room #{room} with \"{tag}\"")));
                     }
                     _ => {
                         self.map.add_room_tag(room, rest);
-                        out.push(Output::MapChanged);
+                        out.push(self.map_changed());
                         out.push(Output::Notice(format!("Tagged room #{room} with \"{rest}\"")));
                     }
                 }
@@ -384,7 +382,7 @@ impl Engine {
                 };
                 self.push_map_undo();
                 self.map.set_room_color(room, color);
-                out.push(Output::MapChanged);
+                out.push(self.map_changed());
                 out.push(Output::Notice(format!("Updated color on room #{room}")));
             }
             "undo" => out.extend(self.map_undo()),
@@ -420,7 +418,7 @@ impl Engine {
                 self.push_map_undo();
                 self.map.clear();
                 self.current_room = None;
-                out.push(Output::MapChanged);
+                out.push(self.map_changed());
                 out.push(Output::Notice("Map cleared (use /map undo to restore)".into()));
             }
             "clear" => out.push(Output::Notice("This deletes every room on this world's map. Type /map clear yes to do it.".into())),

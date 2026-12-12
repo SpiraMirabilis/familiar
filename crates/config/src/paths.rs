@@ -151,16 +151,6 @@ pub(crate) fn tag(bytes: &[u8]) -> String {
     format!("{:08x}", hash as u32 ^ (hash >> 32) as u32)
 }
 
-/// The path to keep something at, given the path it would have had before names were made
-/// unique ([`unique_file_name`]): if it's still at the old one, it is moved, so nothing is
-/// left behind under a name that another world could take for its own.
-pub(crate) fn claim(path: PathBuf, old: PathBuf) -> PathBuf {
-    if path != old && old.exists() && !path.exists() && std::fs::rename(&old, &path).is_err() {
-        return old;
-    }
-    path
-}
-
 /// Creates `path` (and any missing parent directories) and restricts `path` itself to its owner
 /// (`0700`) on Unix. Only call this on Familiar-owned directories, not shared parents like `~`.
 pub fn ensure_private_dir(path: &Path) -> std::io::Result<()> {
@@ -329,20 +319,6 @@ mod tests {
         assert_eq!((old_a.as_str(), old_b.as_str()), ("Foo_", "Foo_"));
         assert!(a != b && a.starts_with("Foo_-") && b.starts_with("Foo_-"), "{a} {b}");
         assert_ne!(unique_file_name("", "world").0, unique_file_name("world", "world").0);
-    }
-
-    #[test]
-    fn an_old_file_is_claimed_once() {
-        let dir = std::env::temp_dir().join(format!("familiar-claim-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let (old, a, b) = (dir.join("Foo_.json"), dir.join("Foo_-a.json"), dir.join("Foo_-b.json"));
-        std::fs::write(&old, "map").unwrap();
-        assert_eq!(claim(a.clone(), old.clone()), a);
-        assert_eq!(std::fs::read_to_string(&a).unwrap(), "map");
-        // The other world that shared it starts afresh.
-        assert_eq!(claim(b.clone(), old.clone()), b);
-        assert!(!b.exists() && !old.exists());
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

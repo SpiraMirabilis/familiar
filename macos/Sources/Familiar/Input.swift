@@ -499,11 +499,12 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
     }
 
     private static func looksLikeLogin(_ text: String) -> Bool {
-        guard !text.contains("\n") else { return false }
-        let words = text.split(whereSeparator: \.isWhitespace)
-        guard words.count >= 3 else { return false }
-        let verb = words[0].lowercased()
-        return verb.count >= 2 && ("connect".hasPrefix(verb) || "create".hasPrefix(verb))
+        text.split(whereSeparator: \.isNewline).contains { line in
+            let words = line.split(whereSeparator: \.isWhitespace)
+            guard words.count >= 3 else { return false }
+            let verb = words[0].lowercased()
+            return verb.count >= 2 && ("connect".hasPrefix(verb) || "create".hasPrefix(verb))
+        }
     }
 
     private func submit() {
@@ -512,7 +513,7 @@ final class InputBox: NSView, NSTextFieldDelegate, NSTextViewDelegate {
         if !Self.looksLikeLogin(entered) {
             history.push(entered)
             if _historyCompletion, let world = historyWorld {
-                Core.send("history.save", ["world": .of(world), "entries": .array(history.all.map { .string($0) })])
+                Core.send("history.save", ["world": .of(world), "entries": .array([.string(entered)]), "limit": .int(historySize)])
             }
         }
         onSubmit?(entered, false)

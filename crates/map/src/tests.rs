@@ -293,3 +293,35 @@ fn idless_room_disambiguation_and_metadata_search() {
     assert!(atlas.find_rooms("shop").is_empty());
     assert!(atlas.export_json().unwrap().contains("Hidden treasury"));
 }
+
+#[test]
+fn explicit_empty_exits_clear_only_server_routes() {
+    let mut atlas = Atlas::default();
+    let id = atlas.apply_room_info(&info(r#"{"num":1,"exits":{"n":2}}"#), None, None).unwrap();
+    atlas.set_exit(id, "secret", None, None);
+    atlas.apply_room_info(&info(r#"{"num":1}"#), None, None);
+    assert!(atlas.room(id).unwrap().exit("n").is_some());
+    atlas.apply_room_info(&info(r#"{"num":1,"exits":{}}"#), None, None);
+    assert!(atlas.room(id).unwrap().exit("n").is_none());
+    assert!(atlas.room(id).unwrap().exit("secret").is_some());
+}
+
+#[test]
+fn stale_map_save_preserves_both_graphs() {
+    let dir = std::env::temp_dir().join(format!("familiar-conflict-{}", std::process::id()));
+    let path = dir.join("world.json");
+    let mut a = Atlas::load(&path).unwrap();
+    let mut b = a.clone();
+    a.add_room("Hall", "", None);
+    b.add_room("Gate", "", None);
+    a.save(&path).unwrap();
+    assert!(b.save(&path).unwrap_err().contains("changed elsewhere"));
+    assert_eq!(Atlas::load(&path).unwrap().rooms().next().unwrap().name, "Hall");
+    b.add_room("Keep", "", None);
+    b.save(&path).unwrap();
+    let recovered = Atlas::load(&dir.join("conflicts/world.1.json")).unwrap();
+    assert_eq!(recovered.rooms().next().unwrap().name, "Gate");
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(Atlas::load(&path).unwrap().len(), 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}

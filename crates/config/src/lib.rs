@@ -6,6 +6,7 @@ pub mod examples;
 pub mod paths;
 mod rules;
 mod sync;
+pub use sync::lock_for_update;
 
 pub use address::Address;
 pub use rules::{Alias, Highlight, Macro, Pattern, Rules, Scope, Trigger};
@@ -685,12 +686,10 @@ pub fn startup_script_path() -> PathBuf {
     config_dir().join("startup.js")
 }
 
-/// Where something kept under a world's name is: `dir/<name><ext>`, with a name that only
-/// this world has. A file from before names were made that way is moved to it.
+/// Path lookup must never move a different world's file.
 fn world_path(dir: &str, world: &str, fallback: &str, ext: &str) -> PathBuf {
-    let dir = data_dir().join(dir);
-    let (name, old) = paths::unique_file_name(world, fallback);
-    paths::claim(dir.join(format!("{name}{ext}")), dir.join(format!("{old}{ext}")))
+    let (name, _) = paths::unique_file_name(world, fallback);
+    data_dir().join(dir).join(format!("{name}{ext}"))
 }
 
 /// Where a world's map is saved.
@@ -747,14 +746,58 @@ pub fn log_path(name: &str) -> PathBuf {
 
 /// Where a character's restore log (the end of its last session's output) is kept.
 pub fn restore_log_path(world: &str, character: &str) -> PathBuf {
-    let dir = data_dir().join("restore");
+    let (name, _) = restore_names(world, character);
+    data_dir().join("restore").join(format!("{name}.txt"))
+}
+
+fn restore_names(world: &str, character: &str) -> (String, String) {
     let (world_name, character_name) = (paths::file_name(world, "world"), paths::file_name(character, "character"));
     let old = format!("{world_name}-{character_name}");
     // The two names joined say which is which only if neither was changed to make it safe and
     // the world's has no `-` of its own ("a-b" and "c" would be "a" and "b-c" too).
     let plain = world_name == world && character_name == character && !world.contains('-');
     let name = if plain { old.clone() } else { format!("{old}-{}", paths::tag(format!("{world}\0{character}").as_bytes())) };
-    paths::claim(dir.join(format!("{name}.txt")), dir.join(format!("{old}.txt")))
+    (name, old)
+}
+
+// Only consider legacy names once, with all configured owners present.
+// Ambiguous sources stay in place even if one owner is later deleted.
+fn migrate_names(config: &Config, root: &Path) -> std::io::Result<()> {
+    let marker = root.join(".world-names-v1");
+    if marker.exists() {
+        return Ok(());
+    }
+    let _lock = lock_for_update(&marker)?;
+    if marker.exists() {
+        return Ok(());
+    }
+    let mut owners = BTreeMap::<String, usize>::new();
+    let mut moves = Vec::new();
+    let mut register = |dir: &str, ext: &str, (name, old): (String, String)| {
+        let dir = root.join(dir);
+        let from = dir.join(format!("{old}{ext}"));
+        let to = dir.join(format!("{name}{ext}"));
+        for key in [&from, &to] {
+            *owners.entry(key.to_string_lossy().to_lowercase()).or_default() += 1;
+        }
+        if from != to {
+            moves.push((from, to));
+        }
+    };
+    for world in &config.worlds {
+        for (dir, ext, fallback) in [("maps", ".json", "map"), ("history", ".txt", "world"), ("store", ".json", "world"), ("agents", "", "world")] {
+            register(dir, ext, paths::unique_file_name(&world.name, fallback));
+        }
+        for character in &world.characters {
+            register("restore", ".txt", restore_names(&world.name, &character.name));
+        }
+    }
+    for (from, to) in moves {
+        if from.try_exists()? && !to.try_exists()? && [&from, &to].iter().all(|p| owners[&p.to_string_lossy().to_lowercase()] == 1) {
+            std::fs::rename(from, to)?;
+        }
+    }
+    paths::write_atomic_private(&marker, b"1")
 }
 
 impl Config {
@@ -847,6 +890,12 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
             Err(source) => return Err(Error::Io { path: path.into(), source }),
         };
+        if path == default_config_path()
+            && let Err(e) = migrate_names(&config, &data_dir())
+            && let Ok(mut messages) = MIGRATED.lock()
+        {
+            messages.push(format!("Could not migrate world files: {e}"));
+        }
         sync::loaded(path, &config);
         Ok(config)
     }

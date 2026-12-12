@@ -53,7 +53,7 @@ pub(crate) fn save(config: &Config, path: &Path) -> Result<(), Error> {
     let io_err = |source| Error::Io { path: path.into(), source };
     let mine = Table::try_from(config)?;
     let base = BASES.lock().ok().and_then(|bases| bases.as_ref()?.get(path).cloned());
-    let _lock = Lock::take(path);
+    let _lock = lock_for_update(path).map_err(io_err)?;
     let table = match base {
         // Never loaded here (a config made from scratch): there are no changes to tell apart.
         None => mine.clone(),
@@ -77,6 +77,18 @@ pub(crate) fn save(config: &Config, path: &Path) -> Result<(), Error> {
 fn merge(base: Option<&Value>, mine: Option<&Value>, theirs: Option<&Value>) -> Option<Value> {
     if mine == base {
         return theirs.cloned();
+    }
+    // Serde omits empty collections. Remove only the entries we knew about.
+    match (base, mine, theirs) {
+        (Some(Value::Array(old)), None, Some(Value::Array(other))) if named(old) && named(other) => {
+            let kept = merge_named(old, &[], other);
+            return (!kept.is_empty()).then_some(Value::Array(kept));
+        }
+        (Some(Value::Table(old)), None, Some(Value::Table(other))) => {
+            let kept = merge_tables(Some(old), &Table::new(), other);
+            return (!kept.is_empty()).then_some(Value::Table(kept));
+        }
+        _ => {}
     }
     match (mine, theirs) {
         (Some(Value::Table(mine)), Some(Value::Table(theirs))) => Some(Value::Table(merge_tables(base.and_then(Value::as_table), mine, theirs))),
@@ -131,30 +143,24 @@ fn merge_named(base: &[Value], mine: &[Value], theirs: &[Value]) -> Vec<Value> {
     out
 }
 
-/// A lock file beside the config, held while it is read and replaced.
-struct Lock(#[allow(dead_code)] std::fs::File);
-
-impl Lock {
-    /// `None` if the lock can't be had within a couple of seconds: saving unlocked is better
-    /// than not saving.
-    fn take(path: &Path) -> Option<Self> {
-        let mut name = std::ffi::OsString::from(".");
-        name.push(path.file_name()?);
-        name.push(".lock");
-        let lock_path = path.with_file_name(name);
-        if let Some(dir) = lock_path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            std::fs::create_dir_all(dir).ok()?;
-        }
-        let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock_path).ok()?;
-        for _ in 0..40 {
-            match file.try_lock() {
-                Ok(()) => return Some(Self(file)),
-                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
-                Err(std::fs::TryLockError::Error(_)) => return None,
-            }
-        }
-        None
+/// Hold this file beside a shared document until its read-modify-write completes.
+pub fn lock_for_update(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().ok_or(std::io::ErrorKind::InvalidInput)?);
+    name.push(".lock");
+    let lock_path = path.with_file_name(name);
+    if let Some(dir) = lock_path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
     }
+    let file = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(lock_path)?;
+    for _ in 0..40 {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(50)),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, format!("{} is busy", path.display())))
 }
 
 #[cfg(test)]
@@ -179,6 +185,46 @@ mod tests {
         let mut config: Config = toml::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
         change(&mut config);
         std::fs::write(path, toml::to_string_pretty(&config).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn migration_leaves_ambiguous_world_and_restore_files_alone() {
+        let root = dir("names");
+        let mut config = Config { worlds: vec![world("Foo!"), world("Foo_"), world("Bar!"), world("a"), world("a-b")], ..Config::default() };
+        config.worlds[3].characters.push(Character { name: "b-c".into(), ..Character::default() });
+        config.worlds[4].characters.push(Character { name: "c".into(), ..Character::default() });
+        std::fs::create_dir_all(root.join("maps")).unwrap();
+        std::fs::create_dir_all(root.join("restore")).unwrap();
+        for file in ["maps/Foo_.json", "maps/Bar_.json", "restore/a-b-c.txt"] {
+            std::fs::write(root.join(file), "old").unwrap();
+        }
+        crate::migrate_names(&config, &root).unwrap();
+        assert!(root.join("maps/Foo_.json").exists());
+        assert!(root.join("restore/a-b-c.txt").exists());
+        let (bar, _) = paths::unique_file_name("Bar!", "map");
+        assert!(root.join(format!("maps/{bar}.json")).exists());
+        config.worlds.remove(1);
+        crate::migrate_names(&config, &root).unwrap();
+        assert!(root.join("maps/Foo_.json").exists());
+    }
+
+    #[test]
+    fn removing_last_local_entry_keeps_remote_additions() {
+        let path = dir("last").join("config.toml");
+        let mut mine = Config { worlds: vec![world("A")], ..Config::default() };
+        mine.rules.variables.insert("a".into(), "1".into());
+        mine.save(&path).unwrap();
+        elsewhere(&path, |c| {
+            c.worlds.push(world("B"));
+            c.rules.variables.insert("b".into(), "2".into());
+        });
+        mine.worlds.clear();
+        mine.rules.variables.clear();
+        mine.save(&path).unwrap();
+        let saved = Config::load(&path).unwrap();
+        assert_eq!(saved.worlds, [world("B")]);
+        assert_eq!(saved.rules.variables.len(), 1);
+        assert_eq!(saved.rules.variables["b"], "2");
     }
 
     #[test]

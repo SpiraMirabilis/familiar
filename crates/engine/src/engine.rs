@@ -256,8 +256,8 @@ pub struct Engine {
     send_queue: std::collections::VecDeque<QueuedSend>,
     /// Next time `send_queue` should pop, or the timeout while `waiting_for_room`.
     send_queue_next: Option<Instant>,
-    /// True while a walk step is waiting for `Room.Info` before sending the next step.
-    waiting_for_room: bool,
+    /// Expected destination while a walk step is waiting for `Room.Info` before sending the next step.
+    waiting_for_room: Option<RoomId>,
     /// Undo/redo history for manual map edits.
     map_undo: Vec<Atlas>,
     map_redo: Vec<Atlas>,
@@ -353,7 +353,7 @@ impl Engine {
             disabled_groups: Default::default(),
             send_queue: Default::default(),
             send_queue_next: None,
-            waiting_for_room: false,
+            waiting_for_room: None,
             map_undo: Vec::new(),
             map_redo: Vec::new(),
             webviews_supported: false,
@@ -476,6 +476,13 @@ impl Engine {
         &self.world
     }
 
+    /// Apply shared display preferences without resetting compiled rule state.
+    pub fn update_display_settings(&mut self, settings: &Settings) {
+        self.settings.show_timestamps = settings.show_timestamps;
+        self.settings.speak_output = settings.speak_output;
+        self.settings.inline_images = settings.inline_images;
+    }
+
     pub fn settings(&self) -> &Settings {
         &self.settings
     }
@@ -545,7 +552,7 @@ impl Engine {
         self.compression_active = false;
         self.send_queue.clear();
         self.send_queue_next = None;
-        self.waiting_for_room = false;
+        self.waiting_for_room = None;
         self.next_avatar = None;
         self.avatars.clear();
         self.avatars_requested.clear();
@@ -873,7 +880,7 @@ impl Engine {
         let n = self.send_queue.len();
         self.send_queue.clear();
         self.send_queue_next = None;
-        self.waiting_for_room = false;
+        self.waiting_for_room = None;
         n
     }
 
@@ -882,7 +889,7 @@ impl Engine {
         if items.is_empty() {
             return;
         }
-        let was_empty = self.send_queue.is_empty() && !self.waiting_for_room && self.send_queue_next.is_none();
+        let was_empty = self.send_queue.is_empty() && self.waiting_for_room.is_none() && self.send_queue_next.is_none();
         self.send_queue.extend(items);
         if was_empty {
             self.send_next_queued(Instant::now(), out);
@@ -892,20 +899,35 @@ impl Engine {
     pub(super) fn send_next_queued(&mut self, now: Instant, out: &mut Vec<Output>) {
         let Some(item) = self.send_queue.pop_front() else {
             self.send_queue_next = None;
-            self.waiting_for_room = false;
+            self.waiting_for_room = None;
             return;
         };
-        self.send_command(&item.command, out);
+        let mut expected = None;
+        match item.kind {
+            QueuedKind::Secret => {
+                self.send_raw(&item.command);
+            }
+            QueuedKind::Paste => out.extend(self.submit(&item.command, false)),
+            QueuedKind::File => self.send_command(&item.command, out),
+            QueuedKind::Walk(destination) => {
+                if !self.send_checked(&item.command, out) {
+                    self.clear_send_queue();
+                    out.push(Output::Notice("Walk stopped (command changed or cancelled)".into()));
+                    return;
+                }
+                if self.room_info_seen {
+                    expected = destination;
+                } else if let Some(room) = destination {
+                    self.last_move = None;
+                    out.extend(self.map_set_current(Some(room)));
+                }
+            }
+        }
         if self.send_queue.is_empty() {
             self.send_queue_next = None;
-            self.waiting_for_room = false;
-        } else if item.wait_for_room {
-            self.waiting_for_room = true;
-            // Fallback timeout so a walk doesn't hang forever if Room.Info doesn't arrive.
-            self.send_queue_next = Some(now + Duration::from_secs(5));
         } else {
-            self.waiting_for_room = false;
-            self.send_queue_next = Some(now + item.delay);
+            self.waiting_for_room = expected;
+            self.send_queue_next = Some(now + if expected.is_some() { Duration::from_secs(5) } else { item.delay });
         }
     }
 
@@ -913,7 +935,12 @@ impl Engine {
         if let Some(due) = self.send_queue_next
             && due <= now
         {
-            self.waiting_for_room = false;
+            if self.waiting_for_room.is_some() {
+                self.clear_send_queue();
+                self.last_move = None;
+                out.push(Output::Notice("Walk stopped (arrival not confirmed)".into()));
+                return;
+            }
             self.send_queue_next = None;
             if self.is_connected() {
                 self.send_next_queued(now, out);
@@ -923,17 +950,19 @@ impl Engine {
         }
     }
 
-    /// Called when `Room.Info` arrives during a wait-for-arrival walk to send the next step right away.
-    pub(super) fn advance_walk_queue(&mut self, out: &mut Vec<Output>) {
-        if self.waiting_for_room {
-            self.waiting_for_room = false;
-            self.send_queue_next = None;
-            if self.is_connected() {
-                self.send_next_queued(Instant::now(), out);
-            } else {
-                self.send_queue.clear();
-            }
+    fn advance_walk_queue(&mut self, previous: Option<RoomId>, out: &mut Vec<Output>) {
+        let Some(expected) = self.waiting_for_room else { return };
+        if self.current_room == previous {
+            return;
         }
+        if self.current_room != Some(expected) || !self.is_connected() {
+            self.clear_send_queue();
+            out.push(Output::Notice("Walk stopped (unexpected room)".into()));
+            return;
+        }
+        self.waiting_for_room = None;
+        self.send_queue_next = None;
+        self.send_next_queued(Instant::now(), out);
     }
 
     /// Starts the character's autolog when it connects, unless a log is already running.
@@ -1040,10 +1069,24 @@ struct Delay {
     from_trigger: bool,
 }
 
+pub(super) enum QueuedKind {
+    Paste,
+    File,
+    Secret,
+    Walk(Option<RoomId>),
+}
+
 pub(super) struct QueuedSend {
     pub command: String,
-    pub wait_for_room: bool,
+    pub kind: QueuedKind,
     pub delay: Duration,
+}
+
+impl QueuedSend {
+    fn line(line: &str, kind: QueuedKind) -> Self {
+        let kind = if crate::looks_like_login(line) { QueuedKind::Secret } else { kind };
+        Self { command: line.into(), kind, delay: Duration::from_millis(50) }
+    }
 }
 
 mod agent;

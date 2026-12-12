@@ -20,6 +20,7 @@ pub struct RoomInfo {
     pub name: Option<String>,
     pub area: Option<String>,
     /// Exit commands, with the server's id for where they lead when it says.
+    pub exits_reported: bool,
     pub exits: Vec<(String, Option<String>)>,
     /// Position in map units.
     pub position: Option<(f64, f64)>,
@@ -79,11 +80,12 @@ impl RoomInfo {
             _ => obj.get("z").and_then(Value::as_i64).and_then(|z| i32::try_from(z).ok()),
         };
         let environment = s("environment").or_else(|| s("env"));
+        let exits_reported = matches!(obj.get("exits"), Some(Value::Object(_) | Value::Array(_)));
         let exits = match obj.get("exits") {
             Some(Value::Object(exits)) => exits.iter().map(|(dir, to)| (dir.clone(), id_string(to))).collect(),
             Some(Value::Array(exits)) => exits.iter().filter_map(Value::as_str).map(|d| (d.to_string(), None)).collect(),
             _ => Vec::new(),
         };
-        Some(Self { id, name: s("name"), area: s("area").or_else(|| s("zone")), exits, position, z, size, environment })
+        Some(Self { id, name: s("name"), area: s("area").or_else(|| s("zone")), exits_reported, exits, position, z, size, environment })
     }
 }
