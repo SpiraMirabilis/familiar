@@ -192,12 +192,20 @@ impl Session {
     /// (otherwise new lines count as unread).
     pub fn apply(&mut self, outputs: Vec<Output>, visible: bool) -> Vec<Effect> {
         let mut effects = Vec::new();
-        for output in outputs {
+        let mut outputs = outputs.into_iter().peekable();
+        let mut avatar = None;
+        while let Some(output) = outputs.next() {
             match output {
                 Output::Line { line, target: Target::Main } => {
                     // An unterminated prompt is replaced by whatever comes next.
                     self.prompt = None;
-                    self.output.push(line, Kind::Server);
+                    // The engine brackets a main line with its avatar and up to three links.
+                    let mut pictures = crate::images::Pictures { avatar: avatar.take(), ..Default::default() };
+                    while let Some(Output::InlineImage { url }) = outputs.next_if(|o| matches!(o, Output::InlineImage { .. })) {
+                        pictures.links.push((url, 0));
+                    }
+                    let show = self.engine.settings().inline_images && (pictures.avatar.is_some() || !pictures.links.is_empty());
+                    self.output.push_with_pictures(line, Kind::Server, show.then(|| Box::new(pictures)));
                 }
                 Output::ShowReport(name) => {
                     self.spawn_mut(&name).0.buffer.clear();
@@ -311,13 +319,12 @@ impl Session {
                         None => self.output.notice("The server opened a web view, which needs the GUI client"),
                     }
                 }
-                Output::InlineImage { url } => {
-                    let _ = url;
-                }
-                // Pictures, web views, tilemaps and web view traffic need the GUI.
+                Output::LineAvatar(a) => avatar = Some(a),
+                Output::AvatarUpdated(a) if self.engine.settings().inline_images => self.output.update_avatar(a),
+                // Ignore orphaned image events and GUI-only output.
                 Output::WebView(_)
                 | Output::McpActive(_)
-                | Output::LineAvatar(_)
+                | Output::InlineImage { .. }
                 | Output::AvatarUpdated(_)
                 | Output::Tilemap { .. }
                 | Output::Gmcp { .. }

@@ -11,6 +11,7 @@ use ratatui::text::{Line, Span};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
 
+use crate::images::{AVATAR, Images, Pictures};
 use crate::theme;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,27 +76,42 @@ pub struct Entry {
     pub kind: Kind,
     /// Its place in everything the buffer has ever held.
     pub seq: u64,
+    pub pictures: Option<Box<Pictures>>,
     /// Row byte ranges for the last width wrapped to.
     rows: RefCell<Option<(u16, Vec<Range<usize>>)>>,
 }
 
 impl Entry {
     pub fn new(line: StyledLine, kind: Kind) -> Self {
-        Self { line: expand_tabs(line), kind, seq: 0, rows: RefCell::new(None) }
+        Self { line: expand_tabs(line), kind, seq: 0, pictures: None, rows: RefCell::new(None) }
+    }
+
+    fn indent(&self, width: u16) -> usize {
+        if width > AVATAR.width + 2 && self.pictures.as_ref().is_some_and(|p| p.avatar_visible) {
+            AVATAR.width as usize + 1
+        } else {
+            0
+        }
     }
 
     fn rows(&self, width: u16) -> std::cell::Ref<'_, Vec<Range<usize>>> {
         let cached = matches!(&*self.rows.borrow(), Some((w, _)) if *w == width);
         if !cached {
-            let prefix = UnicodeWidthStr::width(self.kind.prefix().0);
+            let prefix = UnicodeWidthStr::width(self.kind.prefix().0) + self.indent(width);
             let rows = wrap(&self.line.text, (width as usize).saturating_sub(prefix).max(1));
             *self.rows.borrow_mut() = Some((width, rows));
         }
         std::cell::Ref::map(self.rows.borrow(), |r| &r.as_ref().unwrap().1)
     }
 
+    pub fn text_height(&self, width: u16) -> usize {
+        let minimum = if self.indent(width) > 0 { AVATAR.height as usize } else { 0 };
+        self.rows(width).len().max(minimum)
+    }
+
     pub fn row_count(&self, width: u16) -> usize {
-        self.rows(width).len()
+        let extra = self.pictures.as_ref().map_or(0, |p| p.links.iter().map(|(_, h)| *h as usize).sum());
+        self.text_height(width) + extra
     }
 
     /// One wrapped row as a styled line (with the selected part, if any, highlighted, and the
@@ -103,13 +119,18 @@ impl Entry {
     /// column, end column, uri).
     pub fn row(&self, width: u16, index: usize, selection: Option<&Selection>, found: &[(Range<usize>, bool)]) -> (Line<'static>, Vec<(u16, u16, String)>) {
         let selected = selection.and_then(|s| s.within(self.seq, self.line.text.len())).unwrap_or(0..0);
-        let range = self.rows(width).get(index).cloned().unwrap_or(0..0);
+        let range = self.rows(width).get(index).cloned().unwrap_or(self.line.text.len()..self.line.text.len());
         let (prefix, prefix_style) = self.kind.prefix();
         let mut spans = Vec::new();
         let mut links = Vec::new();
         let mut col = UnicodeWidthStr::width(prefix) as u16;
         if !prefix.is_empty() {
             spans.push(if index == 0 { Span::styled(prefix, prefix_style) } else { Span::raw(" ".repeat(col as usize)) });
+        }
+        let indent = self.indent(width);
+        if indent > 0 {
+            spans.push(Span::raw(" ".repeat(indent)));
+            col += indent as u16;
         }
         let base = match self.kind {
             Kind::Notice => theme::muted().add_modifier(Modifier::ITALIC),
@@ -152,8 +173,8 @@ impl Entry {
 
     /// The cell at screen column `col` (counted from the pane's left edge) of a wrapped row.
     pub fn cell_at(&self, width: u16, index: usize, col: usize) -> Cell {
-        let range = self.rows(width).get(index).cloned().unwrap_or(0..0);
-        let mut x = UnicodeWidthStr::width(self.kind.prefix().0);
+        let range = self.rows(width).get(index).cloned().unwrap_or(self.line.text.len()..self.line.text.len());
+        let mut x = UnicodeWidthStr::width(self.kind.prefix().0) + self.indent(width);
         if col >= x {
             for (i, g) in self.line.text[range.clone()].grapheme_indices(true) {
                 x += UnicodeWidthStr::width(g);
@@ -341,7 +362,11 @@ impl Buffer {
         }
     }
 
-    pub fn push(&mut self, mut line: StyledLine, kind: Kind) {
+    pub fn push(&mut self, line: StyledLine, kind: Kind) {
+        self.push_with_pictures(line, kind, None);
+    }
+
+    pub fn push_with_pictures(&mut self, mut line: StyledLine, kind: Kind, pictures: Option<Box<Pictures>>) {
         if self.show_timestamps && kind == Kind::Server {
             let ts = familiar_engine::timestamp_rfc3339();
             if let Some(hms) = ts.get(11..19) {
@@ -366,6 +391,7 @@ impl Buffer {
             }
         }
         let mut entry = Entry::new(line, kind);
+        entry.pictures = pictures;
         entry.seq = self.next_seq;
         self.next_seq += 1;
         if self.scroll > 0 {
@@ -392,6 +418,62 @@ impl Buffer {
         if evicted && self.scroll > 0 {
             self.scroll = self.scroll.min(self.total_rows(self.width));
         }
+    }
+
+    pub fn update_avatar(&mut self, avatar: familiar_engine::Avatar) {
+        let Some(id) = &avatar.id else { return };
+        for e in &mut self.entries {
+            if let Some(old) = e.pictures.as_mut().and_then(|p| p.avatar.as_mut())
+                && old.id.as_ref() == Some(id)
+            {
+                old.clone_from(&avatar);
+            }
+        }
+    }
+
+    pub fn clear_pictures(&mut self) {
+        for e in &mut self.entries {
+            if e.pictures.take().is_some() {
+                e.rows.get_mut().take();
+            }
+        }
+        self.total.set(None);
+        if self.scroll > 0 {
+            self.scroll = self.scroll.min(self.total_rows(self.width));
+        }
+    }
+
+    /// Update the layout only when a visible picture becomes available. Keep the
+    /// history anchored when pictures in the live tail change the number of rows.
+    pub fn prepare_pictures(&mut self, images: &mut Images, width: u16, height: u16) {
+        if width == 0 || height == 0 { return }
+        let tail = if self.scroll > 0 { live_tail(height).map_or(0, |n| n as usize + 1) } else { 0 };
+        let mut total = self.total_rows(width);
+        let history = (self.scroll + tail).min(total.saturating_sub(height as usize - tail));
+        let top = history + height as usize - tail;
+        let mut below = 0;
+        for e in self.entries.iter_mut().rev() {
+            if below >= top { break }
+            let old = e.row_count(width);
+            if (below < tail.saturating_sub(1) || below + old > history) && let Some(p) = &mut e.pictures {
+                let visible = p.avatar_visible;
+                p.prepare(images, width);
+                if visible != p.avatar_visible {
+                    e.rows.get_mut().take();
+                }
+                let new = e.row_count(width);
+                if old != new {
+                    total = total - old + new;
+                    // Preserve the first visible history row, including when a
+                    // thumbnail appears beneath a line in the history itself.
+                    if self.scroll > 0 && below + old <= top {
+                        self.scroll = self.scroll.saturating_add(new).saturating_sub(old);
+                    }
+                }
+            }
+            below += old;
+        }
+        self.total.set(Some((width, total)));
     }
 
     pub fn notice(&mut self, text: &str) {
@@ -465,9 +547,9 @@ impl Buffer {
             let rows = entry.rows(width);
             if entry.seq == seq {
                 let row = rows.iter().position(|r| at < r.end).unwrap_or(rows.len() - 1);
-                return Some(below + rows.len() - 1 - row);
+                return Some(below + entry.row_count(width) - 1 - row);
             }
-            below += rows.len();
+            below += entry.row_count(width);
         }
         None
     }

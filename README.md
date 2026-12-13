@@ -214,7 +214,9 @@ Then turn on **Connect through the bouncer** for a world (the world's settings i
   - The agent runs in a folder of its own for each world, under the data folder, with an `AGENTS.md` for its notes on the world, and a copy of the MOO side (`familiar-moo/`) so the agent can install it, with `send_command`, on a MOO that hasn't got it.
   - F6 moves the keyboard between the agent and the world, the agent's own quit command ends it, and `/agent stop` stops it from the world's tab.
 - **Sound and alerts:** sounds play through `pw-play`, `paplay` or `aplay`. Trigger notifications use `notify-send`, and only while the terminal isn't focused. Speech works as in the GUI.
-- **Not available in a terminal:** images, avatars, web views and tilemaps. A web view's URL is shown so you can open it.
+- **Pictures** are off by default. Use `/images on` to see Beip avatars beside new lines and clickable thumbnails below links to PNG, JPEG, GIF and WebP images. Animated images show a still frame. Familiar fetches pictures as lines come into view. The image host sees the IP address of the machine running Familiar, which is the remote machine over SSH. `/images off` removes pictures from scrollback across all sessions and stops new requests.
+- **Terminal graphics** use Kitty, Sixel or iTerm2 when detected, with coloured Unicode half-blocks as a fallback. Over SSH, graphics depend on your local terminal and whether its responses reach Familiar. In tmux, native graphics need passthrough enabled.
+- **Web views and tilemaps** still require a graphical client. A web view's URL is shown so you can open it.
 - **Colours:** the 16 basic colours are drawn as exact colours (the same as the GUI), because
   terminal themes often restyle them so far that a server's red is no longer red. `/colors terminal`
   uses your terminal's theme for them instead (`/colors standard` goes back); it's the

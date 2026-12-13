@@ -69,6 +69,9 @@ impl App {
             Effect::Settings(settings) => {
                 self.config.settings.show_timestamps = settings.show_timestamps;
                 self.config.settings.speak_output = settings.speak_output;
+                if self.config.settings.inline_images && !settings.inline_images {
+                    self.clear_images();
+                }
                 self.config.settings.inline_images = settings.inline_images;
                 for s in &mut self.sessions {
                     s.engine.update_display_settings(&self.config.settings);

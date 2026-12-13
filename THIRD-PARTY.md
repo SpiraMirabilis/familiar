@@ -12,7 +12,9 @@ text is in `crates/config/LICENSE-BeipMU`):
   data for the BeipMU importer.
 
 Familiar's own licence is in `LICENSE`. Rust dependencies keep their own licences; `cargo about` or
-`cargo license` lists them.
+`cargo license` lists them. The terminal client uses
+[ratatui-image](https://github.com/ratatui/ratatui-image) (MIT) for terminal graphics and
+[image](https://github.com/image-rs/image) (MIT or Apache-2.0) to decode and resize pictures.
 
 The Windows zip and installer also contain what the Windows app runs on: Microsoft's .NET runtime
 (MIT), Windows App SDK and WinUI (MIT, with Microsoft's licence terms for the runtime files),

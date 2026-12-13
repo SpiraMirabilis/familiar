@@ -26,6 +26,8 @@ familiar-net = { version = "0.9.1", path = "../net" }
 familiar-script = { version = "0.9.1", path = "../script" }
 familiar-speech = { version = "0.9.1", path = "../speech" }
 ratatui = "0.30.2"
+ratatui-image = { version = "12", default-features = false, features = ["crossterm"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 tokio = { version = "1.54.1", features = ["full"] }
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"

@@ -205,7 +205,7 @@ carrying significant risk/complexity.
 - Confirm before discarding a half-filled rule or world form.
 - A screen-reader-friendly linear mode; `familiar-cli` with config/engine support, line editing,
   history, password hiding, and scripting flags (`--world`, `--plain`, `--send`, `--log`).
-- `*` Terminal inline graphics (Kitty/Sixel/iTerm2) for inline images, avatars and tilemaps.
+- `*` Beip tilemaps in the terminal client.
 
 ## Windows and macOS apps
 

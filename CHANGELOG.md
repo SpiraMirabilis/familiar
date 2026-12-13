@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Show linked images and Beip avatars in terminal scrollback with `/images on`. Use Kitty, Sixel or iTerm2 graphics when available and coloured Unicode blocks elsewhere.
+
 ## 0.9.1 (2026-12-12)
 
 - Tell agents to use the MOO's own tools to check verb editing access. Custom roles can allow edits to wizard-owned verbs even when the player lacks the wizard flag.

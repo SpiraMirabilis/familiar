@@ -88,6 +88,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     }
     draw_status(f, app, status);
     draw_overlay(f, app, area);
+    if app.config.settings.inline_images && matches!(app.overlay, None | Some(Overlay::Find(_)))
+        && let Some((i, None)) = app.current()
+    {
+        draw_pictures(f, &app.sessions[i].output, &app.images, &mut app.hits);
+    }
 }
 
 fn spinner(app: &App) -> &'static str {
@@ -381,6 +386,63 @@ fn draw_buffer(f: &mut Frame, buffer: &mut Buffer, area: Rect, scroll: usize, li
     f.render_widget(Paragraph::new(lines), Rect { y: top, height: rows.len() as u16, ..area });
 }
 
+/// Render last so a popup can't overwrite the first cell containing a Kitty transmission.
+/// Each run of rows is an independent viewport, even when one entry spans the split.
+fn draw_pictures(f: &mut Frame, buffer: &Buffer, images: &crate::images::Images, hits: &mut Hits) {
+    use crate::images::{AVATAR, thumbnail};
+    use ratatui_image::sliced::SlicedImage;
+
+    for run in hits.rows.chunk_by(|a, b| a.buffer == b.buffer && a.seq == b.seq && a.live == b.live) {
+        let first = &run[0];
+        if first.buffer != buffer.id { continue }
+        let Some(entry) = buffer.entry(first.seq) else { continue };
+        let Some(pictures) = &entry.pictures else { continue };
+        let mut draw = |url: &str, bounds, start: usize, link: Option<&str>| {
+            let Some(protocol) = images.get(url, bounds) else { return };
+            let size = protocol.size();
+            if size.width > first.width || start + size.height as usize <= first.row || start >= first.row + run.len() {
+                return;
+            }
+            let skip = first.row.saturating_sub(start);
+            let y = first.y + start.saturating_sub(first.row) as u16;
+            let end = (run.last().unwrap().y + 1).min(y + size.height - skip as u16);
+            let area = Rect::new(first.x, y, size.width, end - y);
+            if (y..end).any(|row| (area.x..area.right()).any(|x| {
+                let cell = &f.buffer_mut()[(x, row)];
+                cell.symbol() != " " || cell.bg != Color::Reset
+            })) {
+                return;
+            }
+            // v12's iTerm2 slice iterator can run past the viewport when both
+            // ends are clipped. Restrict it explicitly to the visible rows.
+            if let ratatui_image::sliced::SlicedProtocol::Sliced(rows) = protocol {
+                for (row, image) in (y..end).zip(&rows[skip..]) {
+                    f.render_widget(ratatui_image::Image::new(image), Rect { y: row, height: 1, ..area });
+                }
+            } else {
+                f.render_widget(SlicedImage::new(protocol, (0, -(skip as i16)).into()), area);
+            }
+            if let Some(link) = link {
+                for row in y..end {
+                    hits.links.push((row, area.x, area.right(), link.to_owned()));
+                }
+            }
+        };
+        if pictures.avatar_visible && first.width > AVATAR.width + 2
+            && let Some(avatar) = &pictures.avatar && let Some(url) = &avatar.url
+        {
+            draw(url, AVATAR, 0, avatar.click_url.as_deref());
+        }
+        let mut start = entry.text_height(first.width);
+        for (url, height) in &pictures.links {
+            if *height > 0 {
+                draw(url, thumbnail(first.width), start, Some(url));
+                start += *height as usize;
+            }
+        }
+    }
+}
+
 fn draw_output(f: &mut Frame, app: &mut App, area: Rect) {
     let area = area.inner(Margin { horizontal: 1, vertical: 0 });
     app.hits.output = area;
@@ -401,6 +463,9 @@ fn draw_output(f: &mut Frame, app: &mut App, area: Rect) {
         let hint = Line::from(vec![Span::styled("Waiting for the server… ", theme::faint()), Span::styled("/help", Style::new().fg(ACCENT_2)), Span::styled(" lists commands", theme::faint())]);
         f.render_widget(Paragraph::new(hint), Rect { y: area.y + area.height.saturating_sub(1), height: 1, ..area });
         return;
+    }
+    if app.config.settings.inline_images && puppet.is_none() {
+        buffer.prepare_pictures(&mut app.images, area.width, area.height);
     }
     let scroll = buffer.scroll;
     if scroll > 0

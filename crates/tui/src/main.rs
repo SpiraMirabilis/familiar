@@ -5,6 +5,7 @@ mod buffer;
 mod clipboard;
 mod editor;
 mod form;
+mod images;
 mod input;
 mod keyboard;
 mod keys;
@@ -210,9 +211,13 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
     let (key_tx, mut key_rx) = mpsc::unbounded_channel();
     let (pty_tx, mut pty_rx) = mpsc::unbounded_channel();
     let (agent_tx, mut agent_rx) = mpsc::unbounded_channel();
-    let input = InputThread::start(key_tx);
     let migrated = familiar_config::migrate_old_dirs();
     let mut app = App::new(net_tx, pty_tx, agent_tx);
+    let mut detected = app.config.settings.inline_images;
+    if detected {
+        app.images.detect();
+    }
+    let input = InputThread::start(key_tx);
     for message in migrated {
         app.toast(&message);
     }
@@ -232,6 +237,8 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
             input.pause();
             enter(&mut std::io::stdout())?;
             input.resume();
+            // Leaving the alternate screen can discard transmitted Kitty images.
+            app.images.clear();
             terminal.clear()?;
             app.toast("Something went wrong in the background (a bug): its report is on the terminal's main screen");
         }
@@ -239,6 +246,12 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
             app.toast(&format!("Something went wrong in the background (a bug): {said}"));
         }
         app.housekeeping();
+        if !detected && app.config.settings.inline_images {
+            input.pause();
+            app.images.detect();
+            input.resume();
+            detected = true;
+        }
         if std::mem::take(&mut app.redraw) {
             terminal.clear()?;
             app.unchanged = false;
@@ -253,13 +266,18 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
         if !std::mem::take(&mut app.unchanged) {
             // Mode 2026 synchronized output prevents mid-frame tearing on terminals that support it.
             let _ = write!(std::io::stdout(), "\x1b[?2026h");
+            app.images.begin_frame();
             let draw_res = terminal.draw(|f| ui::draw(f, &mut app));
             let _ = write!(std::io::stdout(), "\x1b[?2026l");
             let _ = std::io::stdout().flush();
             draw_res?;
+            if app.config.settings.inline_images {
+                app.images.start_jobs();
+            }
         }
         let wake = app.next_wake();
         tokio::select! {
+            _ = app.images.completed() => {},
             _ = terminated.wait() => app.quit = true,
             Some(ev) = key_rx.recv() => {
                 let moved = |ev: &Event| matches!(ev, Event::Mouse(m) if m.kind == event::MouseEventKind::Moved);
@@ -303,6 +321,8 @@ async fn run(terminal: &mut Term, args: Args) -> std::io::Result<()> {
             run_external(&mut app, job, &mut net_rx, &mut pty_rx, &mut agent_rx).await;
             enter(&mut std::io::stdout())?;
             input.resume();
+            // Leaving the alternate screen can discard transmitted Kitty images.
+            app.images.clear();
             terminal.clear()?;
         }
         if app.quit {

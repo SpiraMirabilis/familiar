@@ -268,6 +268,7 @@ pub struct App {
     pub quit: bool,
     net_tx: UnboundedSender<NetEvent>,
     pub hits: Hits,
+    pub images: crate::images::Images,
     /// An edit that needs the terminal to itself; the main loop runs it.
     pub external: Option<External>,
     pub editors: Vec<EditorTab>,
@@ -342,6 +343,7 @@ impl App {
             quit: false,
             net_tx,
             hits: Hits::default(),
+            images: Default::default(),
             external: None,
             editors: Vec::new(),
             pty_tx,
@@ -727,12 +729,22 @@ impl App {
         }
     }
 
+    fn clear_images(&mut self) {
+        self.images.clear();
+        for session in &mut self.sessions {
+            session.output.clear_pictures();
+        }
+    }
+
     /// Rereads the config file (after editing it) and gives sessions the new rules.
     pub fn reload_config(&mut self) {
         match Config::load(&self.config_path) {
             Ok(config) => {
                 let before = std::mem::replace(&mut self.config, config);
                 self.world_renamed(&before);
+                if before.settings.inline_images && !self.config.settings.inline_images {
+                    self.clear_images();
+                }
                 self.config_error = None;
                 crate::theme::set_terminal_colors(self.config.settings.terminal_colors);
                 self.keymap = Keymap::new(&self.config.settings, Platform::Terminal);
@@ -824,6 +836,30 @@ mod tests {
                 let bells = s.apply(out, true).iter().filter(|e| matches!(e, Effect::Bell)).count();
                 assert_eq!(bells, usize::from(!replay));
             }
+        }
+    }
+
+    #[test]
+    fn disabling_images_clears_all_worlds() {
+        use tokio::sync::mpsc::unbounded_channel;
+        let mut app = App::new(unbounded_channel().0, unbounded_channel().0, unbounded_channel().0);
+        app.config_error = Some("test session, no writes".into());
+        app.config = Config::default();
+        app.config.settings.inline_images = true;
+        for id in 1..=2 {
+            let (mut session, _) = Session::new(id, &app.config, World::default(), None);
+            let out = session.engine.handle_event(SessionEvent::Line("https://example.org/p.png".into()));
+            session.apply(out, true);
+            assert!(session.output.entry(0).unwrap().pictures.is_some());
+            app.sessions.push(session);
+            app.tabs.push(Tab::Main(id));
+        }
+        let out = app.sessions[0].engine.submit("/images off", false);
+        app.apply(0, out);
+        assert!(!app.config.settings.inline_images);
+        for session in &app.sessions {
+            assert!(!session.engine.settings().inline_images);
+            assert!(session.output.entry(0).unwrap().pictures.is_none());
         }
     }
 
